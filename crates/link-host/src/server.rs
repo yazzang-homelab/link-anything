@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -370,18 +370,52 @@ fn asset_mime(path: &str) -> &'static str {
     }
 }
 
-pub fn print_host_banner(port: u16, tls: bool, code: &str, relay_url: Option<&str>) {
+pub fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+pub fn collect_host_urls(port: u16, tls: bool) -> Vec<String> {
     let scheme = if tls { "https" } else { "http" };
-    let mut urls = vec![format!("{scheme}://127.0.0.1:{port}")];
+    let mut tailscale_ips = Vec::new();
+    let mut lan_ips = Vec::new();
+    let mut other_ips = Vec::new();
+
     if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
         for (_, ip) in ifaces {
             if let IpAddr::V4(v4) = ip {
-                if !v4.is_loopback() {
-                    urls.push(format!("{scheme}://{v4}:{port}"));
+                if v4.is_loopback() || v4.is_link_local() {
+                    continue;
+                }
+                if is_tailscale_ipv4(v4) {
+                    if !tailscale_ips.contains(&v4) {
+                        tailscale_ips.push(v4);
+                    }
+                } else if v4.is_private() {
+                    if !lan_ips.contains(&v4) {
+                        lan_ips.push(v4);
+                    }
+                } else if !other_ips.contains(&v4) {
+                    other_ips.push(v4);
                 }
             }
         }
     }
+
+    tailscale_ips.sort();
+    lan_ips.sort();
+    other_ips.sort();
+
+    let mut urls = Vec::new();
+    for ip in tailscale_ips.into_iter().chain(lan_ips).chain(other_ips) {
+        urls.push(format!("{scheme}://{ip}:{port}"));
+    }
+    urls.push(format!("{scheme}://127.0.0.1:{port}"));
+    urls
+}
+
+pub fn print_host_banner(port: u16, tls: bool, code: &str, relay_url: Option<&str>) {
+    let urls = collect_host_urls(port, tls);
 
     println!("\n=======================================================");
     println!("  link-anything Host Active");
@@ -394,7 +428,11 @@ pub fn print_host_banner(port: u16, tls: bool, code: &str, relay_url: Option<&st
     }
     println!("=======================================================\n");
 
-    if let Some(qr_target) = urls.get(1).or_else(|| urls.first()) {
+    if let Some(qr_target) = urls
+        .iter()
+        .find(|u| !u.contains("://127.0.0.1:"))
+        .or_else(|| urls.first())
+    {
         if let Ok(qr) = QrCode::new(qr_target.as_bytes()) {
             let rendered = qr
                 .render::<unicode::Dense1x2>()
@@ -884,5 +922,103 @@ mod tests {
         assert!(ans_sdp.contains("m=video"));
         assert!(ans_sdp.contains("H264"));
         let _ = pc.close().await;
+    }
+
+    #[tokio::test]
+    async fn manual_approval_persists_ed25519_key_for_relogin() {
+        let (_cfg, _root, state) = test_state();
+        state.store.config.write().expect("cfg lock").auto_approve = false;
+        let code = state.auth.current_code();
+        let client_id = DeviceIdentity::generate();
+        let auth_mgr = Arc::clone(&state.auth);
+        let app = build_router(state);
+
+        // 1. Pair without auto-approve -> returns pending request_id
+        let pair_req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/pair")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "code": code,
+                    "device_id": client_id.device_id,
+                    "device_name": "GUI Client",
+                    "os": "linux",
+                    "public_key_b64": client_id.public_key_b64
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let pair_resp = app.clone().oneshot(pair_req).await.unwrap();
+        assert_eq!(pair_resp.status(), StatusCode::OK);
+        let pair_json: PairResponse =
+            serde_json::from_slice(&pair_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(pair_json.status, "pending");
+        let req_id = pair_json.request_id.expect("pending request_id");
+
+        // 2. Host owner approves pending request
+        auth_mgr.decide_approval(&req_id, true).unwrap();
+
+        // 3. Viewer polls /api/auth/pair/status -> receives approved token
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/auth/pair/status?request_id={req_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json: PairResponse =
+            serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(status_json.status, "approved");
+        assert!(status_json.token.is_some());
+
+        // 4. Subsequent reconnect using Ed25519 challenge-response succeeds without re-entering code
+        let ch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/challenge")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "device_id": client_id.device_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ch_resp.status(), StatusCode::OK);
+        let ch_json: serde_json::Value =
+            serde_json::from_slice(&ch_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let challenge_b64 = ch_json["challenge_b64"].as_str().unwrap().to_string();
+        let sig = client_id.sign_challenge(&challenge_b64).unwrap();
+
+        let ver_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/verify")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "device_id": client_id.device_id,
+                            "challenge_b64": challenge_b64,
+                            "signature_b64": sig
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ver_resp.status(), StatusCode::OK);
     }
 }

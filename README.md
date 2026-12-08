@@ -32,9 +32,10 @@ Connect **Linux ↔ Linux**, **macOS ↔ Linux**, **Windows ↔ macOS**, **Windo
   - Picture-in-Picture, playback speed controls, and automatic playback resume bookmarks.
 
 - **Zero-Vendor-Lock Connectivity & Security**
+  - **Native Cross-Platform Desktop GUI** (`link-anything` / `link-anything gui`) powered by `egui`/`eframe`: manage your host, copy 10-digit pairing codes/QR, approve waiting devices, auto-discover **LAN mDNS + Tailscale peers**, control remote desktops natively, browse/download files, and inspect `doctor` diagnostics.
   - **10-digit one-time pairing codes** (`XXXXX-XXXXX`) with constant-time validation, per-IP rate limiting (5 failures → 60s lockout), and host approval queue (`--auto-approve` optional).
-  - **Ed25519** device identity (`0600`) for passwordless trusted CLI/peer re-authentication.
-  - **mDNS LAN discovery** (`_link-anything._tcp.local.`).
+  - **Ed25519** device identity (`0600`) for passwordless trusted CLI/GUI/peer re-authentication.
+  - **mDNS LAN discovery** (`_link-anything._tcp.local.`) and optional **Tailscale peer detection** (`tailscale status --json`).
   - Optional self-signed **TLS (`--tls`)** via `rcgen` + `rustls`.
   - Self-hostable **WebSocket signaling relay** (`link-anything relay`) and optional Cloudflare Worker Durable Object template (`deploy/cloudflare-worker/`).
 
@@ -63,7 +64,21 @@ cargo build --release -p link-host
 ./target/release/link-anything doctor
 ```
 
-### 2. Start the Host
+(For headless servers without GUI support, pass `--no-default-features` to `cargo build`.)
+
+### 2. Launch the Native Desktop GUI (Linux / macOS / Windows)
+
+Running `link-anything` with no arguments (or double-clicking `link-anything.exe` on Windows) launches the native desktop GUI:
+
+```bash
+./target/release/link-anything
+# Or auto-start hosting on launch:
+./target/release/link-anything gui --start-host
+```
+
+See [`deploy/linux/link-anything.desktop`](deploy/linux/link-anything.desktop) for Linux desktop launcher integration.
+
+### 3. Start the Host from CLI (Headless / Daemon)
 
 ```bash
 ./target/release/link-anything host --bind 0.0.0.0:8484

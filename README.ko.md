@@ -31,10 +31,11 @@
   - 사이드카 자막 자동 감지 및 **SRT / ASS / SSA → WebVTT** 실시간 변환.
   - 작은 화면(PiP), 재생 속도 조절, 시청 위치 자동 저장 및 **이어보기**.
 
-- **자체 호스팅 중심 보안 구조**
+- **자체 호스팅 중심 보안 구조 & 네이티브 GUI**
+  - **크로스 플랫폼 데스크톱 GUI** (`link-anything` / `link-anything gui`): `egui`/`eframe` 기반 네이티브 창에서 호스트 시작/중지, QR/10자리 코드 발급, 연결 요청 승인, **LAN mDNS + Tailscale 피어 자동 탐색**, 네이티브 원격 데스크톱 조작, 원격 파일 탐색/다운로드, `doctor` 진단을 모두 제공합니다.
   - **10자리 일회용 연결 코드** (`XXXXX-XXXXX`) + 상수 시간 비교 + IP당 5회 실패 시 60초 잠금 + 호스트 승인 대기열(`--auto-approve` 선택 가능).
   - **Ed25519** 기기 신원 키(`0600`) 기반 신뢰 기기 챌린지-응답 인증.
-  - **mDNS LAN 자동 검색** (`_link-anything._tcp.local.`).
+  - **mDNS LAN 자동 검색** (`_link-anything._tcp.local.`) 및 선택적 **Tailscale 피어 자동 감지** (`tailscale status --json`).
   - `--tls` 옵션으로 로컬 IP SAN 포함 자체 서명 TLS 인증서 자동 생성 (`rcgen` + `rustls`).
   - 자체 호스팅 가능한 **WebSocket 시그널링 릴레이** (`link-anything relay`) 및 Cloudflare Workers 템플릿(`deploy/cloudflare-worker/`) 제공.
 
@@ -53,7 +54,21 @@ cargo build --release -p link-host
 ./target/release/link-anything doctor
 ```
 
-### 2. 호스트 실행
+(GUI가 필요 없는 헤드리스 서버는 `cargo build --release -p link-host --no-default-features`로 빌드할 수 있습니다.)
+
+### 2. 데스크톱 GUI 실행
+
+인자 없이 `link-anything`을 실행하거나 Windows에서 `link-anything.exe`를 실행하면 네이티브 GUI가 열립니다.
+
+```bash
+./target/release/link-anything
+# 실행과 동시에 호스트 자동 시작:
+./target/release/link-anything gui --start-host
+```
+
+Linux 데스크톱 메뉴 등록은 [`deploy/linux/link-anything.desktop`](deploy/linux/link-anything.desktop) 파일을 참고하세요.
+
+### 3. CLI로 호스트 실행 (헤드리스/데몬)
 
 ```bash
 ./target/release/link-anything host --bind 0.0.0.0:8484

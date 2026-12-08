@@ -44,8 +44,13 @@ struct ChallengeEntry {
 
 #[derive(Clone)]
 enum ApprovalStatus {
-    Pending(PendingApproval),
-    Approved { token: String },
+    Pending {
+        req: PendingApproval,
+        public_key_b64: String,
+    },
+    Approved {
+        token: String,
+    },
     Denied,
 }
 
@@ -136,7 +141,7 @@ impl AuthManager {
             .expect("approvals lock")
             .values()
             .filter_map(|v| match v {
-                ApprovalStatus::Pending(p) => Some(p.clone()),
+                ApprovalStatus::Pending { req, .. } => Some(req.clone()),
                 _ => None,
             })
             .collect()
@@ -151,7 +156,11 @@ impl AuthManager {
         let Some(entry) = approvals.get_mut(request_id) else {
             return Err((StatusCode::NOT_FOUND, "Approval request not found".into()));
         };
-        let ApprovalStatus::Pending(req) = entry.clone() else {
+        let ApprovalStatus::Pending {
+            req,
+            public_key_b64,
+        } = entry.clone()
+        else {
             return Err((StatusCode::BAD_REQUEST, "Approval already decided".into()));
         };
         if approved {
@@ -159,7 +168,7 @@ impl AuthManager {
                 req.device_id.clone(),
                 req.device_name.clone(),
                 req.os,
-                String::new(),
+                public_key_b64,
             );
             let token = self.issue_session(req.device_id, req.device_name);
             *entry = ApprovalStatus::Approved { token };
@@ -175,7 +184,7 @@ impl AuthManager {
     ) -> Result<Option<String>, (StatusCode, String)> {
         let approvals = self.approvals.lock().expect("approvals lock");
         match approvals.get(request_id) {
-            Some(ApprovalStatus::Pending(_)) => Ok(None),
+            Some(ApprovalStatus::Pending { .. }) => Ok(None),
             Some(ApprovalStatus::Approved { token }) => Ok(Some(token.clone())),
             Some(ApprovalStatus::Denied) => {
                 Err((StatusCode::FORBIDDEN, "Pairing denied by host".into()))
@@ -236,10 +245,13 @@ impl AuthManager {
             remote_addr: ip.to_string(),
             created_at: Utc::now().timestamp(),
         };
-        self.approvals
-            .lock()
-            .expect("approvals lock")
-            .insert(request_id.clone(), ApprovalStatus::Pending(req));
+        self.approvals.lock().expect("approvals lock").insert(
+            request_id.clone(),
+            ApprovalStatus::Pending {
+                req,
+                public_key_b64: public_key_b64.unwrap_or_default(),
+            },
+        );
 
         tracing::warn!(
             request_id = %request_id,

@@ -13,11 +13,29 @@ use crate::config::HostStore;
 use crate::discovery::discover_lan_hosts;
 
 #[derive(Debug, Deserialize)]
-struct PairApiResp {
-    status: String,
-    token: Option<String>,
-    request_id: Option<String>,
-    host: Option<HostInfo>,
+pub(crate) struct PairApiResp {
+    pub status: String,
+    pub token: Option<String>,
+    pub request_id: Option<String>,
+    #[allow(dead_code)]
+    pub host: Option<HostInfo>,
+}
+
+pub(crate) async fn parse_api_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T> {
+    let status = resp.status();
+    let bytes = resp.bytes().await?;
+    if !status.is_success() {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Some(msg) = val.get("error").and_then(|v| v.as_str()) {
+                bail!("{msg} ({status})");
+            }
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        bail!("HTTP {status}: {text}");
+    }
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 pub async fn run_connect(
@@ -111,26 +129,24 @@ fn resolve_target_url(target: &str) -> Result<String> {
     bail!("Could not resolve host '{target}'. Pass a URL like http://192.168.1.50:8484 or --relay")
 }
 
-async fn try_ed25519_login(
+pub(crate) async fn try_ed25519_login(
     client: &reqwest::Client,
     base_url: &str,
     store: &HostStore,
 ) -> Result<String> {
-    let ch_res = client
+    let resp = client
         .post(format!("{base_url}/api/auth/challenge"))
         .json(&json!({ "device_id": store.identity.device_id }))
         .send()
-        .await?
-        .error_for_status()?
-        .json::<serde_json::Value>()
         .await?;
+    let ch_res: serde_json::Value = parse_api_json(resp).await?;
 
     let challenge = ch_res["challenge_b64"]
         .as_str()
         .context("missing challenge_b64")?;
     let sig = store.identity.sign_challenge(challenge)?;
 
-    let ver: PairApiResp = client
+    let ver_resp = client
         .post(format!("{base_url}/api/auth/verify"))
         .json(&json!({
             "device_id": store.identity.device_id,
@@ -138,22 +154,20 @@ async fn try_ed25519_login(
             "signature_b64": sig,
         }))
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+    let ver: PairApiResp = parse_api_json(ver_resp).await?;
 
     ver.token.context("missing session token")
 }
 
-async fn pair_over_http(
+pub(crate) async fn submit_pair_request(
     client: &reqwest::Client,
     base_url: &str,
     store: &HostStore,
     code: &str,
-) -> Result<String> {
+) -> Result<PairApiResp> {
     let host_name = store.config.read().expect("cfg").host_name.clone();
-    let res: PairApiResp = client
+    let resp = client
         .post(format!("{base_url}/api/auth/pair"))
         .json(&json!({
             "code": code,
@@ -163,10 +177,31 @@ async fn pair_over_http(
             "public_key_b64": store.identity.public_key_b64,
         }))
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+    parse_api_json(resp).await
+}
+
+pub(crate) async fn poll_pair_status_once(
+    client: &reqwest::Client,
+    base_url: &str,
+    request_id: &str,
+) -> Result<PairApiResp> {
+    let resp = client
+        .get(format!(
+            "{base_url}/api/auth/pair/status?request_id={request_id}"
+        ))
+        .send()
+        .await?;
+    parse_api_json(resp).await
+}
+
+async fn pair_over_http(
+    client: &reqwest::Client,
+    base_url: &str,
+    store: &HostStore,
+    code: &str,
+) -> Result<String> {
+    let res = submit_pair_request(client, base_url, store, code).await?;
 
     if res.status == "approved" {
         return res.token.context("approved without token");
@@ -176,15 +211,7 @@ async fn pair_over_http(
     println!("Waiting for host approval (request {req_id})...");
     for _ in 0..60 {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let st: PairApiResp = client
-            .get(format!(
-                "{base_url}/api/auth/pair/status?request_id={req_id}"
-            ))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let st = poll_pair_status_once(client, base_url, &req_id).await?;
         if st.status == "approved" {
             let _ = st.host;
             return st.token.context("approved without token");
@@ -201,7 +228,7 @@ fn prompt_line(prompt: &str) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
-fn open_in_browser(url: &str) {
+pub(crate) fn open_in_browser(url: &str) {
     #[cfg(target_os = "linux")]
     let _ = Command::new("xdg-open").arg(url).spawn();
     #[cfg(target_os = "macos")]

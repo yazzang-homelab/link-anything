@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Link Anything
+Comment=Cross-platform remote desktop, file explorer, and media streaming
+Exec=link-anything gui
+Icon=preferences-desktop-remote-desktop
+Terminal=false
+Categories=Network;RemoteAccess;Utility;
+Keywords=remote;desktop;vnc;webrtc;tailscale;files;

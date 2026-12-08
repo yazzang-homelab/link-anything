@@ -11,6 +11,10 @@ description = "Cross-platform host daemon, embedded PWA server, and CLI client f
 name = "link-anything"
 path = "src/main.rs"
 
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:egui"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
@@ -19,6 +23,8 @@ base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
+eframe = { workspace = true, optional = true }
+egui = { workspace = true, optional = true }
 futures-util.workspace = true
 image.workspace = true
 link-capture = { path = "../link-capture" }

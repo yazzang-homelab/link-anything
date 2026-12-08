@@ -3,6 +3,8 @@ mod client_cli;
 mod config;
 mod discovery;
 mod files;
+#[cfg(feature = "gui")]
+mod gui;
 mod rtc;
 mod server;
 mod tls;
@@ -35,11 +37,32 @@ use crate::tls::load_or_create_tls_config;
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Launch the native desktop GUI (default when no subcommand is given)
+    Gui {
+        #[arg(long)]
+        start_host: bool,
+        #[arg(long)]
+        bind: Option<String>,
+        #[arg(long)]
+        tls: bool,
+        #[arg(long)]
+        relay: Option<String>,
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(long)]
+        auto_approve: bool,
+        #[arg(long)]
+        connect: Option<String>,
+        #[arg(long)]
+        code: Option<String>,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+    },
     /// Start the host daemon (embedded PWA + WebRTC/WS remote desktop + files + video)
     Host {
         #[arg(long, default_value = "0.0.0.0:8484")]
@@ -91,8 +114,7 @@ enum Commands {
     Doctor,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -101,7 +123,67 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    match cli.command {
+    let cmd = match cli.command {
+        Some(c) => c,
+        None => {
+            #[cfg(feature = "gui")]
+            {
+                return gui::run_gui(gui::GuiLaunchOptions::default());
+            }
+            #[cfg(not(feature = "gui"))]
+            {
+                use clap::CommandFactory;
+                Cli::command().print_help()?;
+                println!();
+                return Ok(());
+            }
+        }
+    };
+
+    match cmd {
+        Commands::Gui {
+            start_host,
+            bind,
+            tls,
+            relay,
+            backend,
+            auto_approve,
+            connect,
+            code,
+            config_dir,
+        } => {
+            #[cfg(feature = "gui")]
+            {
+                gui::run_gui(gui::GuiLaunchOptions {
+                    start_host,
+                    bind,
+                    tls,
+                    relay,
+                    backend,
+                    auto_approve,
+                    connect_target: connect,
+                    connect_code: code,
+                    config_dir,
+                })?;
+            }
+            #[cfg(not(feature = "gui"))]
+            {
+                let _ = (
+                    start_host,
+                    bind,
+                    tls,
+                    relay,
+                    backend,
+                    auto_approve,
+                    connect,
+                    code,
+                    config_dir,
+                );
+                anyhow::bail!(
+                    "Built without `gui` feature; rebuild with default features or run `link-anything host`"
+                );
+            }
+        }
         Commands::Host {
             bind,
             tls,
@@ -111,69 +193,73 @@ async fn main() -> Result<()> {
             share_roots,
             config_dir,
         } => {
-            let store = HostStore::load_or_init(config_dir)?;
-            {
-                let mut cfg = store.config.write().expect("cfg lock");
-                cfg.bind = bind.clone();
-                if tls {
-                    cfg.tls = true;
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async move {
+                let store = HostStore::load_or_init(config_dir)?;
+                {
+                    let mut cfg = store.config.write().expect("cfg lock");
+                    cfg.bind = bind.clone();
+                    if tls {
+                        cfg.tls = true;
+                    }
+                    if relay.is_some() {
+                        cfg.relay_url = relay.clone();
+                    }
+                    if CaptureBackend::parse(&backend).is_some() {
+                        cfg.capture_backend = backend;
+                    }
+                    if auto_approve {
+                        cfg.auto_approve = true;
+                    }
+                    if !share_roots.is_empty() {
+                        cfg.shared_roots = share_roots;
+                    }
                 }
-                if relay.is_some() {
-                    cfg.relay_url = relay.clone();
+                let _ = store.save_config();
+
+                let use_tls = store.config.read().expect("cfg").tls;
+                let active_relay = store.config.read().expect("cfg").relay_url.clone();
+                let host_name = store.config.read().expect("cfg").host_name.clone();
+
+                let state = AppState::new(Arc::clone(&store));
+                let code = formatted_code(&state.auth.current_code());
+
+                let addr: SocketAddr = bind.parse()?;
+                let _mdns = MdnsAdvertiser::start(
+                    &store.identity.device_id,
+                    &host_name,
+                    addr.port(),
+                    use_tls,
+                    env!("CARGO_PKG_VERSION"),
+                );
+
+                if let Some(relay_url) = active_relay.clone() {
+                    let st = Arc::clone(&store);
+                    let hub = Arc::clone(&state.remote);
+                    let raw_code = state.auth.current_code();
+                    tokio::spawn(async move {
+                        run_relay_bridge(relay_url, raw_code, st, hub).await;
+                    });
                 }
-                if CaptureBackend::parse(&backend).is_some() {
-                    cfg.capture_backend = backend;
-                }
-                if auto_approve {
-                    cfg.auto_approve = true;
-                }
-                if !share_roots.is_empty() {
-                    cfg.shared_roots = share_roots;
-                }
-            }
-            let _ = store.save_config();
 
-            let use_tls = store.config.read().expect("cfg").tls;
-            let active_relay = store.config.read().expect("cfg").relay_url.clone();
-            let host_name = store.config.read().expect("cfg").host_name.clone();
+                let app = build_router(state);
+                print_host_banner(addr.port(), use_tls, &code, active_relay.as_deref());
 
-            let state = AppState::new(Arc::clone(&store));
-            let code = formatted_code(&state.auth.current_code());
-
-            let addr: SocketAddr = bind.parse()?;
-            let _mdns = MdnsAdvertiser::start(
-                &store.identity.device_id,
-                &host_name,
-                addr.port(),
-                use_tls,
-                env!("CARGO_PKG_VERSION"),
-            );
-
-            if let Some(relay_url) = active_relay.clone() {
-                let st = Arc::clone(&store);
-                let hub = Arc::clone(&state.remote);
-                let raw_code = state.auth.current_code();
-                tokio::spawn(async move {
-                    run_relay_bridge(relay_url, raw_code, st, hub).await;
-                });
-            }
-
-            let app = build_router(state);
-            print_host_banner(addr.port(), use_tls, &code, active_relay.as_deref());
-
-            if use_tls {
-                let tls_cfg = load_or_create_tls_config(&store.config_dir).await?;
-                axum_server::bind_rustls(addr, tls_cfg)
-                    .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                if use_tls {
+                    let tls_cfg = load_or_create_tls_config(&store.config_dir).await?;
+                    axum_server::bind_rustls(addr, tls_cfg)
+                        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                        .await?;
+                } else {
+                    let listener = TcpListener::bind(addr).await?;
+                    axum::serve(
+                        listener,
+                        app.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
                     .await?;
-            } else {
-                let listener = TcpListener::bind(addr).await?;
-                axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .await?;
-            }
+                }
+                Ok::<(), anyhow::Error>(())
+            })?;
         }
         Commands::Relay {
             bind,
@@ -182,21 +268,27 @@ async fn main() -> Result<()> {
             turn_username,
             turn_credential,
         } => {
-            let state = Arc::new(RelayState::new(RelayConfig {
-                stun_urls,
-                turn_urls,
-                turn_username,
-                turn_credential,
-                room_ttl: Duration::from_secs(900),
-            }));
-            let app = link_relay::build_router(state);
-            let listener = TcpListener::bind(&bind).await?;
-            println!("link-anything relay listening on {bind} (/ws/relay, /health, /ice-config)");
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await?;
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async move {
+                let state = Arc::new(RelayState::new(RelayConfig {
+                    stun_urls,
+                    turn_urls,
+                    turn_username,
+                    turn_credential,
+                    room_ttl: Duration::from_secs(900),
+                }));
+                let app = link_relay::build_router(state);
+                let listener = TcpListener::bind(&bind).await?;
+                println!(
+                    "link-anything relay listening on {bind} (/ws/relay, /health, /ice-config)"
+                );
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await?;
+                Ok::<(), anyhow::Error>(())
+            })?;
         }
         Commands::Connect {
             target,
@@ -204,7 +296,13 @@ async fn main() -> Result<()> {
             code,
             open,
         } => {
-            client_cli::run_connect(&target, relay.as_deref(), code.as_deref(), open).await?;
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(client_cli::run_connect(
+                &target,
+                relay.as_deref(),
+                code.as_deref(),
+                open,
+            ))?;
         }
         Commands::Devices { scan, revoke } => {
             client_cli::run_devices(scan, revoke.as_deref())?;
