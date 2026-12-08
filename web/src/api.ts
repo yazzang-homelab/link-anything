@@ -1,3 +1,9 @@
+export type TransportMode = 'auto' | 'web-rtc' | 'ws-mjpeg' | 'ws-h264' | 'ws-tile';
+
+export type InputRole = 'controller' | 'view_only';
+
+export type ArbitrationPolicy = 'shared' | 'single_lock' | 'host_priority';
+
 export interface DisplayInfo {
   id: string;
   name: string;
@@ -36,6 +42,31 @@ export interface HostInfo {
   displays: DisplayInfo[];
   capabilities: HostCapabilities;
   permissions: HostPermissions;
+}
+
+export interface ViewerSessionInfo {
+  session_id: string;
+  device_id: string;
+  device_name: string;
+  os: string;
+  transport: string;
+  display_id: string;
+  role: InputRole;
+  has_input_lock: boolean;
+  fps: number;
+  bitrate_kbps: number;
+  rtt_ms?: number | null;
+  dropped_frames: number;
+  connected_at: number;
+  last_input_at?: number | null;
+}
+
+export interface HostSessionSummary {
+  policy: ArbitrationPolicy;
+  lock_holder_session_id?: string | null;
+  encoder_backend: string;
+  capture_backend: string;
+  viewers: ViewerSessionInfo[];
 }
 
 export interface FileEntry {
@@ -135,6 +166,10 @@ export function getOrCreateViewerId(): string {
   return id;
 }
 
+export function getSavedDeviceName(): string {
+  return localStorage.getItem('link_device_name') || navigator.platform || 'Web Viewer';
+}
+
 export function getSavedToken(): string | null {
   return localStorage.getItem('link_session_token');
 }
@@ -223,6 +258,42 @@ export async function fetchHostInfo(): Promise<HostInfo> {
   return apiFetch<HostInfo>('/api/host');
 }
 
+export async function fetchRemoteDisplays(): Promise<DisplayInfo[]> {
+  return apiFetch<DisplayInfo[]>('/api/remote/displays');
+}
+
+export async function fetchRemoteSessions(): Promise<HostSessionSummary> {
+  return apiFetch<HostSessionSummary>('/api/remote/sessions');
+}
+
+export async function setArbitrationPolicy(policy: ArbitrationPolicy): Promise<HostSessionSummary> {
+  return apiFetch<HostSessionSummary>('/api/remote/sessions/policy', {
+    method: 'POST',
+    body: JSON.stringify({ policy }),
+  });
+}
+
+export async function setSessionRole(
+  sessionId: string,
+  role: InputRole,
+  grantLock?: boolean,
+): Promise<unknown> {
+  const body: { role: InputRole; grant_lock?: boolean } = { role };
+  if (grantLock !== undefined) {
+    body.grant_lock = grantLock;
+  }
+  return apiFetch(`/api/remote/sessions/${encodeURIComponent(sessionId)}/role`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function kickSession(sessionId: string): Promise<unknown> {
+  return apiFetch(`/api/remote/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+  });
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   const units = ['KB', 'MB', 'GB', 'TB'];
@@ -243,4 +314,11 @@ export function formatDuration(sec?: number): string {
   const r = s % 60;
   if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
   return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+export function escapeHtml(s: string): string {
+  return s.replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] || c),
+  );
 }

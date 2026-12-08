@@ -9,9 +9,10 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::process::Command;
 
-use link_protocol::{InputEvent, MouseBtn};
+use link_protocol::{DisplayInfo, InputEvent, MouseBtn};
 
 use super::x11::X11InputInjector;
+use crate::displays::map_normalized_to_u16_virtual;
 use crate::{command_exists, CaptureError, InputInjector};
 
 const EV_SYN: u16 = 0x00;
@@ -85,6 +86,7 @@ struct UinputAbsSetup {
 /// Virtual keyboard + pointer created via `/dev/uinput`.
 pub struct UInputInjector {
     file: File,
+    displays: Vec<DisplayInfo>,
 }
 
 impl UInputInjector {
@@ -158,7 +160,10 @@ impl UInputInjector {
             }
         }
 
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            displays: Vec::new(),
+        })
     }
 
     fn emit(&mut self, type_: u16, code: u16, value: i32) -> Result<(), CaptureError> {
@@ -193,11 +198,17 @@ impl Drop for UInputInjector {
 }
 
 impl InputInjector for UInputInjector {
+    fn update_displays(&mut self, displays: &[DisplayInfo]) {
+        if !displays.is_empty() {
+            self.displays = displays.to_vec();
+        }
+    }
+
     fn inject(&mut self, event: &InputEvent) -> Result<(), CaptureError> {
         match event {
-            InputEvent::MouseMoveAbs { x, y, .. } => {
-                let ax = (x.clamp(0.0, 1.0) * 65535.0).round() as i32;
-                let ay = (y.clamp(0.0, 1.0) * 65535.0).round() as i32;
+            InputEvent::MouseMoveAbs { x, y, display_id } => {
+                let (ax, ay) =
+                    map_normalized_to_u16_virtual(&self.displays, display_id.as_deref(), *x, *y);
                 self.emit(EV_ABS, ABS_X, ax)?;
                 self.emit(EV_ABS, ABS_Y, ay)?;
                 self.syn()?;
@@ -256,6 +267,10 @@ impl InputInjector for UInputInjector {
 }
 
 impl InputInjector for X11InputInjector {
+    fn update_displays(&mut self, displays: &[DisplayInfo]) {
+        self.set_displays(displays);
+    }
+
     fn inject(&mut self, event: &InputEvent) -> Result<(), CaptureError> {
         match event {
             InputEvent::MouseMoveAbs { x, y, display_id } => {

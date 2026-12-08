@@ -106,6 +106,56 @@ pub enum TransportMode {
     Auto,
     WebRtc,
     WsMjpeg,
+    WsH264,
+    WsTile,
+}
+
+/// Input control role assigned to a connected viewer session.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InputRole {
+    #[default]
+    Controller,
+    ViewOnly,
+}
+
+/// Multi-viewer input arbitration policy enforced by the host.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ArbitrationPolicy {
+    #[default]
+    Shared,
+    SingleLock,
+    HostPriority,
+}
+
+/// Live telemetry and input state for a single connected viewer session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ViewerSessionInfo {
+    pub session_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub os: OsKind,
+    pub transport: String,
+    pub display_id: String,
+    pub role: InputRole,
+    pub has_input_lock: bool,
+    pub fps: f32,
+    pub bitrate_kbps: u32,
+    pub rtt_ms: Option<u32>,
+    pub dropped_frames: u64,
+    pub connected_at: i64,
+    pub last_input_at: Option<i64>,
+}
+
+/// Host-wide summary of active viewer sessions, arbitration policy, and media backends.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostSessionSummary {
+    pub policy: ArbitrationPolicy,
+    pub lock_holder_session_id: Option<String>,
+    pub encoder_backend: String,
+    pub capture_backend: String,
+    pub viewers: Vec<ViewerSessionInfo>,
 }
 
 /// WebSocket signaling protocol exchanged directly or via `link-relay`.
@@ -226,15 +276,42 @@ pub struct StreamStats {
     pub height: u32,
     pub rtt_ms: Option<u32>,
     pub dropped_frames: u64,
+    #[serde(default)]
+    pub codec: Option<String>,
+    #[serde(default)]
+    pub encoder_backend: Option<String>,
+    #[serde(default)]
+    pub encode_ms: Option<f32>,
 }
 
 /// Control messages sent over WebRTC DataChannel (`control`) or WebSocket text frames.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMessage {
+    Hello {
+        #[serde(default)]
+        viewer_id: Option<String>,
+        #[serde(default)]
+        device_name: Option<String>,
+        #[serde(default)]
+        os: Option<OsKind>,
+        #[serde(default)]
+        supports_h264: bool,
+        #[serde(default)]
+        supports_tile: bool,
+        #[serde(default)]
+        preferred_transport: Option<TransportMode>,
+        #[serde(default)]
+        audio_only: bool,
+    },
     Input(InputEvent),
     SelectDisplay {
         id: String,
+    },
+    DisplaySelected {
+        id: String,
+        width: u32,
+        height: u32,
     },
     SetQuality {
         preset: QualityPreset,
@@ -263,10 +340,27 @@ pub enum ControlMessage {
     },
     SwitchTransport {
         mode: TransportMode,
+        #[serde(default)]
+        audio_only: bool,
     },
     DisplaysUpdated {
         displays: Vec<DisplayInfo>,
     },
+    SessionState {
+        session_id: String,
+        role: InputRole,
+        policy: ArbitrationPolicy,
+        lock_holder: Option<String>,
+        active_display: String,
+        encoder_backend: String,
+        capture_backend: String,
+        viewer_count: usize,
+    },
+    ViewersUpdated {
+        summary: HostSessionSummary,
+    },
+    RequestInputControl,
+    ReleaseInputControl,
 }
 
 /// File metadata returned by the File Explorer API.
@@ -395,7 +489,74 @@ mod tests {
             },
             ControlMessage::SwitchTransport {
                 mode: TransportMode::WebRtc,
+                audio_only: false,
             },
+            ControlMessage::SwitchTransport {
+                mode: TransportMode::WsH264,
+                audio_only: true,
+            },
+            ControlMessage::Hello {
+                viewer_id: Some("viewer-1".into()),
+                device_name: Some("Desktop Viewer".into()),
+                os: Some(OsKind::Linux),
+                supports_h264: true,
+                supports_tile: true,
+                preferred_transport: Some(TransportMode::WsH264),
+                audio_only: false,
+            },
+            ControlMessage::SessionState {
+                session_id: "sess-1".into(),
+                role: InputRole::Controller,
+                policy: ArbitrationPolicy::SingleLock,
+                lock_holder: Some("sess-1".into()),
+                active_display: "disp-0".into(),
+                encoder_backend: "openh264".into(),
+                capture_backend: "x11-shm".into(),
+                viewer_count: 2,
+            },
+            ControlMessage::ViewersUpdated {
+                summary: HostSessionSummary {
+                    policy: ArbitrationPolicy::HostPriority,
+                    lock_holder_session_id: Some("sess-1".into()),
+                    encoder_backend: "h264_nvenc".into(),
+                    capture_backend: "windows-dxgi".into(),
+                    viewers: vec![ViewerSessionInfo {
+                        session_id: "sess-1".into(),
+                        device_id: "dev-abc".into(),
+                        device_name: "Laptop".into(),
+                        os: OsKind::MacOs,
+                        transport: "ws-h264".into(),
+                        display_id: "disp-0".into(),
+                        role: InputRole::ViewOnly,
+                        has_input_lock: false,
+                        fps: 60.0,
+                        bitrate_kbps: 6000,
+                        rtt_ms: Some(4),
+                        dropped_frames: 0,
+                        connected_at: 1_700_000_000,
+                        last_input_at: Some(1_700_000_010),
+                    }],
+                },
+            },
+            ControlMessage::RequestInputControl,
+            ControlMessage::ReleaseInputControl,
+            ControlMessage::DisplaySelected {
+                id: "disp-1".into(),
+                width: 2560,
+                height: 1440,
+            },
+            ControlMessage::Stats(StreamStats {
+                transport: "ws-h264".into(),
+                fps: 60.0,
+                bitrate_kbps: 5800,
+                width: 1920,
+                height: 1080,
+                rtt_ms: Some(3),
+                dropped_frames: 1,
+                codec: Some("h264".into()),
+                encoder_backend: Some("h264_nvenc".into()),
+                encode_ms: Some(1.8),
+            }),
         ];
 
         for msg in msgs {
@@ -403,6 +564,147 @@ mod tests {
             let parsed: ControlMessage = serde_json::from_str(&json).expect("deserialize");
             assert_eq!(msg, parsed);
         }
+    }
+
+    #[test]
+    fn transport_mode_and_arbitration_serde() {
+        let modes = [
+            (TransportMode::Auto, "\"auto\""),
+            (TransportMode::WebRtc, "\"web-rtc\""),
+            (TransportMode::WsMjpeg, "\"ws-mjpeg\""),
+            (TransportMode::WsH264, "\"ws-h264\""),
+            (TransportMode::WsTile, "\"ws-tile\""),
+        ];
+        for (mode, expected) in modes {
+            let json = serde_json::to_string(&mode).expect("serialize mode");
+            assert_eq!(json, expected);
+            let parsed: TransportMode = serde_json::from_str(&json).expect("deserialize mode");
+            assert_eq!(parsed, mode);
+        }
+
+        let roles = [
+            (InputRole::Controller, "\"controller\""),
+            (InputRole::ViewOnly, "\"view_only\""),
+        ];
+        for (role, expected) in roles {
+            let json = serde_json::to_string(&role).expect("serialize role");
+            assert_eq!(json, expected);
+            let parsed: InputRole = serde_json::from_str(&json).expect("deserialize role");
+            assert_eq!(parsed, role);
+        }
+
+        let policies = [
+            (ArbitrationPolicy::Shared, "\"shared\""),
+            (ArbitrationPolicy::SingleLock, "\"single_lock\""),
+            (ArbitrationPolicy::HostPriority, "\"host_priority\""),
+        ];
+        for (policy, expected) in policies {
+            let json = serde_json::to_string(&policy).expect("serialize policy");
+            assert_eq!(json, expected);
+            let parsed: ArbitrationPolicy =
+                serde_json::from_str(&json).expect("deserialize policy");
+            assert_eq!(parsed, policy);
+        }
+    }
+
+    #[test]
+    fn v0_1_1_backward_compatibility() {
+        // SwitchTransport without audio_only field
+        let legacy_switch = r#"{"type":"switch_transport","mode":"web-rtc"}"#;
+        let parsed: ControlMessage =
+            serde_json::from_str(legacy_switch).expect("deserialize legacy switch_transport");
+        assert_eq!(
+            parsed,
+            ControlMessage::SwitchTransport {
+                mode: TransportMode::WebRtc,
+                audio_only: false,
+            }
+        );
+
+        // StreamStats without codec, encoder_backend, encode_ms
+        let legacy_stats = r#"{
+            "transport": "ws-mjpeg",
+            "fps": 29.5,
+            "bitrate_kbps": 12400,
+            "width": 1920,
+            "height": 1080,
+            "rtt_ms": 12,
+            "dropped_frames": 3
+        }"#;
+        let parsed_stats: StreamStats =
+            serde_json::from_str(legacy_stats).expect("deserialize legacy StreamStats");
+        assert_eq!(
+            parsed_stats,
+            StreamStats {
+                transport: "ws-mjpeg".into(),
+                fps: 29.5,
+                bitrate_kbps: 12400,
+                width: 1920,
+                height: 1080,
+                rtt_ms: Some(12),
+                dropped_frames: 3,
+                codec: None,
+                encoder_backend: None,
+                encode_ms: None,
+            }
+        );
+
+        // ControlMessage::Stats wrapping legacy StreamStats JSON
+        let legacy_stats_msg = r#"{
+            "type": "stats",
+            "transport": "webrtc",
+            "fps": 30.0,
+            "bitrate_kbps": 4000,
+            "width": 1280,
+            "height": 720,
+            "rtt_ms": null,
+            "dropped_frames": 0
+        }"#;
+        let parsed_stats_msg: ControlMessage =
+            serde_json::from_str(legacy_stats_msg).expect("deserialize legacy stats msg");
+        assert_eq!(
+            parsed_stats_msg,
+            ControlMessage::Stats(StreamStats {
+                transport: "webrtc".into(),
+                fps: 30.0,
+                bitrate_kbps: 4000,
+                width: 1280,
+                height: 720,
+                rtt_ms: None,
+                dropped_frames: 0,
+                codec: None,
+                encoder_backend: None,
+                encode_ms: None,
+            })
+        );
+
+        // Hello with minimal/defaulted fields
+        let minimal_hello = r#"{"type":"hello"}"#;
+        let parsed_hello: ControlMessage =
+            serde_json::from_str(minimal_hello).expect("deserialize minimal hello");
+        assert_eq!(
+            parsed_hello,
+            ControlMessage::Hello {
+                viewer_id: None,
+                device_name: None,
+                os: None,
+                supports_h264: false,
+                supports_tile: false,
+                preferred_transport: None,
+                audio_only: false,
+            }
+        );
+
+        // Legacy DisplaysUpdated & SelectDisplay
+        let legacy_select = r#"{"type":"select_display","id":"disp-0"}"#;
+        let parsed_select: ControlMessage =
+            serde_json::from_str(legacy_select).expect("deserialize select_display");
+        assert_eq!(
+            parsed_select,
+            ControlMessage::SelectDisplay {
+                id: "disp-0".into()
+            }
+        );
     }
 
     #[test]

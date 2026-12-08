@@ -1,6 +1,7 @@
 //! Cross-platform screen capture, video encoding, audio loopback capture,
 //! input injection, and clipboard abstraction for `link-anything`.
 
+pub mod displays;
 pub mod encoder;
 pub mod headless;
 
@@ -34,14 +35,15 @@ pub enum CaptureError {
     Other(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PixelFormat {
+    #[default]
     Bgra,
     Rgba,
 }
 
 /// Raw uncompressed frame captured from a host monitor.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RawFrame {
     pub width: u32,
     pub height: u32,
@@ -49,6 +51,62 @@ pub struct RawFrame {
     pub format: PixelFormat,
     pub data: Vec<u8>,
     pub timestamp_ms: u64,
+}
+
+/// Rectangular pixel region that changed between frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Outcome of an incremental/zero-copy `ScreenCapturer::capture_into` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureStatus {
+    Captured {
+        dirty_rects: Vec<DirtyRect>,
+        frame_seq: u64,
+    },
+    Unchanged,
+}
+
+/// Computes a fast 64-bit content hash over active pixel rows of `frame`.
+pub fn fast_frame_hash(frame: &RawFrame) -> u64 {
+    const K0: u64 = 0x517c_c1b7_2722_0a95;
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h0 = (frame.width as u64).wrapping_mul(K0)
+        ^ ((frame.height as u64) << 32)
+        ^ (frame.format as u64);
+    let mut h1 = K1 ^ (frame.data.len() as u64);
+
+    let row_bytes = (frame.width as usize).saturating_mul(4);
+    let stride = (frame.stride as usize).max(row_bytes);
+    if row_bytes == 0 || frame.height == 0 || frame.data.is_empty() {
+        return h0 ^ h1;
+    }
+
+    for y in 0..frame.height as usize {
+        let start = y.saturating_mul(stride);
+        let end = start.saturating_add(row_bytes);
+        if end > frame.data.len() {
+            break;
+        }
+        let row = &frame.data[start..end];
+        let (chunks, rem) = row.as_chunks::<16>();
+        for c in chunks {
+            let w0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+            h0 = h0.wrapping_add(w0).wrapping_mul(K0);
+            h1 = h1.wrapping_add(w1).wrapping_mul(K1);
+        }
+        for &b in rem {
+            h0 = (h0 ^ (b as u64)).wrapping_mul(K0);
+        }
+    }
+
+    h0 ^ h1.rotate_left(27)
 }
 
 /// Requested capture backend.
@@ -76,13 +134,51 @@ impl CaptureBackend {
 /// Captures desktop monitors as raw BGRA/RGBA frames.
 pub trait ScreenCapturer: Send {
     fn displays(&self) -> Vec<DisplayInfo>;
+    fn refresh_displays(&mut self) -> Vec<DisplayInfo> {
+        self.displays()
+    }
     fn capture_frame(&mut self, display_id: Option<&str>) -> Result<RawFrame, CaptureError>;
+    fn capture_into(
+        &mut self,
+        display_id: Option<&str>,
+        out: &mut RawFrame,
+    ) -> Result<CaptureStatus, CaptureError> {
+        let prev_ready = !out.data.is_empty();
+        let prev_hash = if prev_ready {
+            Some(fast_frame_hash(out))
+        } else {
+            None
+        };
+        let frame = self.capture_frame(display_id)?;
+        let new_hash = fast_frame_hash(&frame);
+        let same = prev_ready
+            && prev_hash == Some(new_hash)
+            && out.width == frame.width
+            && out.height == frame.height
+            && out.stride == frame.stride
+            && out.format == frame.format;
+        *out = frame;
+        if same {
+            Ok(CaptureStatus::Unchanged)
+        } else {
+            Ok(CaptureStatus::Captured {
+                dirty_rects: vec![DirtyRect {
+                    x: 0,
+                    y: 0,
+                    width: out.width,
+                    height: out.height,
+                }],
+                frame_seq: out.timestamp_ms.max(1),
+            })
+        }
+    }
     fn backend_name(&self) -> &'static str;
 }
 
 /// Injects mouse, keyboard, and IME events on the host.
 pub trait InputInjector: Send {
     fn inject(&mut self, event: &InputEvent) -> Result<(), CaptureError>;
+    fn update_displays(&mut self, _displays: &[DisplayInfo]) {}
     fn backend_name(&self) -> &'static str;
 }
 
@@ -269,6 +365,12 @@ pub fn detect_capabilities(
         ffmpeg_available,
         hw_encoders,
     }
+}
+
+/// Enables Per-Monitor V2 DPI awareness on Windows (no-op on other platforms).
+pub fn enable_per_monitor_dpi_awareness() {
+    #[cfg(target_os = "windows")]
+    windows::enable_per_monitor_dpi_awareness();
 }
 
 #[cfg(unix)]

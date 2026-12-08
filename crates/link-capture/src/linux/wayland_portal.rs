@@ -11,17 +11,22 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy};
 
 use super::pipewire_dl::PipeWireVideoReceiver;
-use crate::{CaptureError, RawFrame, ScreenCapturer};
+use crate::{CaptureError, CaptureStatus, RawFrame, ScreenCapturer};
 
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 
-/// Wayland `xdg-desktop-portal` ScreenCast + PipeWire video capturer.
-pub struct WaylandPortalCapturer {
-    displays: Vec<DisplayInfo>,
+struct PortalStream {
+    display: DisplayInfo,
     receiver: PipeWireVideoReceiver,
+    last_seq: u64,
+}
+
+/// Wayland `xdg-desktop-portal` ScreenCast + PipeWire multi-stream video capturer.
+pub struct WaylandPortalCapturer {
+    streams: Vec<PortalStream>,
 }
 
 impl WaylandPortalCapturer {
@@ -29,7 +34,7 @@ impl WaylandPortalCapturer {
         let handle = std::thread::Builder::new()
             .name("link-portal-init".into())
             .spawn(
-                move || -> Result<(OwnedFd, u32, Vec<DisplayInfo>), CaptureError> {
+                move || -> Result<(OwnedFd, Vec<(u32, DisplayInfo)>), CaptureError> {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -39,22 +44,80 @@ impl WaylandPortalCapturer {
             )
             .map_err(|e| CaptureError::Other(e.to_string()))?;
 
-        let (pw_fd, node_id, displays) = handle
+        let (pw_fd, stream_infos) = handle
             .join()
             .map_err(|_| CaptureError::Other("portal setup thread panicked".into()))??;
 
-        let receiver = PipeWireVideoReceiver::start(pw_fd, node_id)?;
-        Ok(Self { displays, receiver })
+        let mut streams = Vec::with_capacity(stream_infos.len());
+        let mut last_err = None;
+        for (node_id, display) in stream_infos {
+            let cloned_fd = pw_fd.try_clone().map_err(CaptureError::Io)?;
+            match PipeWireVideoReceiver::start(cloned_fd, node_id) {
+                Ok(receiver) => streams.push(PortalStream {
+                    display,
+                    receiver,
+                    last_seq: 0,
+                }),
+                Err(e) => {
+                    tracing::warn!(node_id, "PipeWire stream start failed: {e}");
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        if streams.is_empty() {
+            return Err(last_err.unwrap_or_else(|| {
+                CaptureError::Unavailable("failed to start any PipeWire ScreenCast stream".into())
+            }));
+        }
+
+        if !streams.iter().any(|s| s.display.primary) {
+            streams[0].display.primary = true;
+        }
+
+        Ok(Self { streams })
     }
 }
 
 impl ScreenCapturer for WaylandPortalCapturer {
     fn displays(&self) -> Vec<DisplayInfo> {
-        self.displays.clone()
+        self.streams.iter().map(|s| s.display.clone()).collect()
     }
 
-    fn capture_frame(&mut self, _display_id: Option<&str>) -> Result<RawFrame, CaptureError> {
-        self.receiver.next_frame(Duration::from_millis(500))
+    fn capture_frame(&mut self, display_id: Option<&str>) -> Result<RawFrame, CaptureError> {
+        let mut frame = RawFrame::default();
+        self.capture_into(display_id, &mut frame)?;
+        Ok(frame)
+    }
+
+    fn capture_into(
+        &mut self,
+        display_id: Option<&str>,
+        out: &mut RawFrame,
+    ) -> Result<CaptureStatus, CaptureError> {
+        let idx = match display_id {
+            Some(id) => self
+                .streams
+                .iter()
+                .position(|s| s.display.id == id)
+                .ok_or_else(|| CaptureError::InvalidDisplay(id.to_string()))?,
+            None => self
+                .streams
+                .iter()
+                .position(|s| s.display.primary)
+                .unwrap_or(0),
+        };
+
+        let stream = &mut self.streams[idx];
+        let status =
+            stream
+                .receiver
+                .capture_into(&mut stream.last_seq, out, Duration::from_millis(500))?;
+        if matches!(status, CaptureStatus::Captured { .. }) && out.width > 0 && out.height > 0 {
+            stream.display.width = out.width;
+            stream.display.height = out.height;
+        }
+        Ok(status)
     }
 
     fn backend_name(&self) -> &'static str {
@@ -90,7 +153,7 @@ pub fn is_screencast_portal_available() -> bool {
     handle.join().unwrap_or(false)
 }
 
-async fn open_screencast_session() -> Result<(OwnedFd, u32, Vec<DisplayInfo>), CaptureError> {
+async fn open_screencast_session() -> Result<(OwnedFd, Vec<(u32, DisplayInfo)>), CaptureError> {
     let conn = Connection::session()
         .await
         .map_err(|e| CaptureError::Unavailable(format!("session D-Bus unavailable: {e}")))?;
@@ -126,13 +189,13 @@ async fn open_screencast_session() -> Result<(OwnedFd, u32, Vec<DisplayInfo>), C
     let session_obj = ObjectPath::try_from(session_handle.as_str())
         .map_err(|e| CaptureError::Other(e.to_string()))?;
 
-    // 2. SelectSources (Monitor = 1, Embedded cursor = 2)
+    // 2. SelectSources (Monitor = 1, multiple = true, Embedded cursor = 2)
     let req_token_2 = format!("link_sc_select_{nonce}");
     let req_path_2 = format!("/org/freedesktop/portal/desktop/request/{unique}/{req_token_2}");
     let mut select_opts: HashMap<&str, Value<'_>> = HashMap::new();
     select_opts.insert("handle_token", Value::from(req_token_2.as_str()));
     select_opts.insert("types", Value::from(1u32));
-    select_opts.insert("multiple", Value::from(false));
+    select_opts.insert("multiple", Value::from(true));
     select_opts.insert("cursor_mode", Value::from(2u32));
 
     let _ = portal_call(
@@ -159,7 +222,7 @@ async fn open_screencast_session() -> Result<(OwnedFd, u32, Vec<DisplayInfo>), C
     )
     .await?;
 
-    let (node_id, width, height) = parse_portal_streams(&start_res)?;
+    let stream_infos = parse_portal_streams(&start_res)?;
 
     // 4. OpenPipeWireRemote
     let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
@@ -168,18 +231,7 @@ async fn open_screencast_session() -> Result<(OwnedFd, u32, Vec<DisplayInfo>), C
         .await
         .map_err(|e| CaptureError::Unavailable(format!("OpenPipeWireRemote failed: {e}")))?;
 
-    let displays = vec![DisplayInfo {
-        id: format!("pw-{node_id}"),
-        name: "Wayland ScreenCast".into(),
-        width,
-        height,
-        x: 0,
-        y: 0,
-        scale: 1.0,
-        primary: true,
-    }];
-
-    Ok((pw_fd.into(), node_id, displays))
+    Ok((pw_fd.into(), stream_infos))
 }
 
 async fn portal_call<B>(
@@ -242,9 +294,9 @@ fn extract_string(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String
     }
 }
 
-fn parse_portal_streams(
+pub fn parse_portal_streams(
     results: &HashMap<String, OwnedValue>,
-) -> Result<(u32, u32, u32), CaptureError> {
+) -> Result<Vec<(u32, DisplayInfo)>, CaptureError> {
     let streams_val = results
         .get("streams")
         .ok_or_else(|| CaptureError::Unavailable("portal Start returned no streams".into()))?;
@@ -255,41 +307,183 @@ fn parse_portal_streams(
         ));
     };
 
-    let Some(first) = arr.first() else {
+    if arr.is_empty() {
         return Err(CaptureError::Unavailable(
             "portal returned empty stream list".into(),
         ));
-    };
-
-    let Value::Structure(st) = first else {
-        return Err(CaptureError::Unavailable(
-            "portal stream element is not a struct".into(),
-        ));
-    };
-
-    let fields = st.fields();
-    let node_id = match fields.first() {
-        Some(Value::U32(id)) => *id,
-        _ => {
-            return Err(CaptureError::Unavailable(
-                "portal stream missing u32 node_id".into(),
-            ))
-        }
-    };
-
-    let mut width = 1280u32;
-    let mut height = 720u32;
-    if let Some(Value::Dict(dict)) = fields.get(1) {
-        if let Ok(Some(Value::Structure(sz))) = dict.get::<_, Value<'_>>(&Value::from("size")) {
-            let sz_fields = sz.fields();
-            if let (Some(Value::I32(w)), Some(Value::I32(h))) =
-                (sz_fields.first(), sz_fields.get(1))
-            {
-                width = (*w).max(1) as u32;
-                height = (*h).max(1) as u32;
-            }
-        }
     }
 
-    Ok((node_id, width, height))
+    let mut parsed = Vec::with_capacity(arr.len());
+    let mut fallback_x = 0i32;
+
+    for (idx, item) in arr.iter().enumerate() {
+        let Value::Structure(st) = item else {
+            return Err(CaptureError::Unavailable(
+                "portal stream element is not a struct".into(),
+            ));
+        };
+
+        let fields = st.fields();
+        let node_id = match fields.first() {
+            Some(Value::U32(id)) => *id,
+            _ => {
+                return Err(CaptureError::Unavailable(
+                    "portal stream missing u32 node_id".into(),
+                ))
+            }
+        };
+
+        let mut width = 1280u32;
+        let mut height = 720u32;
+        let mut pos_opt: Option<(i32, i32)> = None;
+        let mut label_opt: Option<String> = None;
+
+        if let Some(Value::Dict(dict)) = fields.get(1) {
+            if let Ok(Some(Value::Structure(sz))) = dict.get::<_, Value<'_>>(&Value::from("size")) {
+                let sz_fields = sz.fields();
+                if let (Some(Value::I32(w)), Some(Value::I32(h))) =
+                    (sz_fields.first(), sz_fields.get(1))
+                {
+                    width = (*w).max(1) as u32;
+                    height = (*h).max(1) as u32;
+                }
+            }
+            if let Ok(Some(Value::Structure(pos))) =
+                dict.get::<_, Value<'_>>(&Value::from("position"))
+            {
+                let pos_fields = pos.fields();
+                if let (Some(Value::I32(px)), Some(Value::I32(py))) =
+                    (pos_fields.first(), pos_fields.get(1))
+                {
+                    pos_opt = Some((*px, *py));
+                }
+            }
+            if let Ok(Some(Value::Str(s))) = dict.get::<_, Value<'_>>(&Value::from("id")) {
+                let trimmed = s.as_str().trim();
+                if !trimmed.is_empty() {
+                    label_opt = Some(trimmed.to_string());
+                }
+            }
+        }
+
+        let (x, y) = match pos_opt {
+            Some((px, py)) => {
+                fallback_x = fallback_x.max(px.saturating_add(width as i32));
+                (px, py)
+            }
+            None => {
+                let x = fallback_x;
+                fallback_x = fallback_x.saturating_add(width as i32);
+                (x, 0)
+            }
+        };
+
+        let name =
+            label_opt.unwrap_or_else(|| format!("Wayland Display {} ({width}x{height})", idx + 1));
+
+        parsed.push((
+            node_id,
+            DisplayInfo {
+                id: format!("pw-{node_id}"),
+                name,
+                width,
+                height,
+                x,
+                y,
+                scale: 1.0,
+                primary: idx == 0,
+            },
+        ));
+    }
+
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zbus::zvariant::{Array, StructureBuilder};
+
+    fn make_stream_entry<'a>(
+        node_id: u32,
+        id_label: Option<&'a str>,
+        pos: Option<(i32, i32)>,
+        size: Option<(i32, i32)>,
+    ) -> Value<'a> {
+        let mut dict: HashMap<&'a str, Value<'a>> = HashMap::new();
+        if let Some(lbl) = id_label {
+            dict.insert("id", Value::from(lbl));
+        }
+        if let Some((px, py)) = pos {
+            let p_struct = StructureBuilder::new().add_field(px).add_field(py).build();
+            dict.insert("position", Value::Structure(p_struct));
+        }
+        if let Some((w, h)) = size {
+            let s_struct = StructureBuilder::new().add_field(w).add_field(h).build();
+            dict.insert("size", Value::Structure(s_struct));
+        }
+        let st = StructureBuilder::new()
+            .add_field(node_id)
+            .add_field(dict)
+            .build();
+        Value::Structure(st)
+    }
+
+    #[test]
+    fn parse_portal_streams_parses_multiple_with_explicit_and_fallback_positions() {
+        let s0 = make_stream_entry(42, Some("DP-1"), Some((0, 0)), Some((1920, 1080)));
+        let s1 = make_stream_entry(43, Some("HDMI-A-1"), Some((-1920, 0)), Some((1920, 1080)));
+        let s2 = make_stream_entry(44, None, None, Some((1280, 720)));
+
+        let sig = s0.value_signature().to_owned();
+        let mut arr = Array::new(sig);
+        arr.append(s0).unwrap();
+        arr.append(s1).unwrap();
+        arr.append(s2).unwrap();
+
+        let mut results = HashMap::new();
+        results.insert(
+            "streams".to_string(),
+            OwnedValue::try_from(Value::Array(arr)).unwrap(),
+        );
+
+        let parsed = parse_portal_streams(&results).expect("parse multi streams");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].0, 42);
+        assert_eq!(parsed[0].1.id, "pw-42");
+        assert_eq!(parsed[0].1.name, "DP-1");
+        assert_eq!((parsed[0].1.x, parsed[0].1.y), (0, 0));
+        assert!(parsed[0].1.primary);
+
+        assert_eq!(parsed[1].0, 43);
+        assert_eq!(parsed[1].1.id, "pw-43");
+        assert_eq!((parsed[1].1.x, parsed[1].1.y), (-1920, 0));
+        assert!(!parsed[1].1.primary);
+
+        assert_eq!(parsed[2].0, 44);
+        assert_eq!(parsed[2].1.id, "pw-44");
+        assert_eq!((parsed[2].1.x, parsed[2].1.y), (1920, 0));
+        assert_eq!((parsed[2].1.width, parsed[2].1.height), (1280, 720));
+    }
+
+    #[test]
+    fn parse_portal_streams_sequential_x_fallback_when_all_positions_omitted() {
+        let s0 = make_stream_entry(10, None, None, Some((2560, 1440)));
+        let s1 = make_stream_entry(11, None, None, Some((1920, 1080)));
+
+        let sig = s0.value_signature().to_owned();
+        let mut arr = Array::new(sig);
+        arr.append(s0).unwrap();
+        arr.append(s1).unwrap();
+
+        let mut results = HashMap::new();
+        results.insert(
+            "streams".to_string(),
+            OwnedValue::try_from(Value::Array(arr)).unwrap(),
+        );
+
+        let parsed = parse_portal_streams(&results).expect("parse streams");
+        assert_eq!((parsed[0].1.x, parsed[0].1.y), (0, 0));
+        assert_eq!((parsed[1].1.x, parsed[1].1.y), (2560, 0));
+    }
 }

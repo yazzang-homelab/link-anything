@@ -22,11 +22,15 @@ export class InputController {
   private mode: InputMode = 'trackpad';
   private sensitivity = 1.4;
   private displayId: string | undefined;
+  private enabled = true;
   private cursorX = 0.5;
   private cursorY = 0.5;
   private zoom = 1;
   private panX = 0;
   private panY = 0;
+
+  // Held key tracking so modifiers / keys never stick on fullscreen hotkeys or blur
+  private heldKeys = new Map<string, { code: string; key: string; modifiers: KeyModifiers }>();
 
   // Touch state
   private activeTouches = new Map<number, { x: number; y: number }>();
@@ -39,6 +43,10 @@ export class InputController {
   private draggingLeft = false;
   private disposed = false;
 
+  private readonly onWindowBlur = () => {
+    this.releaseAllHeldKeys();
+  };
+
   constructor(
     private stageEl: HTMLElement,
     private mediaEl: () => HTMLElement | null,
@@ -47,10 +55,19 @@ export class InputController {
   ) {
     this.bindEvents();
     this.updateCursorUi();
+    window.addEventListener('blur', this.onWindowBlur);
   }
 
   setMode(mode: InputMode): void {
     this.mode = mode;
+    this.updateCursorUi();
+  }
+
+  setEnabled(enabled: boolean): void {
+    if (this.enabled && !enabled) {
+      this.releaseAllHeldKeys();
+    }
+    this.enabled = enabled;
     this.updateCursorUi();
   }
 
@@ -69,8 +86,51 @@ export class InputController {
     this.applyTransform();
   }
 
+  releaseModifiers(mods?: Partial<KeyModifiers>): void {
+    const emptyMods: KeyModifiers = { ctrl: false, alt: false, shift: false, meta: false };
+    const entries: Array<[boolean, string, string]> = [
+      [Boolean(mods?.ctrl ?? true), 'ControlLeft', 'Control'],
+      [Boolean(mods?.alt ?? true), 'AltLeft', 'Alt'],
+      [Boolean(mods?.shift ?? false), 'ShiftLeft', 'Shift'],
+      [Boolean(mods?.meta ?? false), 'MetaLeft', 'Meta'],
+    ];
+    for (const [shouldRelease, code, key] of entries) {
+      if (shouldRelease || this.heldKeys.has(code)) {
+        this.heldKeys.delete(code);
+        if (this.enabled) {
+          this.emitInput({ kind: 'key', code, key, down: false, modifiers: emptyMods });
+        }
+      }
+    }
+    // Also release right-side modifiers if held
+    for (const code of ['ControlRight', 'AltRight', 'ShiftRight', 'MetaRight']) {
+      const held = this.heldKeys.get(code);
+      if (held) {
+        this.heldKeys.delete(code);
+        if (this.enabled) {
+          this.emitInput({ kind: 'key', code, key: held.key, down: false, modifiers: emptyMods });
+        }
+      }
+    }
+  }
+
+  releaseAllHeldKeys(): void {
+    if (this.heldKeys.size === 0) return;
+    const emptyMods: KeyModifiers = { ctrl: false, alt: false, shift: false, meta: false };
+    for (const entry of this.heldKeys.values()) {
+      this.emitInput({
+        kind: 'key',
+        code: entry.code,
+        key: entry.key,
+        down: false,
+        modifiers: emptyMods,
+      });
+    }
+    this.heldKeys.clear();
+  }
+
   private updateCursorUi(): void {
-    if (this.mode === 'trackpad') {
+    if (this.mode === 'trackpad' && this.enabled) {
       this.cursorEl.style.display = 'block';
       this.cursorEl.style.left = `${this.cursorX * 100}%`;
       this.cursorEl.style.top = `${this.cursorY * 100}%`;
@@ -86,6 +146,7 @@ export class InputController {
   }
 
   private emitInput(event: InputEventMsg): void {
+    if (!this.enabled || this.disposed) return;
     this.send({ type: 'input', ...event });
   }
 
@@ -103,6 +164,7 @@ export class InputController {
 
     // Desktop Mouse Events
     this.stageEl.addEventListener('mousemove', (e) => {
+      if (!this.enabled) return;
       if (this.mode === 'mouse' && document.pointerLockElement === this.stageEl) {
         this.emitInput({ kind: 'mouse_move_rel', dx: e.movementX, dy: e.movementY });
         return;
@@ -120,6 +182,7 @@ export class InputController {
     });
 
     this.stageEl.addEventListener('mousedown', (e) => {
+      if (!this.enabled) return;
       if (this.mode === 'mouse' && document.pointerLockElement !== this.stageEl) {
         this.stageEl.requestPointerLock?.();
       }
@@ -137,6 +200,7 @@ export class InputController {
     });
 
     this.stageEl.addEventListener('mouseup', (e) => {
+      if (!this.enabled) return;
       const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
       this.emitInput({ kind: 'mouse_button', button, down: false });
     });
@@ -145,6 +209,7 @@ export class InputController {
       'wheel',
       (e) => {
         e.preventDefault();
+        if (!this.enabled) return;
         this.emitInput({ kind: 'mouse_scroll', dx: e.deltaX, dy: e.deltaY });
       },
       { passive: false },
@@ -167,7 +232,7 @@ export class InputController {
           this.lastTouchPos = { x: t.clientX, y: t.clientY };
           this.twoFingerTap = false;
 
-          if (this.mode === 'direct') {
+          if (this.mode === 'direct' && this.enabled) {
             const pos = this.normalizedCoords(t.clientX, t.clientY);
             if (pos) {
               this.emitInput({
@@ -180,12 +245,14 @@ export class InputController {
           }
 
           this.clearLongPress();
-          this.longPressTimer = window.setTimeout(() => {
-            if (!this.touchMoved && this.activeTouches.size === 1) {
-              this.draggingLeft = true;
-              this.emitInput({ kind: 'mouse_button', button: 'left', down: true });
-            }
-          }, 360);
+          if (this.enabled) {
+            this.longPressTimer = window.setTimeout(() => {
+              if (!this.touchMoved && this.activeTouches.size === 1) {
+                this.draggingLeft = true;
+                this.emitInput({ kind: 'mouse_button', button: 'left', down: true });
+              }
+            }, 360);
+          }
         } else if (count === 2) {
           this.clearLongPress();
           this.twoFingerTap = true;
@@ -214,6 +281,8 @@ export class InputController {
             this.clearLongPress();
           }
           this.lastTouchPos = { ...pts[0] };
+
+          if (!this.enabled) return;
 
           if (this.mode === 'direct') {
             const pos = this.normalizedCoords(pts[0].x, pts[0].y);
@@ -263,7 +332,7 @@ export class InputController {
             this.panX += dx;
             this.panY += dy;
             this.applyTransform();
-          } else {
+          } else if (this.enabled) {
             this.emitInput({ kind: 'mouse_scroll', dx: -dx * 1.8, dy: -dy * 1.8 });
           }
 
@@ -274,7 +343,7 @@ export class InputController {
       { passive: false },
     );
 
-    this.stageEl.addEventListener('touchend', (e) => {
+    const onTouchEndOrCancel = (e: TouchEvent) => {
       for (const t of Array.from(e.changedTouches)) {
         this.activeTouches.delete(t.identifier);
       }
@@ -285,6 +354,8 @@ export class InputController {
         this.emitInput({ kind: 'mouse_button', button: 'left', down: false });
         return;
       }
+
+      if (e.type === 'touchcancel') return;
 
       const elapsed = performance.now() - this.touchStartTime;
       if (this.twoFingerTap && this.activeTouches.size === 0 && elapsed < 350) {
@@ -298,7 +369,10 @@ export class InputController {
         this.emitInput({ kind: 'mouse_button', button: 'left', down: true });
         this.emitInput({ kind: 'mouse_button', button: 'left', down: false });
       }
-    });
+    };
+
+    this.stageEl.addEventListener('touchend', onTouchEndOrCancel);
+    this.stageEl.addEventListener('touchcancel', onTouchEndOrCancel);
   }
 
   private clearLongPress(): void {
@@ -309,7 +383,7 @@ export class InputController {
   }
 
   handleKeyEvent(e: KeyboardEvent, down: boolean): void {
-    if (this.disposed) return;
+    if (this.disposed || !this.enabled) return;
     if (
       e.key === 'HangulMode' ||
       e.code === 'HangulMode' ||
@@ -322,21 +396,28 @@ export class InputController {
       return;
     }
     e.preventDefault();
+    const modifiers: KeyModifiers = {
+      ctrl: e.ctrlKey,
+      alt: e.altKey,
+      shift: e.shiftKey,
+      meta: e.metaKey,
+    };
+    if (down) {
+      this.heldKeys.set(e.code, { code: e.code, key: e.key, modifiers });
+    } else {
+      this.heldKeys.delete(e.code);
+    }
     this.emitInput({
       kind: 'key',
       code: e.code,
       key: e.key,
       down,
-      modifiers: {
-        ctrl: e.ctrlKey,
-        alt: e.altKey,
-        shift: e.shiftKey,
-        meta: e.metaKey,
-      },
+      modifiers,
     });
   }
 
   sendShortcut(combo: string): void {
+    if (!this.enabled) return;
     const parts = combo.split('+').map((p) => p.trim());
     const mods: KeyModifiers = {
       ctrl: parts.some((p) => p.toLowerCase() === 'ctrl'),
@@ -363,7 +444,7 @@ export class InputController {
       this.emitInput({ kind: 'key', code, key: mainKey, down: true, modifiers: mods });
       this.emitInput({ kind: 'key', code, key: mainKey, down: false, modifiers: mods });
     }
-    for (const [active, code, key] of modKeys.reverse()) {
+    for (const [active, code, key] of [...modKeys].reverse()) {
       if (active) this.emitInput({ kind: 'key', code, key, down: false, modifiers: mods });
     }
   }
@@ -371,6 +452,8 @@ export class InputController {
   dispose(): void {
     this.disposed = true;
     this.clearLongPress();
+    window.removeEventListener('blur', this.onWindowBlur);
+    this.releaseAllHeldKeys();
   }
 }
 

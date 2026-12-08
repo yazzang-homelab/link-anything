@@ -5,7 +5,9 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use link_capture::CaptureBackend;
-use link_protocol::{DeviceIdentity, FavoriteEntry, HostPermissions, ResumeState, TrustedDevice};
+use link_protocol::{
+    ArbitrationPolicy, DeviceIdentity, FavoriteEntry, HostPermissions, ResumeState, TrustedDevice,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +22,8 @@ pub struct HostConfig {
     pub permissions: HostPermissions,
     pub auto_approve: bool,
     pub capture_backend: String,
+    #[serde(default)]
+    pub arbitration_policy: ArbitrationPolicy,
 }
 
 impl Default for HostConfig {
@@ -42,6 +46,7 @@ impl Default for HostConfig {
             permissions: HostPermissions::default(),
             auto_approve: false,
             capture_backend: "auto".to_string(),
+            arbitration_policy: ArbitrationPolicy::default(),
         }
     }
 }
@@ -251,4 +256,39 @@ fn write_private_file(path: &Path, content: &str) -> Result<()> {
         let _ = fs::set_permissions(path, perms);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v0_1_1_config_toml_deserializes_preserving_existing_fields() {
+        let legacy_toml = r#"
+host_name = "workstation-1"
+bind = "0.0.0.0:9494"
+tls = true
+stun_servers = ["stun:stun.example.com:3478"]
+turn_servers = []
+shared_roots = ["/srv/share"]
+auto_approve = true
+capture_backend = "x11"
+
+[permissions]
+allow_remote = true
+allow_files = true
+allow_file_write = true
+allow_clipboard = false
+allow_audio = true
+"#;
+        let parsed: HostConfig = toml::from_str(legacy_toml).expect("parse legacy config");
+        assert_eq!(parsed.host_name, "workstation-1");
+        assert_eq!(parsed.bind, "0.0.0.0:9494");
+        assert!(parsed.tls);
+        assert!(parsed.auto_approve);
+        assert_eq!(parsed.capture_backend, "x11");
+        assert_eq!(parsed.arbitration_policy, ArbitrationPolicy::Shared);
+        assert!(parsed.permissions.allow_file_write);
+        assert!(!parsed.permissions.allow_clipboard);
+    }
 }

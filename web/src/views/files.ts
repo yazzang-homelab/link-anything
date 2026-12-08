@@ -1,6 +1,7 @@
 import {
   apiFetch,
   authQueryUrl,
+  escapeHtml,
   FavoriteEntry,
   FileEntry,
   FileListResponse,
@@ -9,11 +10,12 @@ import {
   HostInfo,
 } from '../api';
 import { Lang, t } from '../i18n';
+import { openConfirmDialog, openTextDialog } from '../modal';
 
 export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lang): () => void {
   const tr = t(lang);
   if (!host.permissions.allow_files) {
-    container.innerHTML = `<div class="card"><p>${tr.filesDisabled}</p></div>`;
+    container.innerHTML = `<div class="card"><p>${escapeHtml(tr.filesDisabled)}</p></div>`;
     return () => {};
   }
 
@@ -25,13 +27,13 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
 
   container.innerHTML = `
     <div class="card" id="files-card">
-      <div class="row" style="justify-content:space-between;margin-bottom:12px">
-        <h2 style="margin:0;font-size:18px">${tr.filesTitle}</h2>
-        <div class="row">
-          <button class="btn sm" id="f-pin">${tr.pinFolder}</button>
-          <button class="btn sm" id="f-mkdir" style="display:none">${tr.newFolderBtn}</button>
+      <div class="row files-header" style="justify-content:space-between;margin-bottom:12px">
+        <h2 style="margin:0;font-size:18px">${escapeHtml(tr.filesTitle)}</h2>
+        <div class="row files-actions">
+          <button type="button" class="btn sm" id="f-pin">${escapeHtml(tr.pinFolder)}</button>
+          <button type="button" class="btn sm" id="f-mkdir" style="display:none">${escapeHtml(tr.newFolderBtn)}</button>
           <label class="btn sm primary" id="f-upload-lbl" style="display:none;cursor:pointer">
-            ${tr.uploadBtn}
+            ${escapeHtml(tr.uploadBtn)}
             <input type="file" id="f-upload-input" multiple hidden>
           </label>
         </div>
@@ -39,19 +41,19 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
       <div class="row" id="f-roots" style="margin-bottom:8px"></div>
       <div class="row" id="f-favs" style="margin-bottom:10px"></div>
       <div class="breadcrumbs" id="f-breadcrumbs"></div>
-      <div class="row" style="margin-bottom:12px">
-        <input type="search" id="f-search" placeholder="${escapeHtml(tr.searchFiles)}" style="flex:1;min-width:180px">
+      <div class="row files-filter-row" style="margin-bottom:12px">
+        <input type="search" id="f-search" placeholder="${escapeHtml(tr.searchFiles)}" style="flex:1;min-width:160px">
         <select id="f-sort" style="width:auto">
-          <option value="name">${tr.sortName}</option>
-          <option value="size">${tr.sortSize}</option>
-          <option value="mtime">${tr.sortTime}</option>
+          <option value="name">${escapeHtml(tr.sortName)}</option>
+          <option value="size">${escapeHtml(tr.sortSize)}</option>
+          <option value="mtime">${escapeHtml(tr.sortTime)}</option>
         </select>
       </div>
       <div id="f-upload-progress" style="margin-bottom:8px;font-size:12px;color:var(--accent-2)"></div>
-      <div style="overflow-x:auto">
+      <div class="file-table-wrap">
         <table class="file-table">
           <thead>
-            <tr><th>Name</th><th>Size</th><th>Actions</th></tr>
+            <tr><th>Name</th><th class="col-size">Size</th><th>Actions</th></tr>
           </thead>
           <tbody id="f-tbody"></tbody>
         </table>
@@ -78,11 +80,11 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
     favsEl.innerHTML =
       favorites.length === 0
         ? ''
-        : `<span style="font-size:12px;color:var(--muted)">★ ${tr.favorites}:</span>` +
+        : `<span style="font-size:12px;color:var(--muted)">★ ${escapeHtml(tr.favorites)}:</span>` +
           favorites
             .map(
               (f) =>
-                `<button class="btn sm" data-fav="${escapeHtml(f.path)}">${escapeHtml(f.label)}</button>`,
+                `<button type="button" class="btn sm" data-fav="${escapeHtml(f.path)}">${escapeHtml(f.label)}</button>`,
             )
             .join('');
     favsEl.querySelectorAll<HTMLButtonElement>('[data-fav]').forEach((b) => {
@@ -101,12 +103,12 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
 
     const segs = res.path.split('/').filter(Boolean);
     crumbsEl.innerHTML =
-      (res.parent ? `<button class="btn sm" data-nav="${escapeHtml(res.parent)}">↑</button>` : '') +
-      `<button class="btn sm" data-nav="/">/</button>` +
+      (res.parent ? `<button type="button" class="btn sm" data-nav="${escapeHtml(res.parent)}">↑</button>` : '') +
+      `<button type="button" class="btn sm" data-nav="/">/</button>` +
       segs
         .map((seg, i) => {
           const p = '/' + segs.slice(0, i + 1).join('/');
-          return `<span style="color:var(--muted)">/</span><button class="btn sm" data-nav="${escapeHtml(p)}">${escapeHtml(seg)}</button>`;
+          return `<span style="color:var(--muted)">/</span><button type="button" class="btn sm" data-nav="${escapeHtml(p)}">${escapeHtml(seg)}</button>`;
         })
         .join('');
 
@@ -115,7 +117,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
     });
 
     if (res.entries.length === 0) {
-      tbodyEl.innerHTML = `<tr><td colspan="3" style="color:var(--muted)">${tr.emptyFolder}</td></tr>`;
+      tbodyEl.innerHTML = `<tr><td colspan="3" style="color:var(--muted)">${escapeHtml(tr.emptyFolder)}</td></tr>`;
       return;
     }
 
@@ -126,17 +128,17 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
         const dlUrl = authQueryUrl(`/api/files/download?path=${encodeURIComponent(entry.path)}`);
         return `
           <tr>
-            <td>
-              <a href="#" class="file-link" data-open="${escapeHtml(entry.path)}" data-dir="${entry.is_dir ? '1' : '0'}" style="color:inherit;text-decoration:none;font-weight:500">
+            <td class="file-name-cell">
+              <a href="#" class="file-link" data-open="${escapeHtml(entry.path)}" data-dir="${entry.is_dir ? '1' : '0'}">
                 ${icon} ${escapeHtml(entry.name)}
               </a>
             </td>
-            <td style="color:var(--muted)">${entry.is_dir ? '-' : formatBytes(entry.size)}</td>
+            <td class="col-size" style="color:var(--muted);white-space:nowrap">${entry.is_dir ? '-' : formatBytes(entry.size)}</td>
             <td>
-              <div class="row">
-                ${canPreview ? `<button class="btn sm" data-preview="${escapeHtml(entry.path)}">${tr.preview}</button>` : ''}
-                ${!entry.is_dir ? `<a class="btn sm" href="${dlUrl}" download="${escapeHtml(entry.name)}" style="text-decoration:none">${tr.download}</a>` : ''}
-                ${res.writable ? `<button class="btn sm" data-rename="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}">${tr.rename}</button><button class="btn sm danger" data-del="${escapeHtml(entry.path)}">${tr.delete}</button>` : ''}
+              <div class="row file-row-actions">
+                ${canPreview ? `<button type="button" class="btn sm" data-preview="${escapeHtml(entry.path)}">${escapeHtml(tr.preview)}</button>` : ''}
+                ${!entry.is_dir ? `<a class="btn sm" href="${dlUrl}" download="${escapeHtml(entry.name)}" style="text-decoration:none">${escapeHtml(tr.download)}</a>` : ''}
+                ${res.writable ? `<button type="button" class="btn sm" data-rename="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}">${escapeHtml(tr.rename)}</button><button type="button" class="btn sm danger" data-del="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}">${escapeHtml(tr.delete)}</button>` : ''}
               </div>
             </td>
           </tr>
@@ -167,7 +169,13 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
     tbodyEl.querySelectorAll<HTMLButtonElement>('[data-rename]').forEach((b) => {
       b.onclick = async () => {
         const oldPath = b.dataset.rename || '';
-        const newName = prompt(tr.renamePrompt, b.dataset.name || '');
+        const newName = await openTextDialog(modalHost, {
+          title: tr.renameTitle,
+          label: tr.renamePrompt,
+          initialValue: b.dataset.name || '',
+          confirmLabel: tr.confirm,
+          cancelLabel: tr.cancel,
+        });
         if (!newName || !newName.trim()) return;
         await apiFetch('/api/files/rename', {
           method: 'POST',
@@ -179,7 +187,15 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
 
     tbodyEl.querySelectorAll<HTMLButtonElement>('[data-del]').forEach((b) => {
       b.onclick = async () => {
-        if (!confirm(tr.deleteConfirm)) return;
+        const name = b.dataset.name || '';
+        const ok = await openConfirmDialog(modalHost, {
+          title: tr.deleteTitle,
+          message: name ? `${tr.deleteConfirm} (${name})` : tr.deleteConfirm,
+          confirmLabel: tr.delete,
+          cancelLabel: tr.cancel,
+          danger: true,
+        });
+        if (!ok) return;
         await apiFetch(`/api/files/item?path=${encodeURIComponent(b.dataset.del || '')}`, {
           method: 'DELETE',
         });
@@ -190,7 +206,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
 
   const openPreview = async (entry: FileEntry) => {
     const dlUrl = authQueryUrl(`/api/files/download?path=${encodeURIComponent(entry.path)}`);
-    let body = `<p><a class="btn primary" href="${dlUrl}" download="${escapeHtml(entry.name)}">${tr.download}</a></p>`;
+    let body = `<p><a class="btn primary" href="${dlUrl}" download="${escapeHtml(entry.name)}">${escapeHtml(tr.download)}</a></p>`;
     if (entry.is_image) {
       body = `<img class="preview-media" src="${dlUrl}" alt="${escapeHtml(entry.name)}">`;
     } else if (entry.is_pdf) {
@@ -201,19 +217,31 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
     }
 
     modalHost.innerHTML = `
-      <div class="modal-backdrop">
-        <div class="modal">
+      <div class="modal-backdrop" role="presentation">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="f-prev-title">
           <div class="row" style="justify-content:space-between;margin-bottom:12px">
-            <strong>${escapeHtml(entry.name)}</strong>
-            <button class="btn sm" id="f-modal-close">${tr.close}</button>
+            <strong id="f-prev-title" style="word-break:break-word">${escapeHtml(entry.name)}</strong>
+            <button type="button" class="btn sm" id="f-modal-close">${escapeHtml(tr.close)}</button>
           </div>
           ${body}
         </div>
       </div>
     `;
-    (modalHost.querySelector('#f-modal-close') as HTMLButtonElement).onclick = () => {
+    const closePrev = () => {
+      window.removeEventListener('keydown', onEsc, true);
       modalHost.innerHTML = '';
     };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closePrev();
+      }
+    };
+    window.addEventListener('keydown', onEsc, true);
+    (modalHost.querySelector('.modal-backdrop') as HTMLElement).onclick = (e) => {
+      if (e.target === e.currentTarget) closePrev();
+    };
+    (modalHost.querySelector('#f-modal-close') as HTMLButtonElement).onclick = closePrev;
   };
 
   const uploadFiles = (files: FileList | null) => {
@@ -265,7 +293,12 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
   };
 
   mkdirBtn.onclick = async () => {
-    const name = prompt(tr.newFolderPrompt);
+    const name = await openTextDialog(modalHost, {
+      title: tr.newFolderTitle,
+      label: tr.newFolderPrompt,
+      confirmLabel: tr.confirm,
+      cancelLabel: tr.cancel,
+    });
     if (!name || !name.trim()) return;
     await apiFetch('/api/files/mkdir', {
       method: 'POST',
@@ -287,7 +320,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
   (async () => {
     roots = await apiFetch<string[]>('/api/files/roots').catch(() => []);
     rootsEl.innerHTML = roots
-      .map((r) => `<button class="btn sm" data-root="${escapeHtml(r)}">💾 ${escapeHtml(r)}</button>`)
+      .map((r) => `<button type="button" class="btn sm" data-root="${escapeHtml(r)}">💾 ${escapeHtml(r)}</button>`)
       .join('');
     rootsEl.querySelectorAll<HTMLButtonElement>('[data-root]').forEach((b) => {
       b.onclick = () => loadDir(b.dataset.root || '');
@@ -297,8 +330,4 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
   })();
 
   return () => {};
-}
-
-function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] || c));
 }

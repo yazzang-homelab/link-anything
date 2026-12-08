@@ -13,20 +13,29 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use link_protocol::{DisplayInfo, InputEvent, MouseBtn, OsKind};
 
+use crate::displays::select_display;
 use crate::encoder::probe_ffmpeg_and_hw_encoders;
 use crate::{
-    command_exists, CaptureError, ClipboardProvider, DoctorReport, InputInjector, PixelFormat,
-    RawFrame, ScreenCapturer,
+    command_exists, fast_frame_hash, CaptureError, CaptureStatus, ClipboardProvider, DirtyRect,
+    DoctorReport, InputInjector, PixelFormat, RawFrame, ScreenCapturer,
 };
 
 pub struct MacOsCapturer {
     displays: Vec<DisplayInfo>,
+    last_display_id: Option<String>,
+    last_hash: Option<u64>,
+    frame_seq: u64,
 }
 
 impl MacOsCapturer {
     pub fn connect() -> Result<Self, CaptureError> {
         let displays = enumerate_displays()?;
-        Ok(Self { displays })
+        Ok(Self {
+            displays,
+            last_display_id: None,
+            last_hash: None,
+            frame_seq: 0,
+        })
     }
 }
 
@@ -38,6 +47,13 @@ fn enumerate_displays() -> Result<Vec<DisplayInfo>, CaptureError> {
     for (idx, id) in ids.into_iter().enumerate() {
         let disp = CGDisplay::new(id);
         let bounds = disp.bounds();
+        let scale = disp
+            .display_mode()
+            .map(|mode| {
+                let logical_w = mode.width().max(1);
+                (mode.pixel_width() as f32 / logical_w as f32).max(1.0)
+            })
+            .unwrap_or(1.0);
         out.push(DisplayInfo {
             id: id.to_string(),
             name: if disp.is_main() {
@@ -57,7 +73,7 @@ fn enumerate_displays() -> Result<Vec<DisplayInfo>, CaptureError> {
             height: bounds.size.height.max(1.0) as u32,
             x: bounds.origin.x as i32,
             y: bounds.origin.y as i32,
-            scale: 1.0,
+            scale,
             primary: disp.is_main(),
         });
     }
@@ -65,6 +81,9 @@ fn enumerate_displays() -> Result<Vec<DisplayInfo>, CaptureError> {
         return Err(CaptureError::Unavailable(
             "no active macOS displays found".into(),
         ));
+    }
+    if !out.iter().any(|d| d.primary) {
+        out[0].primary = true;
     }
     Ok(out)
 }
@@ -74,18 +93,34 @@ impl ScreenCapturer for MacOsCapturer {
         self.displays.clone()
     }
 
+    fn refresh_displays(&mut self) -> Vec<DisplayInfo> {
+        if let Ok(ds) = enumerate_displays() {
+            self.displays = ds;
+        }
+        self.displays.clone()
+    }
+
     fn capture_frame(&mut self, display_id: Option<&str>) -> Result<RawFrame, CaptureError> {
+        let mut frame = RawFrame::default();
+        self.capture_into(display_id, &mut frame)?;
+        Ok(frame)
+    }
+
+    fn capture_into(
+        &mut self,
+        display_id: Option<&str>,
+        out: &mut RawFrame,
+    ) -> Result<CaptureStatus, CaptureError> {
         let disp_info = match display_id {
             Some(id) => self
                 .displays
                 .iter()
                 .find(|d| d.id == id)
+                .cloned()
                 .ok_or_else(|| CaptureError::InvalidDisplay(id.to_string()))?,
-            None => self
-                .displays
-                .iter()
-                .find(|d| d.primary)
-                .unwrap_or(&self.displays[0]),
+            None => select_display(&self.displays, None)
+                .cloned()
+                .ok_or_else(|| CaptureError::Unavailable("no macOS displays found".into()))?,
         };
 
         let cg_id: u32 = disp_info
@@ -102,20 +137,46 @@ impl ScreenCapturer for MacOsCapturer {
         let width = image.width() as u32;
         let height = image.height() as u32;
         let stride = image.bytes_per_row() as u32;
-        let data = image.data().bytes().to_vec();
+        let data_ref = image.data();
+        let bytes = data_ref.bytes();
+
+        let prev_ready = !out.data.is_empty()
+            && out.width == width
+            && out.height == height
+            && out.stride == stride
+            && self.last_display_id.as_deref() == Some(disp_info.id.as_str());
+
+        out.data.resize(bytes.len(), 0);
+        out.data.copy_from_slice(bytes);
 
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        Ok(RawFrame {
-            width,
-            height,
-            stride,
-            format: PixelFormat::Bgra,
-            data,
-            timestamp_ms,
+        out.width = width;
+        out.height = height;
+        out.stride = stride;
+        out.format = PixelFormat::Bgra;
+        out.timestamp_ms = timestamp_ms;
+
+        let new_hash = fast_frame_hash(out);
+        if prev_ready && self.last_hash == Some(new_hash) {
+            return Ok(CaptureStatus::Unchanged);
+        }
+
+        self.last_display_id = Some(disp_info.id);
+        self.last_hash = Some(new_hash);
+        self.frame_seq = self.frame_seq.wrapping_add(1).max(1);
+
+        Ok(CaptureStatus::Captured {
+            dirty_rects: vec![DirtyRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }],
+            frame_seq: self.frame_seq,
         })
     }
 
@@ -152,21 +213,42 @@ impl Default for MacOsInputInjector {
 }
 
 impl InputInjector for MacOsInputInjector {
+    fn update_displays(&mut self, displays: &[DisplayInfo]) {
+        if !displays.is_empty() {
+            self.displays = displays.to_vec();
+        }
+    }
+
     fn inject(&mut self, event: &InputEvent) -> Result<(), CaptureError> {
         let src = Self::event_source()?;
         match event {
             InputEvent::MouseMoveAbs { x, y, display_id } => {
-                let disp = display_id
-                    .as_deref()
-                    .and_then(|id| self.displays.iter().find(|d| d.id == id))
-                    .or_else(|| self.displays.first());
+                if let Some(id) = display_id.as_deref() {
+                    if !self.displays.iter().any(|d| d.id == id) {
+                        if let Ok(refreshed) = enumerate_displays() {
+                            self.displays = refreshed;
+                        }
+                    }
+                }
+                let disp = select_display(&self.displays, display_id.as_deref())
+                    .or_else(|| select_display(&self.displays, None));
+                let cx = if x.is_finite() {
+                    x.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cy = if y.is_finite() {
+                    y.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 let (gx, gy) = if let Some(d) = disp {
                     (
-                        d.x as f64 + x.clamp(0.0, 1.0) * d.width as f64,
-                        d.y as f64 + y.clamp(0.0, 1.0) * d.height as f64,
+                        d.x as f64 + cx * d.width.saturating_sub(1) as f64,
+                        d.y as f64 + cy * d.height.saturating_sub(1) as f64,
                     )
                 } else {
-                    (x.clamp(0.0, 1.0) * 1920.0, y.clamp(0.0, 1.0) * 1080.0)
+                    (cx * 1919.0, cy * 1079.0)
                 };
                 self.last_point = CGPoint::new(gx, gy);
                 if let Ok(ev) = CGEvent::new_mouse_event(
@@ -179,10 +261,7 @@ impl InputInjector for MacOsInputInjector {
                 }
             }
             InputEvent::MouseMoveRel { dx, dy } => {
-                self.last_point = CGPoint::new(
-                    (self.last_point.x + dx).max(0.0),
-                    (self.last_point.y + dy).max(0.0),
-                );
+                self.last_point = CGPoint::new(self.last_point.x + dx, self.last_point.y + dy);
                 if let Ok(ev) = CGEvent::new_mouse_event(
                     src,
                     CGEventType::MouseMoved,

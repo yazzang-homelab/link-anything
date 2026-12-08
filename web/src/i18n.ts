@@ -28,9 +28,13 @@ export interface Translations {
   statusDisconnected: string;
   reconnect: string;
   displayLabel: string;
+  refreshDisplays: string;
   transportAuto: string;
   transportWebrtc: string;
-  transportWs: string;
+  transportWsH264: string;
+  transportWsH264SecureNote: string;
+  transportWsTile: string;
+  transportWsMjpeg: string;
   qualityAuto: string;
   qualityCrisp: string;
   qualityBalanced: string;
@@ -44,6 +48,27 @@ export interface Translations {
   audioOn: string;
   audioOff: string;
   fullscreen: string;
+  exitFullscreen: string;
+  pinHud: string;
+  unpinHud: string;
+  controlsBtn: string;
+  diagnosticsTitle: string;
+  diagTransport: string;
+  diagCodec: string;
+  diagEncoder: string;
+  diagCapture: string;
+  diagResolution: string;
+  diagBitrate: string;
+  diagRtt: string;
+  diagDropped: string;
+  diagEncodeMs: string;
+  roleController: string;
+  roleViewOnly: string;
+  inputLockYou: string;
+  inputLockOther: string;
+  inputHostPriority: string;
+  requestControl: string;
+  releaseControl: string;
   remoteDisabled: string;
   trackpadHint: string;
   clipboardTitle: string;
@@ -51,7 +76,9 @@ export interface Translations {
   clipboardSend: string;
   clipboardPlaceholder: string;
   shortcutAdd: string;
+  shortcutModalTitle: string;
   shortcutCustomPrompt: string;
+  shortcutPlaceholder: string;
   filesTitle: string;
   filesDisabled: string;
   searchFiles: string;
@@ -62,14 +89,19 @@ export interface Translations {
   pinFolder: string;
   uploadBtn: string;
   newFolderBtn: string;
+  newFolderTitle: string;
   newFolderPrompt: string;
+  renameTitle: string;
   renamePrompt: string;
+  deleteTitle: string;
   deleteConfirm: string;
   download: string;
   preview: string;
   rename: string;
   delete: string;
   close: string;
+  confirm: string;
+  cancel: string;
   emptyFolder: string;
   videoTitle: string;
   videoEmpty: string;
@@ -83,6 +115,19 @@ export interface Translations {
   videoTransmuxTry: string;
   devicesTitle: string;
   hostCapabilities: string;
+  hwEncoders: string;
+  noHwEncoders: string;
+  liveViewers: string;
+  noLiveViewers: string;
+  arbitrationPolicy: string;
+  policyShared: string;
+  policySingleLock: string;
+  policyHostPriority: string;
+  grantLock: string;
+  makeController: string;
+  makeViewOnly: string;
+  kickViewer: string;
+  kickViewerConfirm: string;
   lanHosts: string;
   scanLan: string;
   noLanHosts: string;
@@ -135,17 +180,21 @@ const ko: Translations = {
   connectedTo: '연결됨',
   statusConnecting: '연결 중...',
   statusConnected: '연결됨',
-  statusFallback: 'WS 적응형 스트림',
+  statusFallback: 'WS 스트림',
   statusDisconnected: '연결 끊김',
   reconnect: '다시 연결',
   displayLabel: '모니터',
+  refreshDisplays: '모니터 목록 새로고침',
   transportAuto: '자동 전송',
   transportWebrtc: 'WebRTC H.264',
-  transportWs: 'WS 적응형',
-  qualityAuto: '화질: 자동',
-  qualityCrisp: '화질: 선명',
-  qualityBalanced: '화질: 균형',
-  qualityLow: '화질: 저대역폭',
+  transportWsH264: 'WS H.264 (WebCodecs)',
+  transportWsH264SecureNote: 'WS H.264 (HTTPS 필요)',
+  transportWsTile: 'WS 타일 델타',
+  transportWsMjpeg: 'WS MJPEG',
+  qualityAuto: '화질: 자동 (1080p60)',
+  qualityCrisp: '화질: 선명 (4K60)',
+  qualityBalanced: '화질: 균형 (1600p30)',
+  qualityLow: '화질: 저대역폭 (20fps)',
   modeTrackpad: '트랙패드',
   modeDirect: '직접 터치',
   modeMouse: '데스크톱 마우스',
@@ -155,14 +204,37 @@ const ko: Translations = {
   audioOn: '소리 켜짐',
   audioOff: '소리 꺼짐',
   fullscreen: '전체화면',
+  exitFullscreen: '전체화면 종료',
+  pinHud: 'HUD 고정',
+  unpinHud: 'HUD 고정 해제',
+  controlsBtn: '제어',
+  diagnosticsTitle: '스트림 진단 정보',
+  diagTransport: '전송 방식',
+  diagCodec: '코덱',
+  diagEncoder: '인코더',
+  diagCapture: '캡처 백엔드',
+  diagResolution: '해상도 / FPS',
+  diagBitrate: '비트레이트',
+  diagRtt: '왕복 지연 (RTT)',
+  diagDropped: '드롭된 프레임',
+  diagEncodeMs: '인코드 지연',
+  roleController: '제어 가능',
+  roleViewOnly: '보기 전용',
+  inputLockYou: '입력 제어권 보유',
+  inputLockOther: '다른 기기가 제어 중',
+  inputHostPriority: '호스트 우선 제어 중',
+  requestControl: '제어권 요청',
+  releaseControl: '제어권 반납',
   remoteDisabled: '호스트 설정에서 원격 화면 제어가 꺼져 있습니다.',
-  trackpadHint: '한 손가락 이동 · 탭 클릭 · 두 손가락 탭 우클릭 · 두 손가락 스크롤 · 길게 눌러 드래그 · 핀치 확대',
+  trackpadHint: '한 손가락 이동 · 탭 클릭 · 두 손가락 탭 우클릭 · 두 손가락 스크롤 · 길게 눌러 드래그 · 핀치 확대 · F11 / Ctrl+Alt+F 전체화면',
   clipboardTitle: '클립보드 동기화',
   clipboardFetch: '호스트에서 가져오기',
   clipboardSend: '호스트로 보내기',
   clipboardPlaceholder: '공유할 텍스트를 입력하세요...',
   shortcutAdd: '+ 단축키',
-  shortcutCustomPrompt: '단축키 입력 (예: Ctrl+Shift+T 또는 Alt+F4):',
+  shortcutModalTitle: '사용자 단축키 추가',
+  shortcutCustomPrompt: '단축키 조합 (예: Ctrl+Shift+T 또는 Alt+F4)',
+  shortcutPlaceholder: 'Ctrl+Shift+T',
   filesTitle: '파일 탐색기',
   filesDisabled: '호스트 설정에서 파일 탐색이 꺼져 있습니다.',
   searchFiles: '현재 폴더 검색...',
@@ -173,14 +245,19 @@ const ko: Translations = {
   pinFolder: '현재 폴더 즐겨찾기',
   uploadBtn: '파일 올리기',
   newFolderBtn: '새 폴더',
-  newFolderPrompt: '새 폴더 이름:',
-  renamePrompt: '새 이름:',
-  deleteConfirm: '정말 삭제하시겠습니까?',
+  newFolderTitle: '새 폴더 만들기',
+  newFolderPrompt: '폴더 이름',
+  renameTitle: '이름 변경',
+  renamePrompt: '새 이름',
+  deleteTitle: '항목 삭제',
+  deleteConfirm: '이 항목을 삭제하시겠습니까?',
   download: '내려받기',
   preview: '미리보기',
   rename: '이름 변경',
   delete: '삭제',
   close: '닫기',
+  confirm: '확인',
+  cancel: '취소',
   emptyFolder: '폴더가 비어 있습니다.',
   videoTitle: '영상 라이브러리',
   videoEmpty: '공유 폴더에서 영상을 찾지 못했습니다.',
@@ -194,6 +271,19 @@ const ko: Translations = {
   videoTransmuxTry: '실시간 변환(transmux) 재생 시도',
   devicesTitle: '기기 및 연결 관리',
   hostCapabilities: '호스트 기능 및 백엔드',
+  hwEncoders: '하드웨어 인코더',
+  noHwEncoders: '소프트웨어 (OpenH264)',
+  liveViewers: '실시간 연결된 뷰어',
+  noLiveViewers: '현재 연결된 원격 뷰어가 없습니다.',
+  arbitrationPolicy: '입력 제어 정책',
+  policyShared: '공유 제어 (Shared)',
+  policySingleLock: '단독 제어권 (Single Lock)',
+  policyHostPriority: '호스트 우선 (Host Priority)',
+  grantLock: '제어권 부여',
+  makeController: '제어 허용',
+  makeViewOnly: '보기 전용',
+  kickViewer: '연결 끊기',
+  kickViewerConfirm: '이 뷰어 세션을 강제로 종료하시겠습니까?',
   lanHosts: '같은 네트워크(LAN) 기기',
   scanLan: '새로고침',
   noLanHosts: '검색된 LAN 호스트가 없습니다.',
@@ -246,17 +336,21 @@ const en: Translations = {
   connectedTo: 'Connected',
   statusConnecting: 'Connecting...',
   statusConnected: 'Connected',
-  statusFallback: 'WS Adaptive Stream',
+  statusFallback: 'WS Stream',
   statusDisconnected: 'Disconnected',
   reconnect: 'Reconnect',
   displayLabel: 'Display',
+  refreshDisplays: 'Refresh displays',
   transportAuto: 'Auto Transport',
   transportWebrtc: 'WebRTC H.264',
-  transportWs: 'WS Adaptive',
-  qualityAuto: 'Quality: Auto',
-  qualityCrisp: 'Quality: Crisp',
-  qualityBalanced: 'Quality: Balanced',
-  qualityLow: 'Quality: Low',
+  transportWsH264: 'WS H.264 (WebCodecs)',
+  transportWsH264SecureNote: 'WS H.264 (HTTPS only)',
+  transportWsTile: 'WS Tile Delta',
+  transportWsMjpeg: 'WS MJPEG',
+  qualityAuto: 'Quality: Auto (1080p60)',
+  qualityCrisp: 'Quality: Crisp (4K60)',
+  qualityBalanced: 'Quality: Balanced (1600p30)',
+  qualityLow: 'Quality: Low (20fps)',
   modeTrackpad: 'Trackpad',
   modeDirect: 'Direct Touch',
   modeMouse: 'Desktop Mouse',
@@ -266,14 +360,37 @@ const en: Translations = {
   audioOn: 'Audio On',
   audioOff: 'Audio Off',
   fullscreen: 'Fullscreen',
+  exitFullscreen: 'Exit Fullscreen',
+  pinHud: 'Pin HUD',
+  unpinHud: 'Unpin HUD',
+  controlsBtn: 'Controls',
+  diagnosticsTitle: 'Stream Diagnostics',
+  diagTransport: 'Transport',
+  diagCodec: 'Codec',
+  diagEncoder: 'Encoder',
+  diagCapture: 'Capture',
+  diagResolution: 'Resolution / FPS',
+  diagBitrate: 'Bitrate',
+  diagRtt: 'RTT',
+  diagDropped: 'Dropped Frames',
+  diagEncodeMs: 'Encode Time',
+  roleController: 'Controller',
+  roleViewOnly: 'View-Only',
+  inputLockYou: 'Input Lock Held',
+  inputLockOther: 'Locked by Another Viewer',
+  inputHostPriority: 'Host Priority Active',
+  requestControl: 'Request Control',
+  releaseControl: 'Release Control',
   remoteDisabled: 'Remote desktop control is disabled in host settings.',
-  trackpadHint: '1-finger move · Tap click · 2-finger tap right-click · 2-finger scroll · Long-press drag · Pinch zoom',
+  trackpadHint: '1-finger move · Tap click · 2-finger tap right-click · 2-finger scroll · Long-press drag · Pinch zoom · F11 / Ctrl+Alt+F fullscreen',
   clipboardTitle: 'Clipboard Sync',
   clipboardFetch: 'Fetch from Host',
   clipboardSend: 'Send to Host',
   clipboardPlaceholder: 'Enter text to send to host...',
   shortcutAdd: '+ Shortcut',
-  shortcutCustomPrompt: 'Shortcut combo (e.g. Ctrl+Shift+T or Alt+F4):',
+  shortcutModalTitle: 'Add Custom Shortcut',
+  shortcutCustomPrompt: 'Shortcut combo (e.g. Ctrl+Shift+T or Alt+F4)',
+  shortcutPlaceholder: 'Ctrl+Shift+T',
   filesTitle: 'File Explorer',
   filesDisabled: 'File browsing is disabled in host settings.',
   searchFiles: 'Filter current folder...',
@@ -284,14 +401,19 @@ const en: Translations = {
   pinFolder: 'Pin Current Folder',
   uploadBtn: 'Upload',
   newFolderBtn: 'New Folder',
-  newFolderPrompt: 'New folder name:',
-  renamePrompt: 'New name:',
-  deleteConfirm: 'Delete this item?',
+  newFolderTitle: 'Create New Folder',
+  newFolderPrompt: 'Folder name',
+  renameTitle: 'Rename Item',
+  renamePrompt: 'New name',
+  deleteTitle: 'Delete Item',
+  deleteConfirm: 'Are you sure you want to delete this item?',
   download: 'Download',
   preview: 'Preview',
   rename: 'Rename',
   delete: 'Delete',
   close: 'Close',
+  confirm: 'Confirm',
+  cancel: 'Cancel',
   emptyFolder: 'Folder is empty.',
   videoTitle: 'Video Library',
   videoEmpty: 'No video files found in shared roots.',
@@ -305,6 +427,19 @@ const en: Translations = {
   videoTransmuxTry: 'Try Live Transmux',
   devicesTitle: 'Devices & Connections',
   hostCapabilities: 'Host Capabilities',
+  hwEncoders: 'HW Encoders',
+  noHwEncoders: 'Software (OpenH264)',
+  liveViewers: 'Live Connected Viewers',
+  noLiveViewers: 'No active remote viewers connected.',
+  arbitrationPolicy: 'Input Arbitration Policy',
+  policyShared: 'Shared Control',
+  policySingleLock: 'Single Lock',
+  policyHostPriority: 'Host Priority',
+  grantLock: 'Grant Lock',
+  makeController: 'Controller',
+  makeViewOnly: 'View-Only',
+  kickViewer: 'Kick',
+  kickViewerConfirm: 'Disconnect this active viewer session?',
   lanHosts: 'LAN Discovered Hosts',
   scanLan: 'Refresh',
   noLanHosts: 'No peer hosts discovered on LAN.',

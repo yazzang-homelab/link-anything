@@ -1,15 +1,3 @@
-mod auth;
-mod client_cli;
-mod config;
-mod discovery;
-mod files;
-#[cfg(feature = "gui")]
-mod gui;
-mod rtc;
-mod server;
-mod tls;
-mod video;
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,16 +6,20 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use link_capture::CaptureBackend;
+#[cfg(feature = "gui")]
+use link_host::gui;
+use link_host::{
+    auth::formatted_code,
+    client_cli,
+    config::HostStore,
+    discovery::MdnsAdvertiser,
+    rtc::run_relay_bridge,
+    server::{build_router, print_host_banner, AppState},
+    tls::{self, load_or_create_tls_config},
+};
 use link_relay::{RelayConfig, RelayState};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
-
-use crate::auth::formatted_code;
-use crate::config::HostStore;
-use crate::discovery::MdnsAdvertiser;
-use crate::rtc::run_relay_bridge;
-use crate::server::{build_router, print_host_banner, AppState};
-use crate::tls::load_or_create_tls_config;
 
 #[derive(Parser)]
 #[command(
@@ -115,6 +107,7 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    link_capture::enable_per_monitor_dpi_awareness();
     tls::install_default_crypto_provider();
     tracing_subscriber::fmt()
         .with_env_filter(

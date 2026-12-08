@@ -1,9 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=Link Anything
+GenericName=Remote Desktop & File Explorer
 Comment=Cross-platform remote desktop, file explorer, and media streaming
-Exec=link-anything gui
-Icon=preferences-desktop-remote-desktop
+Exec=link-anything
+Icon=link-anything
+StartupWMClass=link-anything
+StartupNotify=true
 Terminal=false
 Categories=Network;RemoteAccess;Utility;
-Keywords=remote;desktop;vnc;webrtc;tailscale;files;
+Keywords=remote;desktop;vnc;webrtc;screen;sharing;files;

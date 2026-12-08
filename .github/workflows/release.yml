@@ -51,6 +51,38 @@ jobs:
           mkdir -p dist
           cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
           tar -czf link-anything-${{ matrix.target }}.tar.gz -C dist ${{ matrix.bin }}
+      - name: Package .deb (Linux x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          RAW_VER="${GITHUB_REF_NAME#v}"
+          if ! printf '%s' "$RAW_VER" | grep -Eq '^[0-9][0-9A-Za-z.+~-]*$'; then
+            RAW_VER="0.1.2"
+          fi
+          rm -rf deb-pkg
+          mkdir -p deb-pkg/DEBIAN \
+            deb-pkg/usr/bin \
+            deb-pkg/usr/share/applications \
+            deb-pkg/usr/share/icons/hicolor/scalable/apps
+          install -m 0755 "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
+            deb-pkg/usr/bin/link-anything
+          install -m 0644 deploy/linux/link-anything.desktop \
+            deb-pkg/usr/share/applications/link-anything.desktop
+          install -m 0644 deploy/linux/link-anything.svg \
+            deb-pkg/usr/share/icons/hicolor/scalable/apps/link-anything.svg
+          cat > deb-pkg/DEBIAN/control <<EOF
+          Package: link-anything
+          Version: ${RAW_VER}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Maintainer: link-anything contributors <noreply@github.com>
+          Description: Cross-platform remote desktop, file explorer, and media streaming
+           All-to-all cross-platform remote desktop viewer and host with hardware-accelerated
+           H.264 / dirty-tile streaming, file explorer, and WebRTC/WebSocket support.
+          EOF
+          chmod 0755 deb-pkg/DEBIAN
+          chmod 0644 deb-pkg/DEBIAN/control
+          dpkg-deb --build --root-owner-group deb-pkg "link-anything-${{ matrix.target }}.deb"
       - name: Package artifact (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -62,4 +94,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            link-anything-${{ matrix.target }}.${{ matrix.ext }}
+            link-anything-${{ matrix.target }}.*

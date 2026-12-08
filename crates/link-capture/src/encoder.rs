@@ -1,35 +1,177 @@
-use std::io::Cursor;
-use std::process::Command;
+use std::collections::VecDeque;
+use std::io::{Cursor, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use image::codecs::jpeg::JpegEncoder as ImgJpegEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageEncoder};
-use openh264::encoder::{Encoder, EncoderConfig, RateControlMode, SpsPpsStrategy, UsageType};
-use openh264::formats::{YUVBuffer, YUVSource};
+use link_protocol::QualityPreset;
+use openh264::encoder::{
+    Encoder, EncoderConfig, FrameType, RateControlMode, SpsPpsStrategy, UsageType,
+};
+use openh264::formats::YUVSource;
 use openh264::OpenH264API;
 
 use crate::{CaptureError, PixelFormat, RawFrame};
 
-/// Encodes raw frames into H.264 Annex-B NALUs for WebRTC.
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn configure_bg_command(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd;
+}
+
+/// Production-calibrated defaults per `QualityPreset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QualityPresetSpec {
+    pub fps: u32,
+    pub max_edge: u32,
+    pub bitrate_kbps: u32,
+    pub jpeg_quality: u8,
+}
+
+pub fn quality_preset_spec(preset: QualityPreset) -> QualityPresetSpec {
+    match preset {
+        QualityPreset::Auto => QualityPresetSpec {
+            fps: 60,
+            max_edge: 1920,
+            bitrate_kbps: 6000,
+            jpeg_quality: 78,
+        },
+        QualityPreset::Crisp => QualityPresetSpec {
+            fps: 60,
+            max_edge: 3840,
+            bitrate_kbps: 14000,
+            jpeg_quality: 88,
+        },
+        QualityPreset::Balanced => QualityPresetSpec {
+            fps: 30,
+            max_edge: 1600,
+            bitrate_kbps: 3500,
+            jpeg_quality: 74,
+        },
+        QualityPreset::Low => QualityPresetSpec {
+            fps: 20,
+            max_edge: 1024,
+            bitrate_kbps: 1000,
+            jpeg_quality: 58,
+        },
+    }
+}
+
+/// Output of an H.264 video encoder step.
+#[derive(Debug, Clone)]
+pub struct EncodedH264Frame {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub is_keyframe: bool,
+    pub hw_encoded: bool,
+    pub backend: String,
+}
+
+/// Unified H.264 encoder interface implemented by OpenH264, FFmpeg HW encoders, and AdaptiveH264Encoder.
+pub trait VideoEncoder: Send {
+    fn encode_h264(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError>;
+    fn reconfigure(
+        &mut self,
+        bitrate_kbps: u32,
+        max_fps: u32,
+        max_edge: u32,
+    ) -> Result<(), CaptureError>;
+    fn force_keyframe(&mut self);
+    fn backend_name(&self) -> &str;
+    fn is_hardware(&self) -> bool;
+}
+
+struct ReusableI420Buffer {
+    w: usize,
+    h: usize,
+    raw: Vec<u8>,
+}
+
+impl ReusableI420Buffer {
+    fn new() -> Self {
+        Self {
+            w: 0,
+            h: 0,
+            raw: Vec::new(),
+        }
+    }
+
+    fn ensure_dims(&mut self, w: usize, h: usize) {
+        let needed = w * h + (w * h) / 2;
+        if self.w != w || self.h != h || self.raw.len() != needed {
+            self.w = w;
+            self.h = h;
+            self.raw.resize(needed, 0);
+        }
+    }
+}
+
+impl YUVSource for ReusableI420Buffer {
+    fn dimensions(&self) -> (usize, usize) {
+        (self.w, self.h)
+    }
+
+    fn strides(&self) -> (usize, usize, usize) {
+        (self.w, self.w / 2, self.w / 2)
+    }
+
+    fn y(&self) -> &[u8] {
+        &self.raw[..self.w * self.h]
+    }
+
+    fn u(&self) -> &[u8] {
+        let y_len = self.w * self.h;
+        let uv_len = y_len / 4;
+        &self.raw[y_len..y_len + uv_len]
+    }
+
+    fn v(&self) -> &[u8] {
+        let y_len = self.w * self.h;
+        let uv_len = y_len / 4;
+        &self.raw[y_len + uv_len..y_len + uv_len * 2]
+    }
+}
+
+/// Encodes raw frames into Constrained Baseline H.264 Annex-B NALUs using OpenH264.
 pub struct OpenH264Encoder {
     encoder: Encoder,
     bitrate_bps: u32,
     max_fps: f32,
     max_edge: u32,
-    yuv_scratch: Option<YUVBuffer>,
+    yuv_raw_scratch: ReusableI420Buffer,
     force_next_idr: bool,
+    cached_sps: Option<Vec<u8>>,
+    cached_pps: Option<Vec<u8>>,
 }
 
 impl OpenH264Encoder {
     pub fn new(bitrate_kbps: u32, max_fps: u32, max_edge: u32) -> Result<Self, CaptureError> {
         let bitrate_bps = bitrate_kbps.clamp(250, 25_000) * 1000;
-        let encoder = Self::build_encoder(bitrate_bps, max_fps as f32)?;
+        let clamped_fps = max_fps.clamp(5, 60) as f32;
+        let encoder = Self::build_encoder(bitrate_bps, clamped_fps)?;
         Ok(Self {
             encoder,
             bitrate_bps,
-            max_fps: max_fps.clamp(5, 60) as f32,
-            max_edge: max_edge.clamp(320, 3840),
-            yuv_scratch: None,
+            max_fps: clamped_fps,
+            max_edge: max_edge.clamp(64, 3840),
+            yuv_raw_scratch: ReusableI420Buffer::new(),
             force_next_idr: true,
+            cached_sps: None,
+            cached_pps: None,
         })
     }
 
@@ -55,11 +197,13 @@ impl OpenH264Encoder {
     ) -> Result<(), CaptureError> {
         let new_bps = bitrate_kbps.clamp(250, 25_000) * 1000;
         let new_fps = max_fps.clamp(5, 60) as f32;
-        self.max_edge = max_edge.clamp(320, 3840);
+        self.max_edge = max_edge.clamp(64, 3840);
         if new_bps != self.bitrate_bps || (new_fps - self.max_fps).abs() > 0.1 {
             self.bitrate_bps = new_bps;
             self.max_fps = new_fps;
             self.encoder = Self::build_encoder(new_bps, new_fps)?;
+            self.cached_sps = None;
+            self.cached_pps = None;
             self.force_next_idr = true;
         }
         Ok(())
@@ -72,20 +216,20 @@ impl OpenH264Encoder {
 
     /// Encodes a `RawFrame` into H.264 Annex-B bytes and returns `(h264_bytes, out_width, out_height)`.
     pub fn encode(&mut self, frame: &RawFrame) -> Result<(Vec<u8>, u32, u32), CaptureError> {
+        let pkt = self.encode_packet(frame)?;
+        Ok((pkt.data, pkt.width, pkt.height))
+    }
+
+    /// Encodes a `RawFrame` into `EncodedH264Frame`, guaranteeing SPS+PPS+IDR on keyframes.
+    pub fn encode_packet(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError> {
         if frame.width < 2 || frame.height < 2 {
             return Err(CaptureError::Encoder("frame too small".into()));
         }
 
         let (target_w, target_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
-        let yuv = match &mut self.yuv_scratch {
-            Some(buf) if buf.dimensions() == (target_w as usize, target_h as usize) => buf,
-            slot => {
-                *slot = Some(YUVBuffer::new(target_w as usize, target_h as usize));
-                slot.as_mut().expect("just inserted")
-            }
-        };
-
-        fill_yuv_from_frame(frame, target_w, target_h, yuv);
+        self.yuv_raw_scratch
+            .ensure_dims(target_w as usize, target_h as usize);
+        fill_yuv_from_frame(frame, target_w, target_h, &mut self.yuv_raw_scratch);
 
         if self.force_next_idr {
             self.encoder.force_intra_frame();
@@ -94,9 +238,1341 @@ impl OpenH264Encoder {
 
         let bitstream = self
             .encoder
-            .encode(yuv)
+            .encode(&self.yuv_raw_scratch)
             .map_err(|e| CaptureError::Encoder(e.to_string()))?;
-        Ok((bitstream.to_vec(), target_w, target_h))
+
+        let raw_bytes = bitstream.to_vec();
+        let frame_type = bitstream.frame_type();
+        let (normalized, has_idr) =
+            ensure_sps_pps_before_idr(&raw_bytes, &mut self.cached_sps, &mut self.cached_pps);
+        let is_keyframe = has_idr || matches!(frame_type, FrameType::IDR | FrameType::I);
+
+        Ok(EncodedH264Frame {
+            data: normalized,
+            width: target_w,
+            height: target_h,
+            is_keyframe,
+            hw_encoded: false,
+            backend: "openh264".into(),
+        })
+    }
+}
+
+impl VideoEncoder for OpenH264Encoder {
+    fn encode_h264(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError> {
+        self.encode_packet(frame)
+    }
+
+    fn reconfigure(
+        &mut self,
+        bitrate_kbps: u32,
+        max_fps: u32,
+        max_edge: u32,
+    ) -> Result<(), CaptureError> {
+        OpenH264Encoder::reconfigure(self, bitrate_kbps, max_fps, max_edge)
+    }
+
+    fn force_keyframe(&mut self) {
+        OpenH264Encoder::force_keyframe(self);
+    }
+
+    fn backend_name(&self) -> &str {
+        "openh264"
+    }
+
+    fn is_hardware(&self) -> bool {
+        false
+    }
+}
+
+/// Streaming hardware-accelerated H.264 encoder backed by a persistent `ffmpeg` pipe.
+pub struct FfmpegHwEncoder {
+    encoder_name: String,
+    bitrate_kbps: u32,
+    max_fps: u32,
+    max_edge: u32,
+    process: Option<FfmpegPipeProcess>,
+    cached_sps: Option<Vec<u8>>,
+    cached_pps: Option<Vec<u8>>,
+    force_next_idr: bool,
+    frames_since_idr: u64,
+    last_idr_at: Instant,
+}
+
+struct FfmpegPipeProcess {
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    au_rx: Receiver<(Vec<u8>, bool)>,
+    stderr_ring: Arc<Mutex<VecDeque<String>>>,
+    reader_thread: Option<JoinHandle<()>>,
+    stderr_thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for FfmpegPipeProcess {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(h) = self.reader_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl FfmpegHwEncoder {
+    pub fn new(
+        encoder_name: impl Into<String>,
+        bitrate_kbps: u32,
+        max_fps: u32,
+        max_edge: u32,
+    ) -> Self {
+        Self {
+            encoder_name: encoder_name.into(),
+            bitrate_kbps: bitrate_kbps.clamp(250, 25_000),
+            max_fps: max_fps.clamp(5, 60),
+            max_edge: max_edge.clamp(64, 3840),
+            process: None,
+            cached_sps: None,
+            cached_pps: None,
+            force_next_idr: true,
+            frames_since_idr: 0,
+            last_idr_at: Instant::now(),
+        }
+    }
+
+    fn spawn_process(&mut self, src_w: u32, src_h: u32) -> Result<(), CaptureError> {
+        self.process = None;
+        self.cached_sps = None;
+        self.cached_pps = None;
+
+        let (out_w, out_h) = scaled_even_dimensions(src_w, src_h, self.max_edge);
+        let gop = self.max_fps.max(30);
+        let buf_kbps = (self.bitrate_kbps * 2).max(1000);
+        let kbps_str = format!("{}k", self.bitrate_kbps);
+        let buf_str = format!("{buf_kbps}k");
+
+        let mut cmd = Command::new("ffmpeg");
+        configure_bg_command(&mut cmd);
+        cmd.args(["-hide_banner", "-loglevel", "error"]);
+
+        if self.encoder_name == "h264_vaapi" {
+            cmd.args(["-vaapi_device", "/dev/dri/renderD128"]);
+        }
+
+        cmd.args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "-s",
+            &format!("{src_w}x{src_h}"),
+            "-r",
+            &self.max_fps.to_string(),
+            "-i",
+            "pipe:0",
+        ]);
+
+        if self.encoder_name == "h264_vaapi" {
+            cmd.args([
+                "-vf",
+                &format!("scale={out_w}:{out_h}:flags=fast_bilinear,format=nv12,hwupload"),
+            ]);
+        } else if (src_w, src_h) != (out_w, out_h) {
+            cmd.args(["-vf", &format!("scale={out_w}:{out_h}:flags=fast_bilinear")]);
+        }
+
+        cmd.args([
+            "-c:v",
+            &self.encoder_name,
+            "-profile:v",
+            "baseline",
+            "-bf",
+            "0",
+            "-g",
+            &gop.to_string(),
+        ]);
+
+        match self.encoder_name.as_str() {
+            "h264_nvenc" => {
+                cmd.args([
+                    "-preset",
+                    "p1",
+                    "-tune",
+                    "ull",
+                    "-zerolatency",
+                    "1",
+                    "-rc",
+                    "cbr",
+                    "-b:v",
+                    &kbps_str,
+                    "-maxrate",
+                    &kbps_str,
+                    "-bufsize",
+                    &buf_str,
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+            }
+            "h264_amf" => {
+                cmd.args([
+                    "-usage",
+                    "ultralowlatency",
+                    "-quality",
+                    "speed",
+                    "-rc",
+                    "cbr",
+                    "-b:v",
+                    &kbps_str,
+                    "-maxrate",
+                    &kbps_str,
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+            }
+            "h264_qsv" => {
+                cmd.args([
+                    "-preset",
+                    "veryfast",
+                    "-look_ahead",
+                    "0",
+                    "-b:v",
+                    &kbps_str,
+                    "-maxrate",
+                    &kbps_str,
+                    "-pix_fmt",
+                    "nv12",
+                ]);
+            }
+            "h264_mf" => {
+                cmd.args([
+                    "-rate_control",
+                    "cbr",
+                    "-scenario",
+                    "low_latency",
+                    "-b:v",
+                    &kbps_str,
+                    "-pix_fmt",
+                    "nv12",
+                ]);
+            }
+            "h264_vaapi" => {
+                cmd.args(["-b:v", &kbps_str]);
+            }
+            "h264_videotoolbox" => {
+                cmd.args(["-realtime", "1", "-allow_sw", "0", "-b:v", &kbps_str]);
+            }
+            _ => {
+                cmd.args(["-b:v", &kbps_str, "-pix_fmt", "yuv420p"]);
+            }
+        }
+
+        if ffmpeg_supports_h264_metadata_aud() {
+            cmd.args(["-bsf:v", "h264_metadata=aud=insert"]);
+        }
+
+        cmd.args([
+            "-f",
+            "h264",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ]);
+
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| CaptureError::Encoder(format!("ffmpeg spawn failed: {e}")))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| CaptureError::Encoder("ffmpeg missing stdin pipe".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| CaptureError::Encoder("ffmpeg missing stdout pipe".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| CaptureError::Encoder("ffmpeg missing stderr pipe".into()))?;
+
+        let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
+        let stderr_ring_clone = Arc::clone(&stderr_ring);
+        let stderr_thread = std::thread::Builder::new()
+            .name("link-ffmpeg-stderr".into())
+            .spawn(move || {
+                let mut reader = std::io::BufReader::new(stderr);
+                let mut line = String::new();
+                while std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) > 0 {
+                    let trimmed = line.trim().to_string();
+                    if !trimmed.is_empty() {
+                        if let Ok(mut ring) = stderr_ring_clone.lock() {
+                            if ring.len() >= 32 {
+                                ring.pop_front();
+                            }
+                            ring.push_back(trimmed);
+                        }
+                    }
+                    line.clear();
+                }
+            })
+            .ok();
+
+        let (au_tx, au_rx) = mpsc::channel();
+        let reader_thread = std::thread::Builder::new()
+            .name("link-ffmpeg-stdout".into())
+            .spawn(move || {
+                annex_b_pipe_reader_loop(stdout, au_tx);
+            })
+            .map_err(|e| CaptureError::Encoder(format!("ffmpeg stdout thread failed: {e}")))?;
+
+        self.process = Some(FfmpegPipeProcess {
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            child,
+            stdin: Some(stdin),
+            au_rx,
+            stderr_ring,
+            reader_thread: Some(reader_thread),
+            stderr_thread,
+        });
+        self.frames_since_idr = 0;
+        self.last_idr_at = Instant::now();
+        self.force_next_idr = false;
+        Ok(())
+    }
+
+    fn stderr_summary(ring: &Arc<Mutex<VecDeque<String>>>) -> String {
+        ring.lock()
+            .map(|r| r.iter().cloned().collect::<Vec<_>>().join(" | "))
+            .unwrap_or_default()
+    }
+}
+
+impl VideoEncoder for FfmpegHwEncoder {
+    fn encode_h264(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError> {
+        if frame.width < 2 || frame.height < 2 {
+            return Err(CaptureError::Encoder("frame too small".into()));
+        }
+        let (target_w, target_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
+        let need_spawn = match &self.process {
+            None => true,
+            Some(p) => {
+                p.src_w != frame.width
+                    || p.src_h != frame.height
+                    || p.out_w != target_w
+                    || p.out_h != target_h
+                    || (self.force_next_idr && self.frames_since_idr > 0)
+            }
+        };
+
+        if need_spawn {
+            self.spawn_process(frame.width, frame.height)?;
+        }
+
+        let row_bytes = (frame.width * 4) as usize;
+        let stride = (frame.stride as usize).max(row_bytes);
+
+        let proc_ref = self.process.as_mut().expect("ffmpeg process spawned");
+        let Some(stdin) = proc_ref.stdin.as_mut() else {
+            return Err(CaptureError::Encoder("ffmpeg stdin closed".into()));
+        };
+
+        let write_res: std::io::Result<()> = (|| {
+            if frame.format == PixelFormat::Bgra {
+                if stride == row_bytes && frame.data.len() >= row_bytes * frame.height as usize {
+                    stdin.write_all(&frame.data[..row_bytes * frame.height as usize])?;
+                } else {
+                    for y in 0..frame.height as usize {
+                        let off = y * stride;
+                        if off + row_bytes <= frame.data.len() {
+                            stdin.write_all(&frame.data[off..off + row_bytes])?;
+                        }
+                    }
+                }
+            } else {
+                // Convert RGBA -> BGRA row-by-row on the fly
+                let mut row_bgra = vec![0u8; row_bytes];
+                for y in 0..frame.height as usize {
+                    let off = y * stride;
+                    if off + row_bytes <= frame.data.len() {
+                        let src = &frame.data[off..off + row_bytes];
+                        for (s, d) in src
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(row_bgra.as_chunks_mut::<4>().0)
+                        {
+                            d[0] = s[2];
+                            d[1] = s[1];
+                            d[2] = s[0];
+                            d[3] = s[3];
+                        }
+                        stdin.write_all(&row_bgra)?;
+                    }
+                }
+            }
+            stdin.flush()
+        })();
+
+        if let Err(e) = write_res {
+            let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
+            self.process = None;
+            return Err(CaptureError::Encoder(format!(
+                "ffmpeg stdin write failed ({}): {e} [{err_msg}]",
+                self.encoder_name
+            )));
+        }
+
+        let timeout = if self.frames_since_idr == 0 {
+            Duration::from_millis(2000)
+        } else {
+            Duration::from_millis(750)
+        };
+
+        match proc_ref.au_rx.recv_timeout(timeout) {
+            Ok((au_bytes, _has_idr)) => {
+                let (normalized, is_idr) = ensure_sps_pps_before_idr(
+                    &au_bytes,
+                    &mut self.cached_sps,
+                    &mut self.cached_pps,
+                );
+                if is_idr {
+                    self.frames_since_idr = 0;
+                    self.last_idr_at = Instant::now();
+                } else {
+                    self.frames_since_idr += 1;
+                }
+                Ok(EncodedH264Frame {
+                    data: normalized,
+                    width: target_w,
+                    height: target_h,
+                    is_keyframe: is_idr,
+                    hw_encoded: true,
+                    backend: self.encoder_name.clone(),
+                })
+            }
+            Err(e) => {
+                let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
+                self.process = None;
+                Err(CaptureError::Encoder(format!(
+                    "ffmpeg stdout timeout/closed ({}): {e} [{err_msg}]",
+                    self.encoder_name
+                )))
+            }
+        }
+    }
+
+    fn reconfigure(
+        &mut self,
+        bitrate_kbps: u32,
+        max_fps: u32,
+        max_edge: u32,
+    ) -> Result<(), CaptureError> {
+        let new_bps = bitrate_kbps.clamp(250, 25_000);
+        let new_fps = max_fps.clamp(5, 60);
+        let new_edge = max_edge.clamp(64, 3840);
+        if new_bps != self.bitrate_kbps || new_fps != self.max_fps || new_edge != self.max_edge {
+            self.bitrate_kbps = new_bps;
+            self.max_fps = new_fps;
+            self.max_edge = new_edge;
+            self.process = None;
+            self.force_next_idr = true;
+        }
+        Ok(())
+    }
+
+    fn force_keyframe(&mut self) {
+        self.force_next_idr = true;
+    }
+
+    fn backend_name(&self) -> &str {
+        &self.encoder_name
+    }
+
+    fn is_hardware(&self) -> bool {
+        true
+    }
+}
+
+/// Automatically uses a verified hardware H.264 encoder when available, with instant transparent
+/// fallback to `OpenH264Encoder` on unsupported resolutions or runtime errors.
+pub struct AdaptiveH264Encoder {
+    hw: Option<FfmpegHwEncoder>,
+    sw: OpenH264Encoder,
+    bitrate_kbps: u32,
+    max_fps: u32,
+    max_edge: u32,
+}
+
+impl AdaptiveH264Encoder {
+    pub fn new(bitrate_kbps: u32, max_fps: u32, max_edge: u32) -> Result<Self, CaptureError> {
+        let sw = OpenH264Encoder::new(bitrate_kbps, max_fps, max_edge)?;
+        let hw = probe_working_hw_encoder()
+            .map(|name| FfmpegHwEncoder::new(name, bitrate_kbps, max_fps, max_edge));
+        Ok(Self {
+            hw,
+            sw,
+            bitrate_kbps,
+            max_fps,
+            max_edge,
+        })
+    }
+
+    pub fn software_only(
+        bitrate_kbps: u32,
+        max_fps: u32,
+        max_edge: u32,
+    ) -> Result<Self, CaptureError> {
+        let sw = OpenH264Encoder::new(bitrate_kbps, max_fps, max_edge)?;
+        Ok(Self {
+            hw: None,
+            sw,
+            bitrate_kbps,
+            max_fps,
+            max_edge,
+        })
+    }
+}
+
+impl VideoEncoder for AdaptiveH264Encoder {
+    fn encode_h264(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError> {
+        if let Some(hw) = &mut self.hw {
+            match hw.encode_h264(frame) {
+                Ok(pkt) => return Ok(pkt),
+                Err(e) => {
+                    tracing::warn!(
+                        encoder = hw.backend_name(),
+                        "Hardware H.264 encode failed ({e}); falling back to OpenH264"
+                    );
+                    self.hw = None;
+                    self.sw.force_keyframe();
+                }
+            }
+        }
+        self.sw.encode_packet(frame)
+    }
+
+    fn reconfigure(
+        &mut self,
+        bitrate_kbps: u32,
+        max_fps: u32,
+        max_edge: u32,
+    ) -> Result<(), CaptureError> {
+        self.bitrate_kbps = bitrate_kbps;
+        self.max_fps = max_fps;
+        self.max_edge = max_edge;
+        if let Some(hw) = &mut self.hw {
+            let _ = hw.reconfigure(bitrate_kbps, max_fps, max_edge);
+        }
+        self.sw.reconfigure(bitrate_kbps, max_fps, max_edge)
+    }
+
+    fn force_keyframe(&mut self) {
+        if let Some(hw) = &mut self.hw {
+            hw.force_keyframe();
+        }
+        self.sw.force_keyframe();
+    }
+
+    fn backend_name(&self) -> &str {
+        self.hw
+            .as_ref()
+            .map(|h| h.backend_name())
+            .unwrap_or("openh264")
+    }
+
+    fn is_hardware(&self) -> bool {
+        self.hw.is_some()
+    }
+}
+
+fn annex_b_pipe_reader_loop(
+    mut stdout: std::process::ChildStdout,
+    au_tx: mpsc::Sender<(Vec<u8>, bool)>,
+) {
+    let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<u8>>();
+    let io_thread = std::thread::Builder::new()
+        .name("link-ffmpeg-read".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if chunk_tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+
+    parse_annex_b_stream_from_chunks(chunk_rx, au_tx);
+
+    if let Some(h) = io_thread {
+        let _ = h.join();
+    }
+}
+
+fn parse_annex_b_stream_from_chunks(
+    chunk_rx: Receiver<Vec<u8>>,
+    au_tx: mpsc::Sender<(Vec<u8>, bool)>,
+) {
+    let mut pending: Vec<u8> = Vec::with_capacity(131_072);
+    let mut current_au: Vec<u8> = Vec::with_capacity(131_072);
+    let mut current_has_vcl = false;
+    let mut current_has_idr = false;
+    let mut in_nalu = false;
+
+    let process_chunk = |chunk: Vec<u8>,
+                         pending: &mut Vec<u8>,
+                         current_au: &mut Vec<u8>,
+                         current_has_vcl: &mut bool,
+                         current_has_idr: &mut bool,
+                         in_nalu: &mut bool| {
+        if chunk.is_empty() {
+            return;
+        }
+        pending.extend_from_slice(&chunk);
+        let starts = find_start_codes(pending);
+
+        if starts.is_empty() {
+            if *in_nalu {
+                let trail_zeros = pending
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .take_while(|&&b| b == 0)
+                    .count();
+                let emit_end = pending.len() - trail_zeros;
+                if emit_end > 0 {
+                    current_au.extend_from_slice(&pending[..emit_end]);
+                    pending.drain(..emit_end);
+                }
+            } else if pending.len() > 3 {
+                let drop_len = pending.len() - 3;
+                pending.drain(..drop_len);
+            }
+            return;
+        }
+
+        // Bytes before the first start code belong to the currently active NALU.
+        if starts[0] > 0 && *in_nalu {
+            current_au.extend_from_slice(&pending[..starts[0]]);
+        }
+
+        // Process all complete NALUs before the last start code.
+        for i in 0..starts.len().saturating_sub(1) {
+            let nalu = &pending[starts[i]..starts[i + 1]];
+            let sc_len = if nalu.starts_with(&[0, 0, 0, 1]) {
+                4
+            } else {
+                3
+            };
+            if nalu.len() <= sc_len {
+                continue;
+            }
+            let nal_type = nalu[sc_len] & 0x1F;
+            let is_new_au_marker = matches!(nal_type, 7..=9)
+                || ((nal_type == 1 || nal_type == 5)
+                    && nalu.len() > sc_len + 1
+                    && (nalu[sc_len + 1] & 0x80) != 0);
+
+            if *current_has_vcl && is_new_au_marker && !current_au.is_empty() {
+                let _ = au_tx.send((std::mem::take(current_au), *current_has_idr));
+                *current_has_vcl = false;
+                *current_has_idr = false;
+            }
+
+            current_au.extend_from_slice(nalu);
+            *in_nalu = true;
+            if nal_type == 1 || nal_type == 5 {
+                *current_has_vcl = true;
+                if nal_type == 5 {
+                    *current_has_idr = true;
+                }
+            }
+        }
+
+        // Handle the tail starting at the last start code.
+        let last_s = starts[starts.len() - 1];
+        let tail = &pending[last_s..];
+        let sc_len = if tail.starts_with(&[0, 0, 0, 1]) {
+            4
+        } else {
+            3
+        };
+        // Need at least sc_len + 2 bytes for slice header's first_mb_in_slice check.
+        let min_header = sc_len + 2;
+        if tail.len() < min_header {
+            if last_s > 0 {
+                pending.drain(..last_s);
+            }
+            return;
+        }
+
+        let nal_type = tail[sc_len] & 0x1F;
+        let is_new_au_marker = matches!(nal_type, 7..=9)
+            || ((nal_type == 1 || nal_type == 5) && (tail[sc_len + 1] & 0x80) != 0);
+
+        if *current_has_vcl && is_new_au_marker && !current_au.is_empty() {
+            let _ = au_tx.send((std::mem::take(current_au), *current_has_idr));
+            *current_has_vcl = false;
+            *current_has_idr = false;
+        }
+
+        // Emit tail except up to 3 trailing 0x00 bytes that might start the next start code.
+        let trail_zeros = tail[sc_len..]
+            .iter()
+            .rev()
+            .take(3)
+            .take_while(|&&b| b == 0)
+            .count();
+        let emit_end = pending.len() - trail_zeros;
+        current_au.extend_from_slice(&pending[last_s..emit_end]);
+        *in_nalu = true;
+        if nal_type == 1 || nal_type == 5 {
+            *current_has_vcl = true;
+            if nal_type == 5 {
+                *current_has_idr = true;
+            }
+        }
+        pending.drain(..emit_end);
+    };
+
+    while let Ok(first_chunk) = chunk_rx.recv() {
+        process_chunk(
+            first_chunk,
+            &mut pending,
+            &mut current_au,
+            &mut current_has_vcl,
+            &mut current_has_idr,
+            &mut in_nalu,
+        );
+
+        loop {
+            match chunk_rx.try_recv() {
+                Ok(c) => process_chunk(
+                    c,
+                    &mut pending,
+                    &mut current_au,
+                    &mut current_has_vcl,
+                    &mut current_has_idr,
+                    &mut in_nalu,
+                ),
+                Err(_) if current_has_vcl => {
+                    match chunk_rx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(c) => process_chunk(
+                            c,
+                            &mut pending,
+                            &mut current_au,
+                            &mut current_has_vcl,
+                            &mut current_has_idr,
+                            &mut in_nalu,
+                        ),
+                        Err(RecvTimeoutError::Timeout) => {
+                            if in_nalu && !pending.is_empty() {
+                                current_au.extend_from_slice(&pending);
+                                pending.clear();
+                            }
+                            in_nalu = false;
+                            if !current_au.is_empty() {
+                                let _ =
+                                    au_tx.send((std::mem::take(&mut current_au), current_has_idr));
+                            }
+                            current_has_vcl = false;
+                            current_has_idr = false;
+                            break;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    if in_nalu && !pending.is_empty() {
+        current_au.extend_from_slice(&pending);
+        pending.clear();
+    }
+    if !current_au.is_empty() && current_has_vcl {
+        let _ = au_tx.send((current_au, current_has_idr));
+    }
+}
+
+/// Finds byte offsets of Annex-B start codes (`0x00000001` or `0x000001`).
+pub fn find_start_codes(data: &[u8]) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut i = 0usize;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                offsets.push(i);
+                i += 4;
+                continue;
+            }
+            if data[i + 2] == 1 {
+                offsets.push(i);
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    offsets
+}
+
+/// Splits an Annex-B byte buffer into individual NAL units (each including its start code).
+pub fn extract_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
+    let starts = find_start_codes(data);
+    let mut nalus = Vec::with_capacity(starts.len());
+    for i in 0..starts.len() {
+        let s = starts[i];
+        let e = if i + 1 < starts.len() {
+            starts[i + 1]
+        } else {
+            data.len()
+        };
+        if s < e {
+            nalus.push(&data[s..e]);
+        }
+    }
+    nalus
+}
+
+/// Caches SPS (`nal_type=7`) and PPS (`nal_type=8`) and guarantees every IDR (`nal_type=5`)
+/// Access Unit begins with `SPS + PPS + IDR` (preserving any AUD if present, or placing SPS/PPS
+/// immediately before the IDR). Returns `(normalized_bytes, contains_idr)`.
+pub fn ensure_sps_pps_before_idr(
+    au: &[u8],
+    cached_sps: &mut Option<Vec<u8>>,
+    cached_pps: &mut Option<Vec<u8>>,
+) -> (Vec<u8>, bool) {
+    let nalus = extract_annex_b_nalus(au);
+    if nalus.is_empty() {
+        return (au.to_vec(), false);
+    }
+
+    let mut has_sps = false;
+    let mut has_pps = false;
+    let mut has_idr = false;
+
+    for nalu in &nalus {
+        let sc_len = if nalu.starts_with(&[0, 0, 0, 1]) {
+            4
+        } else {
+            3
+        };
+        if nalu.len() <= sc_len {
+            continue;
+        }
+        match nalu[sc_len] & 0x1F {
+            7 => {
+                has_sps = true;
+                *cached_sps = Some(nalu.to_vec());
+            }
+            8 => {
+                has_pps = true;
+                *cached_pps = Some(nalu.to_vec());
+            }
+            5 => {
+                has_idr = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !has_idr || (has_sps && has_pps) {
+        return (au.to_vec(), has_idr);
+    }
+
+    let mut out = Vec::with_capacity(au.len() + 64);
+    let first_is_aud = nalus.first().is_some_and(|first| {
+        let sc = if first.starts_with(&[0, 0, 0, 1]) {
+            4
+        } else {
+            3
+        };
+        first.len() > sc && (first[sc] & 0x1F) == 9
+    });
+
+    if first_is_aud {
+        out.extend_from_slice(nalus[0]);
+    }
+    if !has_sps {
+        if let Some(sps) = cached_sps.as_deref() {
+            out.extend_from_slice(sps);
+        }
+    }
+    if !has_pps {
+        if let Some(pps) = cached_pps.as_deref() {
+            out.extend_from_slice(pps);
+        }
+    }
+    if first_is_aud {
+        for nalu in &nalus[1..] {
+            out.extend_from_slice(nalu);
+        }
+    } else {
+        out.extend_from_slice(au);
+    }
+    (out, true)
+}
+
+/// Wire packet magic for `0x04` Dirty-Tile Delta Frame.
+pub const TILE_DELTA_MAGIC: u8 = 0x04;
+pub const TILE_FLAG_FULL_FRAME_RESET: u8 = 0x01;
+pub const TILE_CODEC_RAW_RGBA: u8 = 0;
+pub const TILE_CODEC_PNG: u8 = 1;
+pub const TILE_CODEC_JPEG: u8 = 2;
+pub const TILE_SIZE: u32 = 64;
+
+/// Result of encoding a frame with `TileDeltaEncoder`.
+#[derive(Debug, Clone)]
+pub struct EncodedTileFrame {
+    pub packet: Vec<u8>,
+    pub seq: u32,
+    pub base_seq: u32,
+    pub width: u32,
+    pub height: u32,
+    pub tile_count: u16,
+    pub full_frame_reset: bool,
+}
+
+/// Dirty-tile delta encoder producing `0x04` binary packets (`64x64` tiles, lossless PNG for UI
+/// edits, JPEG for full-screen motion, zero bytes on unchanged frames).
+pub struct TileDeltaEncoder {
+    max_edge: u32,
+    jpeg_quality: u8,
+    seq: u32,
+    prev_w: u32,
+    prev_h: u32,
+    prev_rgba: Vec<u8>,
+    curr_rgba: Vec<u8>,
+    tile_rgba_scratch: Vec<u8>,
+    tile_payload_scratch: Vec<u8>,
+    force_reset: bool,
+}
+
+impl TileDeltaEncoder {
+    pub fn new(jpeg_quality: u8, max_edge: u32) -> Self {
+        Self {
+            max_edge: max_edge.clamp(240, 3840),
+            jpeg_quality: jpeg_quality.clamp(25, 95),
+            seq: 0,
+            prev_w: 0,
+            prev_h: 0,
+            prev_rgba: Vec::new(),
+            curr_rgba: Vec::new(),
+            tile_rgba_scratch: Vec::with_capacity((TILE_SIZE * TILE_SIZE * 4) as usize),
+            tile_payload_scratch: Vec::with_capacity(32_768),
+            force_reset: true,
+        }
+    }
+
+    pub fn reconfigure(&mut self, jpeg_quality: u8, max_edge: u32) {
+        self.jpeg_quality = jpeg_quality.clamp(25, 95);
+        self.max_edge = max_edge.clamp(240, 3840);
+    }
+
+    pub fn force_keyframe(&mut self) {
+        self.force_reset = true;
+    }
+
+    /// Encodes `frame` into a `0x04` wire packet. Returns `Ok(None)` if the frame is pixel-identical
+    /// to the previous encoded frame and no full reset was requested.
+    pub fn encode(&mut self, frame: &RawFrame) -> Result<Option<EncodedTileFrame>, CaptureError> {
+        if frame.width == 0 || frame.height == 0 {
+            return Err(CaptureError::Encoder("empty frame".into()));
+        }
+
+        let (fb_w, fb_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
+        convert_frame_to_rgba(frame, fb_w, fb_h, &mut self.curr_rgba);
+
+        let dim_changed = fb_w != self.prev_w
+            || fb_h != self.prev_h
+            || self.prev_rgba.len() != self.curr_rgba.len();
+        let is_reset = self.force_reset || dim_changed || self.seq == 0;
+
+        if !is_reset {
+            let cols = fb_w.div_ceil(TILE_SIZE);
+            let rows = fb_h.div_ceil(TILE_SIZE);
+            let total_tiles = (cols * rows) as usize;
+            let mut dirty_tiles: Vec<(u32, u32, u32, u32)> = Vec::new();
+
+            for ty in 0..rows {
+                let y0 = ty * TILE_SIZE;
+                let th = TILE_SIZE.min(fb_h - y0);
+                for tx in 0..cols {
+                    let x0 = tx * TILE_SIZE;
+                    let tw = TILE_SIZE.min(fb_w - x0);
+                    if tile_differs_u64(
+                        &self.prev_rgba,
+                        &self.curr_rgba,
+                        fb_w as usize,
+                        x0 as usize,
+                        y0 as usize,
+                        tw as usize,
+                        th as usize,
+                    ) {
+                        dirty_tiles.push((x0, y0, tw, th));
+                    }
+                }
+            }
+
+            if dirty_tiles.is_empty() {
+                return Ok(None);
+            }
+
+            // If >65% of tiles changed, emit a single full-frame reset tile for fast motion.
+            if dirty_tiles.len() * 100 > total_tiles * 65 {
+                let base_seq = self.seq;
+                self.seq = self.seq.wrapping_add(1).max(1);
+                let packet = self.encode_full_frame_packet(
+                    fb_w,
+                    fb_h,
+                    frame.timestamp_ms,
+                    base_seq,
+                    TILE_CODEC_JPEG,
+                )?;
+                std::mem::swap(&mut self.prev_rgba, &mut self.curr_rgba);
+                self.prev_w = fb_w;
+                self.prev_h = fb_h;
+                return Ok(Some(EncodedTileFrame {
+                    packet,
+                    seq: self.seq,
+                    base_seq,
+                    width: fb_w,
+                    height: fb_h,
+                    tile_count: 1,
+                    full_frame_reset: true,
+                }));
+            }
+
+            let base_seq = self.seq;
+            self.seq = self.seq.wrapping_add(1).max(1);
+            let tile_count = dirty_tiles.len().min(u16::MAX as usize) as u16;
+            let mut packet = Vec::with_capacity(24 + dirty_tiles.len() * 1024);
+            write_tile_header(
+                &mut packet,
+                0,
+                self.seq,
+                base_seq,
+                fb_w as u16,
+                fb_h as u16,
+                frame.timestamp_ms,
+                tile_count,
+            );
+
+            for &(x0, y0, tw, th) in dirty_tiles.iter().take(tile_count as usize) {
+                extract_rgba_tile(
+                    &self.curr_rgba,
+                    fb_w as usize,
+                    x0 as usize,
+                    y0 as usize,
+                    tw as usize,
+                    th as usize,
+                    &mut self.tile_rgba_scratch,
+                );
+                self.tile_payload_scratch.clear();
+                PngEncoder::new_with_quality(
+                    &mut self.tile_payload_scratch,
+                    CompressionType::Fast,
+                    FilterType::Sub,
+                )
+                .write_image(&self.tile_rgba_scratch, tw, th, ColorType::Rgba8.into())
+                .map_err(|e| CaptureError::Encoder(e.to_string()))?;
+
+                let (codec, payload): (u8, &[u8]) =
+                    if self.tile_rgba_scratch.len() <= self.tile_payload_scratch.len() {
+                        (TILE_CODEC_RAW_RGBA, &self.tile_rgba_scratch)
+                    } else {
+                        (TILE_CODEC_PNG, &self.tile_payload_scratch)
+                    };
+
+                write_tile_record(
+                    &mut packet,
+                    x0 as u16,
+                    y0 as u16,
+                    tw as u16,
+                    th as u16,
+                    codec,
+                    payload,
+                );
+            }
+
+            std::mem::swap(&mut self.prev_rgba, &mut self.curr_rgba);
+            self.prev_w = fb_w;
+            self.prev_h = fb_h;
+            return Ok(Some(EncodedTileFrame {
+                packet,
+                seq: self.seq,
+                base_seq,
+                width: fb_w,
+                height: fb_h,
+                tile_count,
+                full_frame_reset: false,
+            }));
+        }
+
+        // Full-frame lossless PNG reset on initial frame, resolution change, or keyframe request.
+        let base_seq = self.seq;
+        self.seq = self.seq.wrapping_add(1).max(1);
+        self.force_reset = false;
+        let packet = self.encode_full_frame_packet(
+            fb_w,
+            fb_h,
+            frame.timestamp_ms,
+            base_seq,
+            TILE_CODEC_PNG,
+        )?;
+        std::mem::swap(&mut self.prev_rgba, &mut self.curr_rgba);
+        self.prev_w = fb_w;
+        self.prev_h = fb_h;
+
+        Ok(Some(EncodedTileFrame {
+            packet,
+            seq: self.seq,
+            base_seq,
+            width: fb_w,
+            height: fb_h,
+            tile_count: 1,
+            full_frame_reset: true,
+        }))
+    }
+
+    fn encode_full_frame_packet(
+        &mut self,
+        fb_w: u32,
+        fb_h: u32,
+        timestamp_ms: u64,
+        base_seq: u32,
+        preferred_codec: u8,
+    ) -> Result<Vec<u8>, CaptureError> {
+        self.tile_payload_scratch.clear();
+        let codec = if preferred_codec == TILE_CODEC_JPEG {
+            let mut rgb = Vec::with_capacity((fb_w * fb_h * 3) as usize);
+            for px in self.curr_rgba.as_chunks::<4>().0 {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            }
+            let mut cur = Cursor::new(&mut self.tile_payload_scratch);
+            ImgJpegEncoder::new_with_quality(&mut cur, self.jpeg_quality.max(84))
+                .write_image(&rgb, fb_w, fb_h, ColorType::Rgb8.into())
+                .map_err(|e| CaptureError::Encoder(e.to_string()))?;
+            TILE_CODEC_JPEG
+        } else {
+            PngEncoder::new_with_quality(
+                &mut self.tile_payload_scratch,
+                CompressionType::Fast,
+                FilterType::Sub,
+            )
+            .write_image(&self.curr_rgba, fb_w, fb_h, ColorType::Rgba8.into())
+            .map_err(|e| CaptureError::Encoder(e.to_string()))?;
+            TILE_CODEC_PNG
+        };
+
+        let mut packet = Vec::with_capacity(24 + 13 + self.tile_payload_scratch.len());
+        write_tile_header(
+            &mut packet,
+            TILE_FLAG_FULL_FRAME_RESET,
+            self.seq,
+            base_seq,
+            fb_w as u16,
+            fb_h as u16,
+            timestamp_ms,
+            1,
+        );
+        write_tile_record(
+            &mut packet,
+            0,
+            0,
+            fb_w as u16,
+            fb_h as u16,
+            codec,
+            &self.tile_payload_scratch,
+        );
+        Ok(packet)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_tile_header(
+    out: &mut Vec<u8>,
+    flags: u8,
+    seq: u32,
+    base_seq: u32,
+    fb_w: u16,
+    fb_h: u16,
+    ts_ms: u64,
+    tile_count: u16,
+) {
+    out.push(TILE_DELTA_MAGIC);
+    out.push(flags);
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&base_seq.to_be_bytes());
+    out.extend_from_slice(&fb_w.to_be_bytes());
+    out.extend_from_slice(&fb_h.to_be_bytes());
+    out.extend_from_slice(&ts_ms.to_be_bytes());
+    out.extend_from_slice(&tile_count.to_be_bytes());
+}
+
+fn write_tile_record(out: &mut Vec<u8>, x: u16, y: u16, w: u16, h: u16, codec: u8, payload: &[u8]) {
+    out.extend_from_slice(&x.to_be_bytes());
+    out.extend_from_slice(&y.to_be_bytes());
+    out.extend_from_slice(&w.to_be_bytes());
+    out.extend_from_slice(&h.to_be_bytes());
+    out.push(codec);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+}
+
+#[inline]
+fn tile_differs_u64(
+    prev: &[u8],
+    curr: &[u8],
+    fb_w: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+) -> bool {
+    let fb_stride = fb_w * 4;
+    let row_bytes = tw * 4;
+    for dy in 0..th {
+        let off = (y0 + dy) * fb_stride + x0 * 4;
+        let a = &prev[off..off + row_bytes];
+        let b = &curr[off..off + row_bytes];
+        let (ca, ra) = a.as_chunks::<8>();
+        let (cb, rb) = b.as_chunks::<8>();
+        for (wa, wb) in ca.iter().zip(cb.iter()) {
+            let ua = u64::from_ne_bytes(*wa);
+            let ub = u64::from_ne_bytes(*wb);
+            if ua != ub {
+                return true;
+            }
+        }
+        if ra != rb {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_rgba_tile(
+    rgba: &[u8],
+    fb_w: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    out: &mut Vec<u8>,
+) {
+    let row_bytes = tw * 4;
+    let fb_stride = fb_w * 4;
+    out.resize(row_bytes * th, 0);
+    for dy in 0..th {
+        let src_off = (y0 + dy) * fb_stride + x0 * 4;
+        let dst_off = dy * row_bytes;
+        out[dst_off..dst_off + row_bytes].copy_from_slice(&rgba[src_off..src_off + row_bytes]);
+    }
+}
+
+fn convert_frame_to_rgba(frame: &RawFrame, dst_w: u32, dst_h: u32, out: &mut Vec<u8>) {
+    let w = dst_w as usize;
+    let h = dst_h as usize;
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let stride = (frame.stride as usize).max(src_w * 4);
+    let is_bgra = frame.format == PixelFormat::Bgra;
+    out.resize(w * h * 4, 0);
+
+    if src_w == w && src_h == h {
+        let row_bytes = w * 4;
+        for y in 0..h {
+            let src_off = y * stride;
+            let dst_off = y * row_bytes;
+            if src_off + row_bytes > frame.data.len() {
+                break;
+            }
+            let src_row = &frame.data[src_off..src_off + row_bytes];
+            let dst_row = &mut out[dst_off..dst_off + row_bytes];
+            if is_bgra {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0)
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            } else {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0)
+                {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                    d[3] = 255;
+                }
+            }
+        }
+        return;
+    }
+
+    let step_x = (src_w << 16) / w.max(1);
+    let step_y = (src_h << 16) / h.max(1);
+    let mut sy_fp = 0usize;
+    for dy in 0..h {
+        let sy = (sy_fp >> 16).min(src_h.saturating_sub(1));
+        sy_fp += step_y;
+        let row_off = sy * stride;
+        let dst_row = &mut out[dy * w * 4..(dy + 1) * w * 4];
+        let mut sx_fp = 0usize;
+        for dpx in dst_row.as_chunks_mut::<4>().0 {
+            let sx = (sx_fp >> 16).min(src_w.saturating_sub(1));
+            sx_fp += step_x;
+            let p = row_off + sx * 4;
+            if p + 3 < frame.data.len() {
+                if is_bgra {
+                    dpx[0] = frame.data[p + 2];
+                    dpx[1] = frame.data[p + 1];
+                    dpx[2] = frame.data[p];
+                    dpx[3] = 255;
+                } else {
+                    dpx[0] = frame.data[p];
+                    dpx[1] = frame.data[p + 1];
+                    dpx[2] = frame.data[p + 2];
+                    dpx[3] = 255;
+                }
+            }
+        }
     }
 }
 
@@ -105,6 +1581,7 @@ pub struct JpegEncoder {
     quality: u8,
     max_edge: u32,
     rgb_scratch: Vec<u8>,
+    jpeg_scratch: Vec<u8>,
 }
 
 impl JpegEncoder {
@@ -113,6 +1590,7 @@ impl JpegEncoder {
             quality: quality.clamp(25, 95),
             max_edge: max_edge.clamp(240, 3840),
             rgb_scratch: Vec::new(),
+            jpeg_scratch: Vec::new(),
         }
     }
 
@@ -127,34 +1605,81 @@ impl JpegEncoder {
             return Err(CaptureError::Encoder("empty frame".into()));
         }
         let (target_w, target_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
-        let needed = (target_w * target_h * 3) as usize;
+        let w = target_w as usize;
+        let h = target_h as usize;
+        let needed = w * h * 3;
         self.rgb_scratch.resize(needed, 0);
 
-        let stride = frame.stride.max(frame.width * 4) as usize;
+        let src_w = frame.width as usize;
+        let src_h = frame.height as usize;
+        let stride = (frame.stride as usize).max(src_w * 4);
         let is_bgra = frame.format == PixelFormat::Bgra;
 
-        for dy in 0..target_h as usize {
-            let sy = (dy * frame.height as usize) / target_h as usize;
-            let row_off = sy * stride;
-            for dx in 0..target_w as usize {
-                let sx = (dx * frame.width as usize) / target_w as usize;
-                let p = row_off + sx * 4;
-                if p + 3 < frame.data.len() {
-                    let (r, g, b) = if is_bgra {
-                        (frame.data[p + 2], frame.data[p + 1], frame.data[p])
-                    } else {
-                        (frame.data[p], frame.data[p + 1], frame.data[p + 2])
-                    };
-                    let out = (dy * target_w as usize + dx) * 3;
-                    self.rgb_scratch[out] = r;
-                    self.rgb_scratch[out + 1] = g;
-                    self.rgb_scratch[out + 2] = b;
+        if src_w == w && src_h == h {
+            let row_bytes = src_w * 4;
+            for y in 0..h {
+                let row_off = y * stride;
+                if row_off + row_bytes > frame.data.len() {
+                    break;
+                }
+                let src_row = &frame.data[row_off..row_off + row_bytes];
+                let dst_row = &mut self.rgb_scratch[y * w * 3..(y + 1) * w * 3];
+                if is_bgra {
+                    for (s, d) in src_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<3>().0)
+                    {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                    }
+                } else {
+                    for (s, d) in src_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<3>().0)
+                    {
+                        d[0] = s[0];
+                        d[1] = s[1];
+                        d[2] = s[2];
+                    }
+                }
+            }
+        } else {
+            let step_x = (src_w << 16) / w.max(1);
+            let step_y = (src_h << 16) / h.max(1);
+            let mut sy_fp = 0usize;
+            for dy in 0..h {
+                let sy = (sy_fp >> 16).min(src_h.saturating_sub(1));
+                sy_fp += step_y;
+                let row_off = sy * stride;
+                let dst_row = &mut self.rgb_scratch[dy * w * 3..(dy + 1) * w * 3];
+                let mut sx_fp = 0usize;
+                for d in dst_row.as_chunks_mut::<3>().0 {
+                    let sx = (sx_fp >> 16).min(src_w.saturating_sub(1));
+                    sx_fp += step_x;
+                    let p = row_off + sx * 4;
+                    if p + 3 < frame.data.len() {
+                        if is_bgra {
+                            d[0] = frame.data[p + 2];
+                            d[1] = frame.data[p + 1];
+                            d[2] = frame.data[p];
+                        } else {
+                            d[0] = frame.data[p];
+                            d[1] = frame.data[p + 1];
+                            d[2] = frame.data[p + 2];
+                        }
+                    }
                 }
             }
         }
 
-        let mut jpeg = Cursor::new(Vec::with_capacity(needed / 8));
-        ImgJpegEncoder::new_with_quality(&mut jpeg, self.quality)
+        self.jpeg_scratch.clear();
+        let mut cursor = Cursor::new(&mut self.jpeg_scratch);
+        ImgJpegEncoder::new_with_quality(&mut cursor, self.quality)
             .write_image(
                 &self.rgb_scratch,
                 target_w,
@@ -163,7 +1688,7 @@ impl JpegEncoder {
             )
             .map_err(|e| CaptureError::Encoder(e.to_string()))?;
 
-        Ok((jpeg.into_inner(), target_w, target_h))
+        Ok((self.jpeg_scratch.clone(), target_w, target_h))
     }
 }
 
@@ -182,65 +1707,186 @@ pub fn scaled_even_dimensions(src_w: u32, src_h: u32, max_edge: u32) -> (u32, u3
     ((w & !1).max(2), (h & !1).max(2))
 }
 
-/// Converts BGRA/RGBA frame (with nearest-neighbor scaling when needed) directly into I420 `YUVBuffer`.
-fn fill_yuv_from_frame(frame: &RawFrame, dst_w: u32, dst_h: u32, yuv: &mut YUVBuffer) {
+#[inline(always)]
+fn rgb_to_y(r: i32, g: i32, b: i32) -> u8 {
+    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8
+}
+
+#[inline(always)]
+fn rgb_to_uv(r: i32, g: i32, b: i32) -> (u8, u8) {
+    let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+    let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+    (u, v)
+}
+
+/// Converts BGRA/RGBA frame directly into a pre-sized `ReusableI420Buffer` with zero allocation.
+fn fill_yuv_from_frame(frame: &RawFrame, dst_w: u32, dst_h: u32, yuv: &mut ReusableI420Buffer) {
     let w = dst_w as usize;
     let h = dst_h as usize;
-    let stride = frame.stride.max(frame.width * 4) as usize;
+    let stride = (frame.stride as usize).max((frame.width as usize) * 4);
     let is_bgra = frame.format == PixelFormat::Bgra;
     let src_w = frame.width as usize;
     let src_h = frame.height as usize;
 
-    // Build contiguous Y, U, V slice in a temporary vec, then load via YUVBuffer::from_vec.
     let y_len = w * h;
     let uv_len = y_len / 4;
-    let mut raw = vec![0u8; y_len + uv_len * 2];
-    let (y_plane, uv_planes) = raw.split_at_mut(y_len);
+    let (y_plane, uv_planes) = yuv.raw.split_at_mut(y_len);
     let (u_plane, v_plane) = uv_planes.split_at_mut(uv_len);
 
-    for dy in 0..h {
-        let sy = (dy * src_h) / h;
-        let row_off = sy * stride;
-        let y_row = dy * w;
-        for dx in 0..w {
-            let sx = (dx * src_w) / w;
-            let p = row_off + sx * 4;
-            if p + 3 >= frame.data.len() {
-                continue;
+    if src_w == w && src_h == h && frame.data.len() >= (h.saturating_sub(1)) * stride + w * 4 {
+        let half_w = w / 2;
+        for py in 0..h / 2 {
+            let dy0 = py * 2;
+            let dy1 = dy0 + 1;
+            let srow0 = &frame.data[dy0 * stride..dy0 * stride + w * 4];
+            let srow1 = &frame.data[dy1 * stride..dy1 * stride + w * 4];
+            let (yrow0, yrow1) = y_plane[dy0 * w..(dy1 + 1) * w].split_at_mut(w);
+            let urow = &mut u_plane[py * half_w..(py + 1) * half_w];
+            let vrow = &mut v_plane[py * half_w..(py + 1) * half_w];
+
+            for px in 0..half_w {
+                let s_off = px * 8;
+                let x0 = px * 2;
+                let (r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11) = if is_bgra {
+                    (
+                        srow0[s_off + 2] as i32,
+                        srow0[s_off + 1] as i32,
+                        srow0[s_off] as i32,
+                        srow0[s_off + 6] as i32,
+                        srow0[s_off + 5] as i32,
+                        srow0[s_off + 4] as i32,
+                        srow1[s_off + 2] as i32,
+                        srow1[s_off + 1] as i32,
+                        srow1[s_off] as i32,
+                        srow1[s_off + 6] as i32,
+                        srow1[s_off + 5] as i32,
+                        srow1[s_off + 4] as i32,
+                    )
+                } else {
+                    (
+                        srow0[s_off] as i32,
+                        srow0[s_off + 1] as i32,
+                        srow0[s_off + 2] as i32,
+                        srow0[s_off + 4] as i32,
+                        srow0[s_off + 5] as i32,
+                        srow0[s_off + 6] as i32,
+                        srow1[s_off] as i32,
+                        srow1[s_off + 1] as i32,
+                        srow1[s_off + 2] as i32,
+                        srow1[s_off + 4] as i32,
+                        srow1[s_off + 5] as i32,
+                        srow1[s_off + 6] as i32,
+                    )
+                };
+
+                yrow0[x0] = rgb_to_y(r00, g00, b00);
+                yrow0[x0 + 1] = rgb_to_y(r01, g01, b01);
+                yrow1[x0] = rgb_to_y(r10, g10, b10);
+                yrow1[x0 + 1] = rgb_to_y(r11, g11, b11);
+
+                let (u, v) = rgb_to_uv(
+                    (r00 + r01 + r10 + r11) >> 2,
+                    (g00 + g01 + g10 + g11) >> 2,
+                    (b00 + b01 + b10 + b11) >> 2,
+                );
+                urow[px] = u;
+                vrow[px] = v;
             }
-            let (r, g, b) = if is_bgra {
-                (
-                    frame.data[p + 2] as i32,
-                    frame.data[p + 1] as i32,
-                    frame.data[p] as i32,
-                )
-            } else {
-                (
-                    frame.data[p] as i32,
-                    frame.data[p + 1] as i32,
-                    frame.data[p + 2] as i32,
-                )
-            };
+        }
+        return;
+    }
 
-            let y_val = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            y_plane[y_row + dx] = y_val.clamp(0, 255) as u8;
+    // 16.16 fixed-point scaling path
+    let step_x = (src_w << 16) / w.max(1);
+    let step_y = (src_h << 16) / h.max(1);
+    let half_w = w / 2;
+    let mut sy_fp = 0usize;
 
-            if (dy & 1) == 0 && (dx & 1) == 0 {
-                let u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                let v_val = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                let uv_idx = (dy / 2) * (w / 2) + (dx / 2);
-                u_plane[uv_idx] = u_val.clamp(0, 255) as u8;
-                v_plane[uv_idx] = v_val.clamp(0, 255) as u8;
+    for dy in 0..h {
+        let sy = (sy_fp >> 16).min(src_h.saturating_sub(1));
+        sy_fp += step_y;
+        let row_off = sy * stride;
+        let y_row = &mut y_plane[dy * w..(dy + 1) * w];
+        let mut sx_fp = 0usize;
+
+        if (dy & 1) == 0 {
+            let py = dy / 2;
+            let u_row = &mut u_plane[py * half_w..(py + 1) * half_w];
+            let v_row = &mut v_plane[py * half_w..(py + 1) * half_w];
+            for dx in 0..w {
+                let sx = (sx_fp >> 16).min(src_w.saturating_sub(1));
+                sx_fp += step_x;
+                let p = row_off + sx * 4;
+                if p + 3 >= frame.data.len() {
+                    continue;
+                }
+                let (r, g, b) = if is_bgra {
+                    (
+                        frame.data[p + 2] as i32,
+                        frame.data[p + 1] as i32,
+                        frame.data[p] as i32,
+                    )
+                } else {
+                    (
+                        frame.data[p] as i32,
+                        frame.data[p + 1] as i32,
+                        frame.data[p + 2] as i32,
+                    )
+                };
+                y_row[dx] = rgb_to_y(r, g, b);
+                if (dx & 1) == 0 {
+                    let (u, v) = rgb_to_uv(r, g, b);
+                    u_row[dx / 2] = u;
+                    v_row[dx / 2] = v;
+                }
+            }
+        } else {
+            for y_out in y_row.iter_mut() {
+                let sx = (sx_fp >> 16).min(src_w.saturating_sub(1));
+                sx_fp += step_x;
+                let p = row_off + sx * 4;
+                if p + 3 >= frame.data.len() {
+                    continue;
+                }
+                let (r, g, b) = if is_bgra {
+                    (
+                        frame.data[p + 2] as i32,
+                        frame.data[p + 1] as i32,
+                        frame.data[p] as i32,
+                    )
+                } else {
+                    (
+                        frame.data[p] as i32,
+                        frame.data[p + 1] as i32,
+                        frame.data[p + 2] as i32,
+                    )
+                };
+                *y_out = rgb_to_y(r, g, b);
             }
         }
     }
+}
 
-    *yuv = YUVBuffer::from_vec(raw, w, h);
+static FFMPEG_AUD_BSF_OK: OnceLock<bool> = OnceLock::new();
+
+fn ffmpeg_supports_h264_metadata_aud() -> bool {
+    *FFMPEG_AUD_BSF_OK.get_or_init(|| {
+        let mut cmd = Command::new("ffmpeg");
+        configure_bg_command(&mut cmd);
+        cmd.args(["-hide_banner", "-bsfs"])
+            .output()
+            .map(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).contains("h264_metadata")
+            })
+            .unwrap_or(false)
+    })
 }
 
 /// Probes `ffmpeg` availability and hardware video encoders supported on this host.
 pub fn probe_ffmpeg_and_hw_encoders() -> (bool, Vec<String>) {
-    let ok = Command::new("ffmpeg")
+    let mut ver_cmd = Command::new("ffmpeg");
+    configure_bg_command(&mut ver_cmd);
+    let ok = ver_cmd
         .arg("-version")
         .output()
         .map(|o| o.status.success())
@@ -250,17 +1896,17 @@ pub fn probe_ffmpeg_and_hw_encoders() -> (bool, Vec<String>) {
     }
 
     let mut hw = Vec::new();
-    if let Ok(out) = Command::new("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
-        .output()
-    {
+    let mut enc_cmd = Command::new("ffmpeg");
+    configure_bg_command(&mut enc_cmd);
+    if let Ok(out) = enc_cmd.args(["-hide_banner", "-encoders"]).output() {
         let text = String::from_utf8_lossy(&out.stdout);
         for candidate in [
-            "h264_vaapi",
             "h264_nvenc",
+            "h264_amf",
             "h264_qsv",
-            "h264_videotoolbox",
             "h264_mf",
+            "h264_vaapi",
+            "h264_videotoolbox",
             "hevc_vaapi",
             "hevc_nvenc",
             "hevc_videotoolbox",
@@ -273,6 +1919,58 @@ pub fn probe_ffmpeg_and_hw_encoders() -> (bool, Vec<String>) {
     (true, hw)
 }
 
+static WORKING_HW_ENCODER: OnceLock<Option<String>> = OnceLock::new();
+
+/// Probes hardware H.264 encoders in priority order, verifying each candidate with a 64x64 encode
+/// AND decoding the emitted Annex-B output in `openh264::decoder::Decoder`.
+pub fn probe_working_hw_encoder() -> Option<String> {
+    WORKING_HW_ENCODER
+        .get_or_init(|| {
+            let (ffmpeg_ok, listed) = probe_ffmpeg_and_hw_encoders();
+            if !ffmpeg_ok {
+                return None;
+            }
+            let priority = [
+                "h264_nvenc",
+                "h264_amf",
+                "h264_qsv",
+                "h264_mf",
+                "h264_vaapi",
+                "h264_videotoolbox",
+            ];
+            let test_frame = RawFrame {
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                format: PixelFormat::Bgra,
+                data: vec![0x80u8; 64 * 64 * 4],
+                timestamp_ms: 1,
+            };
+
+            for candidate in priority {
+                if !listed.iter().any(|e| e == candidate) {
+                    continue;
+                }
+                let mut enc = FfmpegHwEncoder::new(candidate, 1000, 30, 64);
+                let Ok(pkt) = enc.encode_h264(&test_frame) else {
+                    continue;
+                };
+                if pkt.data.is_empty() {
+                    continue;
+                }
+                if let Ok(mut dec) = openh264::decoder::Decoder::new() {
+                    if let Ok(Some(yuv)) = dec.decode(&pkt.data) {
+                        if yuv.dimensions() == (64, 64) {
+                            return Some(candidate.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,28 +1978,302 @@ mod tests {
     use crate::ScreenCapturer;
 
     #[test]
-    fn openh264_encodes_headless_frame_to_annex_b() {
+    fn openh264_encodes_and_decodes_with_sps_pps_idr_and_reuses_buffer() {
+        let mut cap = HeadlessCapturer::default();
+        let frame1 = cap.capture_frame(None).expect("headless capture 1");
+        let frame2 = cap.capture_frame(None).expect("headless capture 2");
+
+        let mut enc = OpenH264Encoder::new(6000, 60, 1920).expect("create encoder");
+        let pkt1 = enc.encode_packet(&frame1).expect("encode frame 1");
+        assert_eq!((pkt1.width, pkt1.height), (1280, 720));
+        assert!(pkt1.is_keyframe);
+        assert!(!pkt1.hw_encoded);
+
+        let nalus = extract_annex_b_nalus(&pkt1.data);
+        let nal_types: Vec<u8> = nalus
+            .iter()
+            .filter_map(|n| {
+                let sc = if n.starts_with(&[0, 0, 0, 1]) { 4 } else { 3 };
+                n.get(sc).map(|b| b & 0x1F)
+            })
+            .collect();
+        assert!(nal_types.contains(&7), "expected SPS (7) in {nal_types:?}");
+        assert!(nal_types.contains(&8), "expected PPS (8) in {nal_types:?}");
+        assert!(nal_types.contains(&5), "expected IDR (5) in {nal_types:?}");
+
+        let pkt2 = enc.encode_packet(&frame2).expect("encode frame 2");
+        assert!(!pkt2.data.is_empty());
+
+        let mut dec = openh264::decoder::Decoder::new().expect("create decoder");
+        let yuv1 = dec
+            .decode(&pkt1.data)
+            .expect("decode pkt1")
+            .expect("frame 1 decoded");
+        assert_eq!(yuv1.dimensions(), (1280, 720));
+        let yuv2 = dec
+            .decode(&pkt2.data)
+            .expect("decode pkt2")
+            .expect("frame 2 decoded");
+        assert_eq!(yuv2.dimensions(), (1280, 720));
+    }
+
+    #[test]
+    fn jpeg_encoder_produces_valid_jpeg_with_scaling_and_1_to_1() {
         let mut cap = HeadlessCapturer::default();
         let frame = cap.capture_frame(None).expect("headless capture");
-        let mut enc = OpenH264Encoder::new(2000, 30, 1280).expect("create encoder");
-        let (bytes, w, h) = enc.encode(&frame).expect("encode frame");
-        assert_eq!((w, h), (1280, 720));
-        assert!(!bytes.is_empty());
-        // H.264 Annex-B starts with 0x00 00 00 01 or 0x00 00 01 start code.
-        assert!(
-            bytes.starts_with(&[0, 0, 0, 1]) || bytes.starts_with(&[0, 0, 1]),
-            "expected Annex-B start code"
+        let mut enc = JpegEncoder::new(78, 640);
+        let (bytes, w, h) = enc.encode(&frame).expect("encode scaled jpeg");
+        assert_eq!((w, h), (640, 360));
+        assert!(bytes.starts_with(&[0xFF, 0xD8]));
+        assert!(bytes.ends_with(&[0xFF, 0xD9]));
+
+        enc.set_quality(88, 1920);
+        let (bytes2, w2, h2) = enc.encode(&frame).expect("encode 1:1 jpeg");
+        assert_eq!((w2, h2), (1280, 720));
+        assert!(bytes2.starts_with(&[0xFF, 0xD8]));
+        assert!(bytes2.ends_with(&[0xFF, 0xD9]));
+    }
+
+    #[test]
+    fn tile_delta_encoder_idle_skip_partial_update_and_full_reset() {
+        let mut enc = TileDeltaEncoder::new(88, 1920);
+        let mut frame = RawFrame {
+            width: 256,
+            height: 256,
+            stride: 256 * 4,
+            format: PixelFormat::Bgra,
+            data: vec![40u8; 256 * 256 * 4],
+            timestamp_ms: 100,
+        };
+
+        // 1. Initial frame -> full_frame_reset
+        let f1 = enc.encode(&frame).unwrap().expect("initial frame");
+        assert!(f1.full_frame_reset);
+        assert_eq!(f1.seq, 1);
+        assert_eq!(f1.packet[0], TILE_DELTA_MAGIC);
+        assert_eq!(
+            f1.packet[1] & TILE_FLAG_FULL_FRAME_RESET,
+            TILE_FLAG_FULL_FRAME_RESET
+        );
+        assert_eq!(u32::from_be_bytes(f1.packet[2..6].try_into().unwrap()), 1);
+        assert_eq!(
+            u16::from_be_bytes(f1.packet[10..12].try_into().unwrap()),
+            256
+        );
+        assert_eq!(
+            u16::from_be_bytes(f1.packet[12..14].try_into().unwrap()),
+            256
+        );
+
+        // 2. Identical frame -> None (idle skip)
+        frame.timestamp_ms = 116;
+        assert!(enc.encode(&frame).unwrap().is_none());
+
+        // 3. Single 64x64 tile edit -> incremental delta referencing base_seq == 1
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let off = (y * 256 + x) * 4;
+                frame.data[off] = 200;
+                frame.data[off + 1] = 100;
+                frame.data[off + 2] = 50;
+                frame.data[off + 3] = 255;
+            }
+        }
+        frame.timestamp_ms = 132;
+        let f2 = enc.encode(&frame).unwrap().expect("partial tile update");
+        assert!(!f2.full_frame_reset);
+        assert_eq!(f2.base_seq, 1);
+        assert_eq!(f2.seq, 2);
+        assert_eq!(f2.tile_count, 1);
+        assert_eq!(f2.packet[1], 0);
+        assert_eq!(u32::from_be_bytes(f2.packet[2..6].try_into().unwrap()), 2);
+        assert_eq!(u32::from_be_bytes(f2.packet[6..10].try_into().unwrap()), 1);
+
+        // 4. >65% change -> triggers full_frame_reset
+        for px in frame.data.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[10, 220, 90, 255]);
+        }
+        let f3 = enc
+            .encode(&frame)
+            .unwrap()
+            .expect("large change full reset");
+        assert!(f3.full_frame_reset);
+        assert_eq!(f3.seq, 3);
+        assert_eq!(
+            f3.packet[1] & TILE_FLAG_FULL_FRAME_RESET,
+            TILE_FLAG_FULL_FRAME_RESET
         );
     }
 
     #[test]
-    fn jpeg_encoder_produces_valid_jpeg_with_scaling() {
-        let mut cap = HeadlessCapturer::default();
-        let frame = cap.capture_frame(None).expect("headless capture");
-        let mut enc = JpegEncoder::new(75, 640);
-        let (bytes, w, h) = enc.encode(&frame).expect("encode jpeg");
-        assert_eq!((w, h), (640, 360));
-        assert!(bytes.starts_with(&[0xFF, 0xD8]));
-        assert!(bytes.ends_with(&[0xFF, 0xD9]));
+    fn ensure_sps_pps_before_idr_prepends_cached_headers() {
+        let sps = [0u8, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F];
+        let pps = [0u8, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80];
+        let idr = [0u8, 0, 0, 1, 0x65, 0x88, 0x84, 0x21];
+        let p_frame = [0u8, 0, 0, 1, 0x41, 0x9A, 0x24];
+
+        let mut cached_sps = None;
+        let mut cached_pps = None;
+
+        let mut first_au = Vec::new();
+        first_au.extend_from_slice(&sps);
+        first_au.extend_from_slice(&pps);
+        first_au.extend_from_slice(&idr);
+
+        let (out1, is_idr1) =
+            ensure_sps_pps_before_idr(&first_au, &mut cached_sps, &mut cached_pps);
+        assert!(is_idr1);
+        assert_eq!(out1, first_au);
+
+        // P-frame should NOT have SPS/PPS prepended
+        let (out2, is_idr2) = ensure_sps_pps_before_idr(&p_frame, &mut cached_sps, &mut cached_pps);
+        assert!(!is_idr2);
+        assert_eq!(out2, p_frame);
+
+        // Bare IDR missing SPS/PPS -> prepended automatically
+        let (out3, is_idr3) = ensure_sps_pps_before_idr(&idr, &mut cached_sps, &mut cached_pps);
+        assert!(is_idr3);
+        assert_eq!(out3, first_au);
+    }
+
+    #[test]
+    fn quality_preset_specs_match_production_targets() {
+        let auto = quality_preset_spec(QualityPreset::Auto);
+        assert_eq!(
+            (
+                auto.fps,
+                auto.max_edge,
+                auto.bitrate_kbps,
+                auto.jpeg_quality
+            ),
+            (60, 1920, 6000, 78)
+        );
+        let crisp = quality_preset_spec(QualityPreset::Crisp);
+        assert_eq!(
+            (
+                crisp.fps,
+                crisp.max_edge,
+                crisp.bitrate_kbps,
+                crisp.jpeg_quality
+            ),
+            (60, 3840, 14000, 88)
+        );
+        let bal = quality_preset_spec(QualityPreset::Balanced);
+        assert_eq!(
+            (bal.fps, bal.max_edge, bal.bitrate_kbps, bal.jpeg_quality),
+            (30, 1600, 3500, 74)
+        );
+        let low = quality_preset_spec(QualityPreset::Low);
+        assert_eq!(
+            (low.fps, low.max_edge, low.bitrate_kbps, low.jpeg_quality),
+            (20, 1024, 1000, 58)
+        );
+    }
+
+    #[test]
+    fn ensure_sps_pps_before_idr_preserves_leading_aud() {
+        let aud = [0u8, 0, 0, 1, 0x09, 0x10];
+        let sps = [0u8, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F];
+        let pps = [0u8, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80];
+        let idr = [0u8, 0, 0, 1, 0x65, 0x88, 0x84, 0x21];
+
+        let mut cached_sps = Some(sps.to_vec());
+        let mut cached_pps = Some(pps.to_vec());
+
+        let mut aud_idr = Vec::new();
+        aud_idr.extend_from_slice(&aud);
+        aud_idr.extend_from_slice(&idr);
+
+        let (out, is_idr) = ensure_sps_pps_before_idr(&aud_idr, &mut cached_sps, &mut cached_pps);
+        assert!(is_idr);
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&aud);
+        expected.extend_from_slice(&sps);
+        expected.extend_from_slice(&pps);
+        expected.extend_from_slice(&idr);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn convert_frame_to_rgba_forces_alpha_255_on_rgba_input() {
+        // 1:1 path with RGBX (alpha byte = 0x00)
+        let frame_1to1 = RawFrame {
+            width: 4,
+            height: 2,
+            stride: 16,
+            format: PixelFormat::Rgba,
+            data: [10, 20, 30, 0].repeat(8),
+            timestamp_ms: 1,
+        };
+        let mut out = Vec::new();
+        convert_frame_to_rgba(&frame_1to1, 4, 2, &mut out);
+        assert_eq!(out.len(), 32);
+        for px in out.as_chunks::<4>().0 {
+            assert_eq!(px, &[10, 20, 30, 255]);
+        }
+
+        // Scaled path with RGBX (alpha byte = 0x00)
+        convert_frame_to_rgba(&frame_1to1, 2, 2, &mut out);
+        assert_eq!(out.len(), 16);
+        for px in out.as_chunks::<4>().0 {
+            assert_eq!(px, &[10, 20, 30, 255]);
+        }
+    }
+
+    #[test]
+    fn annex_b_stream_reassembles_4kb_chunks_and_split_start_codes() {
+        let aud1 = [0u8, 0, 0, 1, 0x09, 0x10];
+        let sps = [0u8, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F];
+        let pps = [0u8, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80];
+        let mut idr = vec![0u8, 0, 0, 1, 0x65, 0x88];
+        // 25 KB IDR body with embedded 0x00 pairs that are not start codes
+        for i in 0..25_000usize {
+            idr.push(if i % 17 == 0 {
+                0x00
+            } else {
+                ((i % 250) + 2) as u8
+            });
+        }
+
+        let mut frame1 = Vec::new();
+        frame1.extend_from_slice(&aud1);
+        frame1.extend_from_slice(&sps);
+        frame1.extend_from_slice(&pps);
+        frame1.extend_from_slice(&idr);
+
+        let aud2 = [0u8, 0, 0, 1, 0x09, 0x30];
+        let p_slice = [0u8, 0, 0, 1, 0x41, 0x9A, 0x11, 0x22, 0x33];
+        let mut frame2 = Vec::new();
+        frame2.extend_from_slice(&aud2);
+        frame2.extend_from_slice(&p_slice);
+
+        // Split frame1 right before aud2's split start code [0, 0 | 0, 1, 0x09, 0x30]
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&frame1);
+        combined.extend_from_slice(&frame2);
+
+        let (chunk_tx, chunk_rx) = mpsc::channel();
+        let (au_tx, au_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            parse_annex_b_stream_from_chunks(chunk_rx, au_tx);
+        });
+
+        let split_at = frame1.len() + 2; // cuts inside aud2 start code: [0, 0] | [0, 1, ...]
+        for piece in combined[..split_at].chunks(4096) {
+            chunk_tx.send(piece.to_vec()).unwrap();
+        }
+        for piece in combined[split_at..].chunks(4096) {
+            chunk_tx.send(piece.to_vec()).unwrap();
+        }
+        drop(chunk_tx);
+        handle.join().unwrap();
+
+        let aus: Vec<(Vec<u8>, bool)> = au_rx.iter().collect();
+        assert_eq!(aus.len(), 2, "expected 2 complete Access Units");
+        assert!(aus[0].1, "frame 1 should be marked IDR");
+        assert_eq!(aus[0].0, frame1);
+        assert!(!aus[1].1, "frame 2 should be marked non-IDR");
+        assert_eq!(aus[1].0, frame2);
     }
 }

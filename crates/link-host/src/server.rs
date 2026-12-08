@@ -46,6 +46,15 @@ impl AppState {
             remote,
         }
     }
+
+    pub fn with_remote(store: Arc<HostStore>, remote: Arc<RemoteHub>) -> Self {
+        let auth = Arc::new(AuthManager::new(Arc::clone(&store)));
+        Self {
+            store,
+            auth,
+            remote,
+        }
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -78,6 +87,16 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/remote/clipboard",
             get(rtc::get_clipboard).post(rtc::set_clipboard),
+        )
+        .route("/api/remote/sessions", get(rtc::get_remote_sessions))
+        .route("/api/remote/sessions/policy", post(rtc::set_remote_policy))
+        .route(
+            "/api/remote/sessions/:session_id/role",
+            post(rtc::set_remote_session_role),
+        )
+        .route(
+            "/api/remote/sessions/:session_id",
+            delete(rtc::kick_remote_session),
         )
         .route("/api/remote/webrtc/offer", post(rtc::webrtc_offer))
         .route("/ws/remote", get(rtc::ws_remote_handler))
@@ -1020,5 +1039,354 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ver_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn multi_controller_fanout_audio_sidecar_select_display_and_session_api() {
+        use link_capture::headless::{HeadlessCapturer, MockInputInjector};
+        use link_protocol::{
+            ArbitrationPolicy, HostSessionSummary, InputRole, KeyModifiers, TransportMode,
+        };
+        use std::sync::Mutex;
+
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let root_dir = tempfile::tempdir().unwrap();
+        let store = HostStore::for_testing(
+            cfg_dir.path().to_path_buf(),
+            vec![root_dir.path().to_path_buf()],
+        );
+        let mock_inj = MockInputInjector::default();
+        let recorded_inputs: Arc<Mutex<Vec<InputEvent>>> = Arc::clone(&mock_inj.events);
+        let remote = Arc::new(RemoteHub::with_components(
+            Arc::clone(&store),
+            Some(Box::new(HeadlessCapturer::default())),
+            Box::new(mock_inj),
+        ));
+        let state = AppState::with_remote(Arc::clone(&store), Arc::clone(&remote));
+        let code = state.auth.current_code();
+        let app = build_router(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let pair1: PairResponse = client
+            .post(format!("http://{addr}/api/auth/pair"))
+            .json(&json!({
+                "code": code,
+                "device_id": "ctrl-1",
+                "device_name": "Controller One",
+                "os": "linux"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tok1 = pair1.token.unwrap();
+
+        let pair2: PairResponse = client
+            .post(format!("http://{addr}/api/auth/pair"))
+            .json(&json!({
+                "code": code,
+                "device_id": "ctrl-2",
+                "device_name": "Controller Two",
+                "os": "web"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tok2 = pair2.token.unwrap();
+
+        // Set policy to SingleLock via HTTP API
+        let pol_resp = client
+            .post(format!("http://{addr}/api/remote/sessions/policy"))
+            .bearer_auth(&tok1)
+            .json(&json!({ "policy": "single_lock" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pol_resp.status(), StatusCode::OK);
+
+        // Connect Viewer 1 (WsH264) & Viewer 2 (WsH264) + Audio-Only Sidecar
+        let (mut ws1, _) = connect_async(format!("ws://{addr}/ws/remote?token={tok1}"))
+            .await
+            .unwrap();
+        ws1.send(TMsg::Text(
+            serde_json::to_string(&ControlMessage::Hello {
+                viewer_id: Some("ctrl-1".into()),
+                device_name: Some("Controller One".into()),
+                os: Some(OsKind::Linux),
+                supports_h264: true,
+                supports_tile: true,
+                preferred_transport: Some(TransportMode::WsH264),
+                audio_only: false,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let (mut ws2, _) = connect_async(format!("ws://{addr}/ws/remote?token={tok2}"))
+            .await
+            .unwrap();
+        ws2.send(TMsg::Text(
+            serde_json::to_string(&ControlMessage::Hello {
+                viewer_id: Some("ctrl-2".into()),
+                device_name: Some("Controller Two".into()),
+                os: Some(OsKind::Web),
+                supports_h264: true,
+                supports_tile: true,
+                preferred_transport: Some(TransportMode::WsH264),
+                audio_only: false,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        // Audio-only sidecar must NOT register a duplicate viewer session
+        let (mut ws_aud, _) = connect_async(format!("ws://{addr}/ws/remote?token={tok2}"))
+            .await
+            .unwrap();
+        ws_aud
+            .send(TMsg::Text(
+                serde_json::to_string(&ControlMessage::SwitchTransport {
+                    mode: TransportMode::WebRtc,
+                    audio_only: true,
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        // Both ws1 and ws2 receive 0x03 H.264 IDR frames from the single shared worker
+        let mut got_h264_1 = false;
+        let mut got_session_1 = false;
+        for _ in 0..20 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws1.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match msg {
+                TMsg::Binary(bin) if bin.len() > 18 && bin[0] == 0x03 => {
+                    assert_eq!(bin[1] & 0x01, 0x01, "expected IDR keyframe flag");
+                    got_h264_1 = true;
+                }
+                TMsg::Text(txt) if txt.contains("session_state") => {
+                    got_session_1 = true;
+                }
+                _ => {}
+            }
+            if got_h264_1 && got_session_1 {
+                break;
+            }
+        }
+        assert!(got_h264_1, "ws1 should receive 0x03 H.264 frame");
+        assert!(got_session_1, "ws1 should receive SessionState");
+
+        let mut got_h264_2 = false;
+        for _ in 0..20 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws2.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let TMsg::Binary(bin) = msg {
+                if bin.len() > 18 && bin[0] == 0x03 {
+                    got_h264_2 = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_h264_2, "ws2 should receive 0x03 H.264 frame");
+
+        // Verify GET /api/remote/sessions has exactly 2 viewers (not 3) and 1 shared H264 worker
+        let summary: HostSessionSummary = client
+            .get(format!("http://{addr}/api/remote/sessions"))
+            .bearer_auth(&tok1)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(summary.policy, ArbitrationPolicy::SingleLock);
+        assert_eq!(summary.viewers.len(), 2);
+        assert_eq!(remote.active_subscribed_worker_count(), 1);
+
+        let v1_id = summary
+            .viewers
+            .iter()
+            .find(|v| v.device_id == "ctrl-1")
+            .unwrap()
+            .session_id
+            .clone();
+        let v2_id = summary
+            .viewers
+            .iter()
+            .find(|v| v.device_id == "ctrl-2")
+            .unwrap()
+            .session_id
+            .clone();
+
+        // ws1 holds KeyF; ws2's KeyG is rejected while ws1 holds lock
+        ws1.send(TMsg::Text(
+            serde_json::to_string(&ControlMessage::Input(InputEvent::Key {
+                code: "KeyF".into(),
+                key: "f".into(),
+                down: true,
+                modifiers: KeyModifiers::default(),
+            }))
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+        ws2.send(TMsg::Text(
+            serde_json::to_string(&ControlMessage::Input(InputEvent::Key {
+                code: "KeyG".into(),
+                key: "g".into(),
+                down: true,
+                modifiers: KeyModifiers::default(),
+            }))
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        {
+            let evs = recorded_inputs.lock().unwrap();
+            assert!(evs
+                .iter()
+                .any(|e| matches!(e, InputEvent::Key { code, down: true, .. } if code == "KeyF")));
+            assert!(!evs
+                .iter()
+                .any(|e| matches!(e, InputEvent::Key { code, .. } if code == "KeyG")));
+        }
+
+        // Downgrade v1 to ViewOnly via HTTP API -> KeyF must be auto-released!
+        let role_resp = client
+            .post(format!("http://{addr}/api/remote/sessions/{v1_id}/role"))
+            .bearer_auth(&tok1)
+            .json(&json!({ "role": InputRole::ViewOnly }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(role_resp.status(), StatusCode::OK);
+        {
+            let evs = recorded_inputs.lock().unwrap();
+            assert!(evs
+                .iter()
+                .any(|e| matches!(e, InputEvent::Key { code, down: false, .. } if code == "KeyF")));
+        }
+
+        // Switch ws2 to TileDelta (0x04) and SelectDisplay headless-2 -> DisplaySelected + 0x04
+        ws2.send(TMsg::Text(
+            serde_json::to_string(&ControlMessage::SwitchTransport {
+                mode: TransportMode::WsTile,
+                audio_only: false,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+        ws2.send(TMsg::Text(
+            serde_json::to_string(&ControlMessage::SelectDisplay {
+                id: "headless-2".into(),
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let mut got_disp_sel = false;
+        let mut got_tile_2 = false;
+        for _ in 0..30 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws2.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match msg {
+                TMsg::Text(txt)
+                    if txt.contains("display_selected") && txt.contains("headless-2") =>
+                {
+                    got_disp_sel = true;
+                }
+                TMsg::Binary(bin) if bin.len() > 24 && bin[0] == 0x04 => {
+                    let fb_w = u16::from_be_bytes([bin[10], bin[11]]);
+                    let fb_h = u16::from_be_bytes([bin[12], bin[13]]);
+                    if (fb_w, fb_h) == (1024, 768) {
+                        got_tile_2 = true;
+                    }
+                }
+                _ => {}
+            }
+            if got_disp_sel && got_tile_2 {
+                break;
+            }
+        }
+        assert!(got_disp_sel, "expected DisplaySelected for headless-2");
+        assert!(got_tile_2, "expected 0x04 TileDelta frame at 1024x768");
+
+        // Missing SelectDisplay -> pushes DisplaysUpdated instead of freezing
+        ws2.send(TMsg::Text(
+            serde_json::to_string(&ControlMessage::SelectDisplay {
+                id: "nonexistent-monitor".into(),
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+        let mut got_displays_updated = false;
+        for _ in 0..20 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws2.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let TMsg::Text(txt) = msg {
+                if txt.contains("displays_updated") {
+                    got_displays_updated = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            got_displays_updated,
+            "expected DisplaysUpdated on invalid display"
+        );
+
+        // Kick v2 via DELETE /api/remote/sessions/:session_id
+        let del_resp = client
+            .delete(format!("http://{addr}/api/remote/sessions/{v2_id}"))
+            .bearer_auth(&tok1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        let after_kick: HostSessionSummary = client
+            .get(format!("http://{addr}/api/remote/sessions"))
+            .bearer_auth(&tok1)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_kick.viewers.len(), 1);
+
+        let _ = ws1.close(None).await;
+        let _ = ws2.close(None).await;
+        let _ = ws_aud.close(None).await;
     }
 }

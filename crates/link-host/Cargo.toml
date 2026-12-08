@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "dep:egui"]
+gui = ["dep:eframe", "dep:egui", "dep:openh264"]
 
 [dependencies]
 anyhow.workspace = true
@@ -32,10 +32,11 @@ link-protocol = { path = "../link-protocol" }
 link-relay = { path = "../link-relay" }
 local-ip-address.workspace = true
 mdns-sd.workspace = true
+openh264 = { workspace = true, optional = true }
 qrcode.workspace = true
 rand.workspace = true
 rcgen.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["multipart"] }
 rust-embed.workspace = true
 rustls.workspace = true
 serde.workspace = true

@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libloading::{Library, Symbol};
 
-use crate::{CaptureError, PixelFormat, RawFrame};
+use crate::{CaptureError, CaptureStatus, DirtyRect, PixelFormat, RawFrame};
 
 // PipeWire / SPA ABI 0.2 / 0.3 constants (verified against libpipewire-0.3.so.0).
 const PW_DIRECTION_INPUT: u32 = 0;
@@ -219,12 +219,15 @@ pub(crate) struct NegotiatedVideoFormat {
     pub format: PixelFormat,
 }
 
+type LatestFrameSlot = Arc<(Mutex<(u64, Option<RawFrame>)>, Condvar)>;
+
 struct StreamState {
     dequeue_fn: PwStreamDequeueBufferFn,
     queue_fn: PwStreamQueueBufferFn,
     stream: *mut c_void,
     format: Mutex<Option<NegotiatedVideoFormat>>,
-    latest_frame: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+    latest_frame: LatestFrameSlot,
+    recycle_buf: Mutex<Vec<u8>>,
     closed: AtomicBool,
 }
 
@@ -238,7 +241,7 @@ pub struct PipeWireVideoReceiver {
     _hook: Box<SpaHook>,
     _events: Box<PwStreamEvents>,
     state_ptr: *mut StreamState,
-    latest_frame: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+    latest_frame: LatestFrameSlot,
     _owned_fd: OwnedFd,
 }
 
@@ -308,13 +311,14 @@ impl PipeWireVideoReceiver {
                 return Err(CaptureError::Unavailable("pw_stream_new failed".into()));
             }
 
-            let latest_frame = Arc::new((Mutex::new(None), Condvar::new()));
+            let latest_frame = Arc::new((Mutex::new((0u64, None)), Condvar::new()));
             let state = Box::new(StreamState {
                 dequeue_fn: api.pw_stream_dequeue_buffer,
                 queue_fn: api.pw_stream_queue_buffer,
                 stream,
                 format: Mutex::new(None),
                 latest_frame: Arc::clone(&latest_frame),
+                recycle_buf: Mutex::new(Vec::new()),
                 closed: AtomicBool::new(false),
             });
             let state_ptr = Box::into_raw(state);
@@ -391,16 +395,75 @@ impl PipeWireVideoReceiver {
         let guard = lock
             .lock()
             .map_err(|_| CaptureError::Other("pipewire frame lock poisoned".into()))?;
-        if let Some(frame) = guard.as_ref() {
+        if let Some(frame) = guard.1.as_ref() {
             return Ok(frame.clone());
         }
         let (guard, _) = cvar
             .wait_timeout(guard, timeout)
             .map_err(|_| CaptureError::Other("pipewire frame condvar poisoned".into()))?;
         guard
+            .1
             .as_ref()
             .cloned()
             .ok_or_else(|| CaptureError::Unavailable("timed out waiting for PipeWire frame".into()))
+    }
+
+    /// Copies the latest frame into `out` (reusing `out.data`) only if a newer `frame_seq` arrived.
+    pub fn capture_into(
+        &self,
+        last_seen_seq: &mut u64,
+        out: &mut RawFrame,
+        initial_timeout: Duration,
+    ) -> Result<CaptureStatus, CaptureError> {
+        let (lock, cvar) = &*self.latest_frame;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| CaptureError::Other("pipewire frame lock poisoned".into()))?;
+
+        if guard.1.is_none() {
+            let (waited, _) = cvar
+                .wait_timeout(guard, initial_timeout)
+                .map_err(|_| CaptureError::Other("pipewire frame condvar poisoned".into()))?;
+            guard = waited;
+        }
+
+        let Some(frame) = guard.1.as_ref() else {
+            return Err(CaptureError::Unavailable(
+                "timed out waiting for PipeWire frame".into(),
+            ));
+        };
+        let seq = guard.0;
+
+        let same_frame = *last_seen_seq != 0
+            && seq == *last_seen_seq
+            && !out.data.is_empty()
+            && out.width == frame.width
+            && out.height == frame.height
+            && out.stride == frame.stride
+            && out.format == frame.format;
+
+        if same_frame {
+            return Ok(CaptureStatus::Unchanged);
+        }
+
+        out.data.resize(frame.data.len(), 0);
+        out.data.copy_from_slice(&frame.data);
+        out.width = frame.width;
+        out.height = frame.height;
+        out.stride = frame.stride;
+        out.format = frame.format;
+        out.timestamp_ms = frame.timestamp_ms;
+        *last_seen_seq = seq;
+
+        Ok(CaptureStatus::Captured {
+            dirty_rects: vec![DirtyRect {
+                x: 0,
+                y: 0,
+                width: out.width,
+                height: out.height,
+            }],
+            frame_seq: seq,
+        })
     }
 }
 
@@ -482,11 +545,30 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         let spa_buf = (*buf).buffer;
         if !spa_buf.is_null() && (*spa_buf).n_datas >= 1 && !(*spa_buf).datas.is_null() {
             let spa_data = &*(*spa_buf).datas;
-            if let Some(frame) = extract_frame_from_spa_data(spa_data, fmt) {
+            let mut scratch = state
+                .recycle_buf
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            if let Some(frame) = extract_frame_from_spa_data(spa_data, fmt, &mut scratch) {
                 let (lock, cvar) = &*state.latest_frame;
+                let mut recycled = Vec::new();
                 if let Ok(mut guard) = lock.lock() {
-                    *guard = Some(frame);
+                    if let Some(old) = guard.1.take() {
+                        recycled = old.data;
+                    }
+                    guard.0 = guard.0.wrapping_add(1).max(1);
+                    guard.1 = Some(frame);
                     cvar.notify_all();
+                }
+                if !recycled.is_empty() {
+                    if let Ok(mut g) = state.recycle_buf.lock() {
+                        *g = recycled;
+                    }
+                }
+            } else if !scratch.is_empty() {
+                if let Ok(mut g) = state.recycle_buf.lock() {
+                    *g = scratch;
                 }
             }
         }
@@ -498,6 +580,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 unsafe fn extract_frame_from_spa_data(
     spa_data: &SpaData,
     fmt: NegotiatedVideoFormat,
+    scratch: &mut Vec<u8>,
 ) -> Option<RawFrame> {
     let chunk = if spa_data.chunk.is_null() {
         None
@@ -517,13 +600,15 @@ unsafe fn extract_frame_from_spa_data(
 
     if !spa_data.data.is_null() && spa_data.maxsize as usize >= offset + expected_len {
         let ptr = spa_data.data.cast::<u8>().add(offset);
-        let bytes = std::slice::from_raw_parts(ptr, expected_len).to_vec();
+        let slice = std::slice::from_raw_parts(ptr, expected_len);
+        scratch.resize(expected_len, 0);
+        scratch.copy_from_slice(slice);
         return Some(RawFrame {
             width: fmt.width,
             height: fmt.height,
             stride,
             format: fmt.format,
-            data: bytes,
+            data: std::mem::take(scratch),
             timestamp_ms,
         });
     }
@@ -545,12 +630,14 @@ unsafe fn extract_frame_from_spa_data(
             let out = if map_len >= offset + expected_len {
                 let slice =
                     std::slice::from_raw_parts(mapped.cast::<u8>().add(offset), expected_len);
+                scratch.resize(expected_len, 0);
+                scratch.copy_from_slice(slice);
                 Some(RawFrame {
                     width: fmt.width,
                     height: fmt.height,
                     stride,
                     format: fmt.format,
-                    data: slice.to_vec(),
+                    data: std::mem::take(scratch),
                     timestamp_ms,
                 })
             } else {
@@ -562,12 +649,14 @@ unsafe fn extract_frame_from_spa_data(
     } else if spa_data.kind == SPA_DATA_MEM_PTR && !spa_data.data.is_null() {
         let len = (fmt.width * fmt.height * 4) as usize;
         let slice = std::slice::from_raw_parts(spa_data.data.cast::<u8>(), len);
+        scratch.resize(len, 0);
+        scratch.copy_from_slice(slice);
         return Some(RawFrame {
             width: fmt.width,
             height: fmt.height,
             stride: fmt.width * 4,
             format: fmt.format,
-            data: slice.to_vec(),
+            data: std::mem::take(scratch),
             timestamp_ms,
         });
     }

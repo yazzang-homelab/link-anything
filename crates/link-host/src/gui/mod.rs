@@ -1,15 +1,22 @@
+pub mod gl_video;
+pub mod hud;
+pub mod icon;
 pub mod peers;
+pub mod theme;
 pub mod viewer;
 
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use eframe::glow;
 use link_capture::{diagnose_system, CaptureBackend, DoctorReport};
 use link_protocol::{
-    ControlMessage, FileListResponse, HostPermissions, InputEvent, MouseBtn, QualityPreset,
+    ArbitrationPolicy, ControlMessage, DisplayInfo, FileListResponse, HostPermissions, InputEvent,
+    InputRole, MouseBtn, QualityPreset, TransportMode,
 };
 use qrcode::{Color as QrColor, QrCode};
 use tokio::sync::{mpsc, oneshot};
@@ -22,11 +29,17 @@ use crate::rtc::run_relay_bridge;
 use crate::server::{build_router, collect_host_urls, is_tailscale_ipv4, AppState};
 use crate::tls::load_or_create_tls_config;
 
+use self::gl_video::{GlVideoRenderer, YuvColorSpace};
+use self::hud::{
+    format_telemetry_pill, quality_label, render_diagnostics_details, render_fullscreen_hud,
+    transport_label, FullscreenHudState,
+};
 use self::peers::{discover_all_peers, DiscoveredPeer, PeerSource};
 use self::viewer::{
-    connect_remote_session, create_remote_folder, download_remote_file, egui_key_to_web_code,
-    fetch_remote_dir, fetch_remote_roots, modifiers_from_egui, normalize_target_url,
-    RemoteSessionHandle, ViewerPhase,
+    connect_remote_session, create_remote_folder, delete_remote_item, download_remote_file,
+    egui_key_to_web_code, fetch_remote_dir, fetch_remote_displays, fetch_remote_roots,
+    modifiers_from_egui, normalize_target_url, rename_remote_item, resolve_default_display_id,
+    upload_remote_files, RemoteSessionHandle, ViewerPhase,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -50,12 +63,41 @@ enum ActiveTab {
     Doctor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileSortMode {
+    Name,
+    Size,
+    Modified,
+}
+
+impl FileSortMode {
+    fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Size => "size",
+            Self::Modified => "mtime",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "이름순",
+            Self::Size => "크기순",
+            Self::Modified => "수정일순",
+        }
+    }
+}
+
 enum AsyncEvent {
     PeersDiscovered(Vec<DiscoveredPeer>),
+    DisplaysRefreshed(Result<Vec<DisplayInfo>>),
     RootsLoaded(Result<Vec<String>>),
     DirLoaded(Result<FileListResponse>),
     FileDownloaded(Result<PathBuf>),
+    FilesUploaded(Result<Vec<String>>, String),
     FolderCreated(Result<()>, String),
+    ItemRenamed(Result<()>, String),
+    ItemDeleted(Result<()>, String),
 }
 
 struct RunningHost {
@@ -85,6 +127,109 @@ impl RunningHost {
 impl Drop for RunningHost {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Intercepts `F11`, `Ctrl+Alt+F`, and `Escape` (when `!capture_keyboard`) BEFORE remote
+/// keyboard forwarding, consuming both key-down and matching key-up events so `Ctrl`/`Alt`/`F`
+/// never leak or stick on the host.
+#[derive(Debug, Default)]
+pub struct FullscreenHotkeyTracker {
+    suppressed_keys: HashSet<egui::Key>,
+    suppress_modifiers_until_released: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HotkeyFilterResult {
+    pub toggle_fullscreen: bool,
+    pub exit_fullscreen: bool,
+    pub suppress_text_f: bool,
+}
+
+impl FullscreenHotkeyTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn process_events(
+        &mut self,
+        events: Vec<egui::Event>,
+        allow_fullscreen_hotkeys: bool,
+        is_fullscreen: bool,
+        capture_keyboard: bool,
+    ) -> (Vec<egui::Event>, HotkeyFilterResult) {
+        let mut out = Vec::with_capacity(events.len());
+        let mut res = HotkeyFilterResult::default();
+
+        for ev in events {
+            match &ev {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } if allow_fullscreen_hotkeys && !repeat => {
+                    let is_f11 = *key == egui::Key::F11;
+                    let is_ctrl_alt_f = *key == egui::Key::F
+                        && modifiers.ctrl
+                        && modifiers.alt
+                        && !modifiers.shift
+                        && !modifiers.mac_cmd;
+                    let is_esc_exit =
+                        *key == egui::Key::Escape && is_fullscreen && !capture_keyboard;
+
+                    if is_f11 || is_ctrl_alt_f {
+                        res.toggle_fullscreen = true;
+                        self.suppressed_keys.insert(*key);
+                        if is_ctrl_alt_f {
+                            res.suppress_text_f = true;
+                            self.suppress_modifiers_until_released = true;
+                        }
+                        continue;
+                    }
+                    if is_esc_exit {
+                        res.exit_fullscreen = true;
+                        self.suppressed_keys.insert(*key);
+                        continue;
+                    }
+                    out.push(ev);
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: false,
+                    ..
+                } if self.suppressed_keys.remove(key) => {
+                    // Consume matching key-up event so it never reaches remote host
+                    continue;
+                }
+                egui::Event::Text(text)
+                    if res.suppress_text_f && text.eq_ignore_ascii_case("f") =>
+                {
+                    continue;
+                }
+                _ => out.push(ev),
+            }
+        }
+
+        (out, res)
+    }
+
+    pub fn should_suppress_modifiers(&mut self, current_mods: egui::Modifiers) -> bool {
+        if self.suppress_modifiers_until_released {
+            if !current_mods.ctrl
+                && !current_mods.alt
+                && !current_mods.shift
+                && !current_mods.mac_cmd
+            {
+                self.suppress_modifiers_until_released = false;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
     }
 }
 
@@ -125,9 +270,11 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<()> {
 
     let native_opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 780.0])
-            .with_min_inner_size([840.0, 560.0])
-            .with_title("link-anything"),
+            .with_inner_size([1240.0, 820.0])
+            .with_min_inner_size([880.0, 580.0])
+            .with_title("link-anything")
+            .with_app_id("link-anything")
+            .with_icon(Arc::new(icon::app_icon_data())),
         ..Default::default()
     };
 
@@ -137,8 +284,9 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<()> {
         native_opts,
         Box::new(move |cc| {
             install_cjk_fonts(&cc.egui_ctx);
-            apply_theme(&cc.egui_ctx);
-            let app = LinkAnythingApp::new(cc.egui_ctx.clone(), rt, store, launch_opts);
+            theme::apply_theme(&cc.egui_ctx);
+            let app =
+                LinkAnythingApp::new(cc.egui_ctx.clone(), cc.gl.clone(), rt, store, launch_opts);
             Ok(Box::new(app))
         }),
     )
@@ -177,16 +325,30 @@ struct LinkAnythingApp {
     connect_target_input: String,
     connect_code_input: String,
     session: Option<RemoteSessionHandle>,
-    viewer_texture: Option<egui::TextureHandle>,
+    gl_video: GlVideoRenderer,
     last_frame_seq: u64,
+    last_codec: Option<&'static str>,
+    last_hw_encoded: bool,
+    last_decode_ms: f32,
     selected_display: Option<String>,
+    last_session_active_display: Option<String>,
     selected_quality: QualityPreset,
+    selected_transport: TransportMode,
     capture_keyboard: bool,
     viewer_focused: bool,
     hide_viewer_toolbar: bool,
+    show_diagnostics_panel: bool,
     clipboard_draft: String,
     last_mouse_sent: Instant,
     prev_modifiers: egui::Modifiers,
+    held_remote_keys: HashMap<egui::Key, (&'static str, String)>,
+    held_remote_buttons: Vec<MouseBtn>,
+
+    // Fullscreen & floating HUD state
+    is_fullscreen: bool,
+    hotkey_tracker: FullscreenHotkeyTracker,
+    frame_events: Vec<egui::Event>,
+    hud: FullscreenHudState,
 
     // Remote files tab state
     file_roots: Vec<String>,
@@ -194,6 +356,11 @@ struct LinkAnythingApp {
     files_loading: bool,
     files_error: Option<String>,
     new_folder_name: String,
+    files_search: String,
+    files_sort: FileSortMode,
+    renaming_path: Option<String>,
+    rename_draft: String,
+    confirm_delete_path: Option<(String, String)>,
 
     // Doctor report cache
     doctor: DoctorReport,
@@ -202,6 +369,7 @@ struct LinkAnythingApp {
 impl LinkAnythingApp {
     fn new(
         ctx: egui::Context,
+        gl: Option<Arc<glow::Context>>,
         rt: tokio::runtime::Runtime,
         store: Arc<HostStore>,
         opts: GuiLaunchOptions,
@@ -241,21 +409,38 @@ impl LinkAnythingApp {
             connect_target_input,
             connect_code_input,
             session: None,
-            viewer_texture: None,
+            gl_video: GlVideoRenderer::new(gl),
             last_frame_seq: 0,
+            last_codec: None,
+            last_hw_encoded: false,
+            last_decode_ms: 0.0,
             selected_display: None,
+            last_session_active_display: None,
             selected_quality: QualityPreset::Auto,
+            selected_transport: TransportMode::Auto,
             capture_keyboard: true,
             viewer_focused: false,
             hide_viewer_toolbar: false,
+            show_diagnostics_panel: false,
             clipboard_draft: String::new(),
             last_mouse_sent: Instant::now() - Duration::from_secs(1),
             prev_modifiers: egui::Modifiers::NONE,
+            held_remote_keys: HashMap::new(),
+            held_remote_buttons: Vec::new(),
+            is_fullscreen: false,
+            hotkey_tracker: FullscreenHotkeyTracker::new(),
+            frame_events: Vec::new(),
+            hud: FullscreenHudState::new(Instant::now()),
             file_roots: Vec::new(),
             file_list: None,
             files_loading: false,
             files_error: None,
             new_folder_name: String::new(),
+            files_search: String::new(),
+            files_sort: FileSortMode::Name,
+            renaming_path: None,
+            rename_draft: String::new(),
+            confirm_delete_path: None,
             doctor: diagnose_system(),
         };
 
@@ -416,7 +601,7 @@ impl LinkAnythingApp {
         let border = 2usize;
         let side = modules + border * 2;
         let mut pixels = vec![egui::Color32::WHITE; side * side];
-        let dark = egui::Color32::from_rgb(15, 20, 30);
+        let dark = theme::BG_BASE;
         for y in 0..modules {
             for x in 0..modules {
                 if code[(x, y)] == QrColor::Dark {
@@ -451,12 +636,20 @@ impl LinkAnythingApp {
 
     fn start_connect(&mut self) {
         self.disconnect_viewer();
-        self.viewer_texture = None;
+        self.gl_video.reset();
         self.last_frame_seq = 0;
+        self.last_codec = None;
+        self.last_hw_encoded = false;
+        self.last_decode_ms = 0.0;
         self.selected_display = None;
+        self.last_session_active_display = None;
+        self.selected_quality = QualityPreset::Auto;
+        self.selected_transport = TransportMode::Auto;
         self.file_roots.clear();
         self.file_list = None;
         self.files_error = None;
+        self.renaming_path = None;
+        self.confirm_delete_path = None;
 
         match connect_remote_session(
             &self.rt,
@@ -464,6 +657,7 @@ impl LinkAnythingApp {
             Arc::clone(&self.store),
             self.connect_target_input.clone(),
             self.connect_code_input.clone(),
+            self.selected_transport,
         ) {
             Ok(handle) => {
                 self.session = Some(handle);
@@ -476,10 +670,66 @@ impl LinkAnythingApp {
     }
 
     fn disconnect_viewer(&mut self) {
+        self.release_all_held_remote_inputs();
         if let Some(sess) = self.session.take() {
             sess.disconnect();
         }
+        self.selected_display = None;
+        self.last_session_active_display = None;
         self.viewer_focused = false;
+        if self.is_fullscreen {
+            self.set_fullscreen(false);
+        }
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.is_fullscreen = fullscreen;
+        self.ctx
+            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+        if fullscreen {
+            self.hud.reveal_temporarily(Instant::now());
+        }
+    }
+
+    fn release_all_held_remote_inputs(&mut self) {
+        let Some(sess) = &self.session else {
+            self.held_remote_keys.clear();
+            self.held_remote_buttons.clear();
+            self.prev_modifiers = egui::Modifiers::NONE;
+            return;
+        };
+        for (_k, (code, key_name)) in self.held_remote_keys.drain() {
+            sess.send_control(ControlMessage::Input(InputEvent::Key {
+                code: code.to_string(),
+                key: key_name,
+                down: false,
+                modifiers: Default::default(),
+            }));
+        }
+        for btn in self.held_remote_buttons.drain(..) {
+            sess.send_control(ControlMessage::Input(InputEvent::MouseButton {
+                button: btn,
+                down: false,
+            }));
+        }
+        sync_modifier_diff(sess, &mut self.prev_modifiers, egui::Modifiers::NONE);
+    }
+
+    fn trigger_refresh_displays(&mut self) {
+        let Some(sess) = &self.session else {
+            return;
+        };
+        let Some(token) = sess.current_token() else {
+            return;
+        };
+        let base_url = sess.base_url.clone();
+        let tx = self.async_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let res = fetch_remote_displays(base_url, token).await;
+            let _ = tx.send(AsyncEvent::DisplaysRefreshed(res));
+            ctx.request_repaint();
+        });
     }
 
     fn trigger_load_files(&mut self, path: Option<String>) {
@@ -490,6 +740,8 @@ impl LinkAnythingApp {
             return;
         };
         let base_url = sess.base_url.clone();
+        let sort = Some(self.files_sort.as_api_str().to_string());
+        let q = (!self.files_search.trim().is_empty()).then(|| self.files_search.clone());
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.files_loading = true;
@@ -500,7 +752,7 @@ impl LinkAnythingApp {
                 let roots = fetch_remote_roots(base_url.clone(), token.clone()).await;
                 let _ = tx.send(AsyncEvent::RootsLoaded(roots));
             }
-            let dir_res = fetch_remote_dir(base_url, token, path).await;
+            let dir_res = fetch_remote_dir(base_url, token, path, sort, q).await;
             let _ = tx.send(AsyncEvent::DirLoaded(dir_res));
             ctx.request_repaint();
         });
@@ -524,6 +776,28 @@ impl LinkAnythingApp {
         });
     }
 
+    fn trigger_upload_files(&mut self, dir: String, files: Vec<(String, Vec<u8>)>) {
+        let Some(sess) = &self.session else {
+            return;
+        };
+        let Some(token) = sess.current_token() else {
+            return;
+        };
+        if files.is_empty() {
+            return;
+        }
+        let count = files.len();
+        let base_url = sess.base_url.clone();
+        let tx = self.async_tx.clone();
+        let ctx = self.ctx.clone();
+        self.set_toast(format!("업로드 중: {count}개 파일..."));
+        self.rt.spawn(async move {
+            let res = upload_remote_files(base_url, token, dir.clone(), files).await;
+            let _ = tx.send(AsyncEvent::FilesUploaded(res, dir));
+            ctx.request_repaint();
+        });
+    }
+
     fn trigger_create_folder(&mut self, dir: String, name: String) {
         let Some(sess) = &self.session else {
             return;
@@ -541,6 +815,40 @@ impl LinkAnythingApp {
         });
     }
 
+    fn trigger_rename_item(&mut self, path: String, new_name: String, current_dir: String) {
+        let Some(sess) = &self.session else {
+            return;
+        };
+        let Some(token) = sess.current_token() else {
+            return;
+        };
+        let base_url = sess.base_url.clone();
+        let tx = self.async_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let res = rename_remote_item(base_url, token, path, new_name).await;
+            let _ = tx.send(AsyncEvent::ItemRenamed(res, current_dir));
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_delete_item(&mut self, path: String, current_dir: String) {
+        let Some(sess) = &self.session else {
+            return;
+        };
+        let Some(token) = sess.current_token() else {
+            return;
+        };
+        let base_url = sess.base_url.clone();
+        let tx = self.async_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let res = delete_remote_item(base_url, token, path).await;
+            let _ = tx.send(AsyncEvent::ItemDeleted(res, current_dir));
+            ctx.request_repaint();
+        });
+    }
+
     fn drain_async_events(&mut self) {
         while let Ok(ev) = self.async_rx.try_recv() {
             match ev {
@@ -548,6 +856,17 @@ impl LinkAnythingApp {
                     self.peers = list;
                     self.scanning_peers = false;
                 }
+                AsyncEvent::DisplaysRefreshed(res) => match res {
+                    Ok(displays) => {
+                        if let Some(sess) = &self.session {
+                            sess.update_displays(displays.clone());
+                        }
+                        self.selected_display =
+                            resolve_default_display_id(&displays, self.selected_display.as_deref());
+                        self.set_toast(format!("디스플레이 {}개 새로고침 완료", displays.len()));
+                    }
+                    Err(e) => self.set_toast(format!("디스플레이 조회 실패: {e}")),
+                },
                 AsyncEvent::RootsLoaded(res) => match res {
                     Ok(roots) => self.file_roots = roots,
                     Err(e) => self.files_error = Some(e.to_string()),
@@ -566,6 +885,13 @@ impl LinkAnythingApp {
                     Ok(path) => self.set_toast(format!("저장 완료: {}", path.display())),
                     Err(e) => self.set_toast(format!("다운로드 실패: {e}")),
                 },
+                AsyncEvent::FilesUploaded(res, dir) => match res {
+                    Ok(paths) => {
+                        self.set_toast(format!("업로드 완료: {}개 파일", paths.len()));
+                        self.trigger_load_files(Some(dir));
+                    }
+                    Err(e) => self.set_toast(format!("업로드 실패: {e}")),
+                },
                 AsyncEvent::FolderCreated(res, dir) => match res {
                     Ok(()) => {
                         self.new_folder_name.clear();
@@ -573,6 +899,23 @@ impl LinkAnythingApp {
                         self.trigger_load_files(Some(dir));
                     }
                     Err(e) => self.set_toast(format!("폴더 생성 실패: {e}")),
+                },
+                AsyncEvent::ItemRenamed(res, dir) => match res {
+                    Ok(()) => {
+                        self.renaming_path = None;
+                        self.rename_draft.clear();
+                        self.set_toast("이름을 변경했습니다.");
+                        self.trigger_load_files(Some(dir));
+                    }
+                    Err(e) => self.set_toast(format!("이름 변경 실패: {e}")),
+                },
+                AsyncEvent::ItemDeleted(res, dir) => match res {
+                    Ok(()) => {
+                        self.confirm_delete_path = None;
+                        self.set_toast("항목을 삭제했습니다.");
+                        self.trigger_load_files(Some(dir));
+                    }
+                    Err(e) => self.set_toast(format!("삭제 실패: {e}")),
                 },
             }
         }
@@ -590,12 +933,24 @@ impl LinkAnythingApp {
         }
     }
 
+    fn is_viewer_connected(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|s| {
+                s.phase
+                    .lock()
+                    .ok()
+                    .map(|g| matches!(*g, ViewerPhase::Connected(_)))
+            })
+            .unwrap_or(false)
+    }
+
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading(
                 egui::RichText::new("link-anything")
                     .strong()
-                    .color(egui::Color32::from_rgb(226, 232, 240)),
+                    .color(theme::TEXT_PRIMARY),
             );
             ui.add_space(12.0);
 
@@ -619,24 +974,15 @@ impl LinkAnythingApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.running_host.is_some() {
-                    ui.label(
-                        egui::RichText::new("● 호스트 활성")
-                            .color(egui::Color32::from_rgb(52, 211, 153))
-                            .strong(),
-                    );
+                    theme::status_indicator(ui, "호스트 활성", theme::STATUS_OK);
                 } else {
-                    ui.label(
-                        egui::RichText::new("○ 호스트 대기")
-                            .color(egui::Color32::from_rgb(148, 163, 184)),
-                    );
+                    theme::status_indicator(ui, "호스트 대기", theme::TEXT_SECONDARY);
                 }
 
                 if let Some((msg, at)) = &self.status_toast {
                     if at.elapsed() < Duration::from_secs(6) {
                         ui.separator();
-                        ui.label(
-                            egui::RichText::new(msg).color(egui::Color32::from_rgb(147, 197, 253)),
-                        );
+                        ui.label(egui::RichText::new(msg).color(theme::ACCENT_CYAN));
                     }
                 }
             });
@@ -647,348 +993,487 @@ impl LinkAnythingApp {
         egui::ScrollArea::vertical()
             .id_salt("host_scroll")
             .show(ui, |ui| {
-                card_frame().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.heading("호스트 제어");
-                        ui.add_space(12.0);
-                        if self.running_host.is_some() {
-                            let stop_btn = egui::Button::new(
-                                egui::RichText::new("호스트 중지").color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(220, 38, 38));
-                            if ui.add(stop_btn).clicked() {
-                                self.stop_host();
-                            }
-                        } else {
-                            let start_btn = egui::Button::new(
-                                egui::RichText::new("호스트 시작").color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(37, 99, 235));
-                            if ui.add(start_btn).clicked() {
-                                self.start_host();
-                            }
-                        }
+                let two_col = ui.available_width() >= 920.0;
+                if two_col {
+                    ui.columns(2, |cols| {
+                        self.render_host_left_column(&mut cols[0]);
+                        self.render_host_right_column(&mut cols[1]);
                     });
-
-                    if let Some(err) = &self.host_error {
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(err).color(egui::Color32::from_rgb(248, 113, 113)),
-                        );
-                    }
-
-                    ui.add_space(8.0);
-                    let running = self.running_host.is_some();
-                    ui.add_enabled_ui(!running, |ui| {
-                        egui::Grid::new("host_cfg_grid")
-                            .num_columns(4)
-                            .spacing([14.0, 8.0])
-                            .show(ui, |ui| {
-                                ui.label("바인드 주소:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.bind_input)
-                                        .desired_width(180.0),
-                                );
-
-                                ui.label("캡처 백엔드:");
-                                egui::ComboBox::from_id_salt("backend_combo")
-                                    .selected_text(&self.backend_input)
-                                    .show_ui(ui, |ui| {
-                                        for opt in ["auto", "portal", "x11", "headless"] {
-                                            ui.selectable_value(
-                                                &mut self.backend_input,
-                                                opt.to_string(),
-                                                opt,
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-
-                                ui.label("릴레이 URL (선택):");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.relay_input)
-                                        .hint_text("wss://relay.example.com/ws/relay")
-                                        .desired_width(240.0),
-                                );
-
-                                ui.checkbox(&mut self.tls_input, "HTTPS (TLS)");
-                                ui.end_row();
-                            });
-                    });
-
-                    ui.add_space(4.0);
-                    if ui
-                        .checkbox(
-                            &mut self.auto_approve_input,
-                            "페어링 코드 일치 시 자동 승인 (Auto-approve)",
-                        )
-                        .changed()
-                    {
-                        self.save_host_settings();
-                    }
-                });
-
-                let active_host = self
-                    .running_host
-                    .as_ref()
-                    .map(|h| (Arc::clone(&h.state.auth), h.urls.clone()));
-
-                if let Some((auth_arc, urls)) = active_host {
-                    let raw_code = auth_arc.current_code();
-                    let code_fmt = formatted_code(&raw_code);
-                    let pending = auth_arc.pending_approvals();
-                    let mut next_qr_url: Option<String> = None;
-                    let mut toast_msg: Option<String> = None;
-
+                } else {
+                    self.render_host_left_column(ui);
                     ui.add_space(10.0);
-                    card_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new("10자리 페어링 코드")
-                                        .color(egui::Color32::from_rgb(148, 163, 184)),
-                                );
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&code_fmt)
-                                            .size(28.0)
-                                            .monospace()
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(96, 165, 250)),
-                                    );
-                                    if ui.button("복사").clicked() {
-                                        ui.ctx().copy_text(code_fmt.clone());
-                                        toast_msg = Some("페어링 코드를 복사했습니다.".into());
-                                    }
-                                    if ui.button("재발급").clicked() {
-                                        let _ = auth_arc.rotate_code();
-                                        toast_msg = Some("새 페어링 코드를 발급했습니다.".into());
-                                    }
-                                });
-
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new("접속 URL")
-                                        .color(egui::Color32::from_rgb(148, 163, 184)),
-                                );
-                                for url in &urls {
-                                    let tag = url_network_tag(url);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("[{tag}]"))
-                                                .strong()
-                                                .color(egui::Color32::from_rgb(52, 211, 153)),
-                                        );
-                                        ui.monospace(url);
-                                        if ui.small_button("복사").clicked() {
-                                            ui.ctx().copy_text(url.clone());
-                                            toast_msg = Some(format!("복사됨: {url}"));
-                                        }
-                                        if ui.small_button("브라우저").clicked() {
-                                            open_in_browser(url);
-                                        }
-                                        if ui.small_button("QR").clicked() {
-                                            next_qr_url = Some(url.clone());
-                                        }
-                                    });
-                                }
-                            });
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if let Some(qr) = &self.qr_texture {
-                                        ui.vertical(|ui| {
-                                            ui.image((qr.id(), egui::vec2(144.0, 144.0)));
-                                            ui.label(
-                                                egui::RichText::new(format!("QR: {}", self.qr_url))
-                                                    .small()
-                                                    .color(egui::Color32::from_rgb(148, 163, 184)),
-                                            );
-                                        });
-                                    }
-                                },
-                            );
-                        });
-                    });
-
-                    if !pending.is_empty() {
-                        ui.add_space(10.0);
-                        egui::Frame::new()
-                            .fill(egui::Color32::from_rgb(45, 34, 15))
-                            .stroke(egui::Stroke::new(
-                                1.5_f32,
-                                egui::Color32::from_rgb(245, 158, 11),
-                            ))
-                            .corner_radius(8)
-                            .inner_margin(12)
-                            .show(ui, |ui| {
-                                ui.heading(
-                                    egui::RichText::new("승인 대기 중인 연결 요청")
-                                        .color(egui::Color32::from_rgb(251, 191, 36)),
-                                );
-                                for req in pending {
-                                    ui.horizontal(|ui| {
-                                        ui.label(format!(
-                                            "{} ({:?}) — IP: {}",
-                                            req.device_name, req.os, req.remote_addr
-                                        ));
-                                        let approve = egui::Button::new(
-                                            egui::RichText::new("승인").color(egui::Color32::WHITE),
-                                        )
-                                        .fill(egui::Color32::from_rgb(22, 163, 74));
-                                        if ui.add(approve).clicked() {
-                                            let _ = auth_arc.decide_approval(&req.request_id, true);
-                                            toast_msg = Some(format!(
-                                                "{} 연결을 승인했습니다.",
-                                                req.device_name
-                                            ));
-                                        }
-                                        let deny = egui::Button::new(
-                                            egui::RichText::new("거부").color(egui::Color32::WHITE),
-                                        )
-                                        .fill(egui::Color32::from_rgb(220, 38, 38));
-                                        if ui.add(deny).clicked() {
-                                            let _ =
-                                                auth_arc.decide_approval(&req.request_id, false);
-                                            toast_msg = Some(format!(
-                                                "{} 연결을 거부했습니다.",
-                                                req.device_name
-                                            ));
-                                        }
-                                    });
-                                }
-                            });
-                    }
-
-                    if let Some(url) = next_qr_url {
-                        self.refresh_qr(&url);
-                    }
-                    if let Some(msg) = toast_msg {
-                        self.set_toast(msg);
-                    }
-                }
-
-                ui.add_space(10.0);
-                card_frame().show(ui, |ui| {
-                    ui.heading("권한 설정");
-                    ui.add_space(4.0);
-                    let mut changed = false;
-                    ui.horizontal_wrapped(|ui| {
-                        changed |= ui
-                            .checkbox(&mut self.permissions.allow_remote, "원격 제어")
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut self.permissions.allow_files, "파일 읽기")
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut self.permissions.allow_file_write, "파일 쓰기/삭제")
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut self.permissions.allow_clipboard, "클립보드 동기화")
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut self.permissions.allow_audio, "오디오 스트리밍")
-                            .changed();
-                    });
-                    if changed {
-                        self.save_host_settings();
-                    }
-                });
-
-                ui.add_space(10.0);
-                card_frame().show(ui, |ui| {
-                    ui.heading("공유 루트 폴더");
-                    let roots = self.store.shared_roots();
-                    let mut remove_idx = None;
-                    for (idx, r) in roots.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.monospace(r.to_string_lossy().as_ref());
-                            if roots.len() > 1 && ui.small_button("제거").clicked() {
-                                remove_idx = Some(idx);
-                            }
-                        });
-                    }
-                    if let Some(idx) = remove_idx {
-                        let mut cfg = self.store.config.write().expect("cfg lock");
-                        if idx < cfg.shared_roots.len() {
-                            cfg.shared_roots.remove(idx);
-                        }
-                        drop(cfg);
-                        let _ = self.store.save_config();
-                    }
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.new_share_path)
-                                .hint_text("추가할 폴더 경로")
-                                .desired_width(340.0),
-                        );
-                        if ui.button("폴더 추가").clicked() {
-                            let p = PathBuf::from(self.new_share_path.trim());
-                            if p.is_dir() {
-                                {
-                                    let mut cfg = self.store.config.write().expect("cfg lock");
-                                    if !cfg.shared_roots.contains(&p) {
-                                        cfg.shared_roots.push(p);
-                                    }
-                                }
-                                let _ = self.store.save_config();
-                                self.new_share_path.clear();
-                                self.set_toast("공유 폴더를 추가했습니다.");
-                            } else {
-                                self.set_toast("유효한 디렉터리 경로가 아닙니다.");
-                            }
-                        }
-                    });
-                });
-
-                ui.add_space(10.0);
-                let active_auth = self
-                    .running_host
-                    .as_ref()
-                    .map(|h| Arc::clone(&h.state.auth));
-                let mut revoke_target: Option<(String, String)> = None;
-                card_frame().show(ui, |ui| {
-                    ui.heading("신뢰된 기기");
-                    let trusted = self
-                        .store
-                        .trusted_devices
-                        .read()
-                        .expect("trusted lock")
-                        .clone();
-                    if trusted.is_empty() {
-                        ui.label(
-                            egui::RichText::new("등록된 신뢰 기기가 없습니다.")
-                                .color(egui::Color32::from_rgb(148, 163, 184)),
-                        );
-                    } else {
-                        for dev in trusted {
-                            ui.horizontal(|ui| {
-                                let fp_short = &dev.fingerprint[..12.min(dev.fingerprint.len())];
-                                ui.label(format!("{} ({:?}) — {}", dev.name, dev.os, fp_short));
-                                if ui.small_button("권한 해제").clicked() {
-                                    revoke_target = Some((dev.device_id, dev.name));
-                                }
-                            });
-                        }
-                    }
-                });
-                if let Some((dev_id, dev_name)) = revoke_target {
-                    if let Some(auth) = active_auth {
-                        auth.revoke_device(&dev_id);
-                    } else {
-                        if let Ok(mut list) = self.store.trusted_devices.write() {
-                            list.retain(|d| d.device_id != dev_id);
-                        }
-                        let _ = self.store.save_trusted();
-                    }
-                    self.set_toast(format!("{dev_name} 권한을 해제했습니다."));
+                    self.render_host_right_column(ui);
                 }
             });
     }
 
-    fn render_connect_tab(&mut self, ui: &mut egui::Ui) {
+    fn render_host_left_column(&mut self, ui: &mut egui::Ui) {
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("호스트 제어");
+                ui.add_space(12.0);
+                if self.running_host.is_some() {
+                    if ui.add(theme::danger_button("호스트 중지")).clicked() {
+                        self.stop_host();
+                    }
+                } else if ui.add(theme::primary_button("호스트 시작")).clicked() {
+                    self.start_host();
+                }
+            });
+
+            if let Some(err) = &self.host_error {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(err).color(theme::STATUS_ERR));
+            }
+
+            ui.add_space(8.0);
+            let running = self.running_host.is_some();
+            ui.add_enabled_ui(!running, |ui| {
+                egui::Grid::new("host_cfg_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("바인드 주소:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.bind_input).desired_width(210.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("캡처 백엔드:");
+                        egui::ComboBox::from_id_salt("backend_combo")
+                            .selected_text(&self.backend_input)
+                            .show_ui(ui, |ui| {
+                                for opt in ["auto", "portal", "x11", "headless"] {
+                                    ui.selectable_value(
+                                        &mut self.backend_input,
+                                        opt.to_string(),
+                                        opt,
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("릴레이 URL (선택):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.relay_input)
+                                .hint_text("wss://relay.example.com/ws/relay")
+                                .desired_width(240.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("보안:");
+                        ui.checkbox(&mut self.tls_input, "HTTPS (TLS)");
+                        ui.end_row();
+                    });
+            });
+
+            ui.add_space(4.0);
+            if ui
+                .checkbox(
+                    &mut self.auto_approve_input,
+                    "페어링 코드 일치 시 자동 승인 (Auto-approve)",
+                )
+                .changed()
+            {
+                self.save_host_settings();
+            }
+        });
+
+        ui.add_space(10.0);
+        theme::card_frame().show(ui, |ui| {
+            ui.heading("권한 설정");
+            ui.add_space(4.0);
+            let mut changed = false;
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui
+                    .checkbox(&mut self.permissions.allow_remote, "원격 제어")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut self.permissions.allow_files, "파일 읽기")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut self.permissions.allow_file_write, "파일 쓰기/삭제")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut self.permissions.allow_clipboard, "클립보드 동기화")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut self.permissions.allow_audio, "오디오 스트리밍")
+                    .changed();
+            });
+            if changed {
+                self.save_host_settings();
+            }
+        });
+
+        ui.add_space(10.0);
+        theme::card_frame().show(ui, |ui| {
+            ui.heading("공유 루트 폴더");
+            let roots = self.store.shared_roots();
+            let mut remove_idx = None;
+            for (idx, r) in roots.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.monospace(r.to_string_lossy().as_ref());
+                    if roots.len() > 1 && ui.small_button("제거").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = remove_idx {
+                let mut cfg = self.store.config.write().expect("cfg lock");
+                if idx < cfg.shared_roots.len() {
+                    cfg.shared_roots.remove(idx);
+                }
+                drop(cfg);
+                let _ = self.store.save_config();
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_share_path)
+                        .hint_text("추가할 폴더 경로")
+                        .desired_width(280.0),
+                );
+                if ui.button("폴더 추가").clicked() {
+                    let p = PathBuf::from(self.new_share_path.trim());
+                    if p.is_dir() {
+                        {
+                            let mut cfg = self.store.config.write().expect("cfg lock");
+                            if !cfg.shared_roots.contains(&p) {
+                                cfg.shared_roots.push(p);
+                            }
+                        }
+                        let _ = self.store.save_config();
+                        self.new_share_path.clear();
+                        self.set_toast("공유 폴더를 추가했습니다.");
+                    } else {
+                        self.set_toast("유효한 디렉터리 경로가 아닙니다.");
+                    }
+                }
+            });
+        });
+    }
+
+    fn render_host_right_column(&mut self, ui: &mut egui::Ui) {
+        let active_host = self.running_host.as_ref().map(|h| {
+            (
+                Arc::clone(&h.state.auth),
+                Arc::clone(&h.state.remote),
+                h.urls.clone(),
+            )
+        });
+
+        let mut next_qr_url: Option<String> = None;
+        let mut toast_msg: Option<String> = None;
+
+        if let Some((auth_arc, remote_arc, urls)) = active_host {
+            let raw_code = auth_arc.current_code();
+            let code_fmt = formatted_code(&raw_code);
+            let pending = auth_arc.pending_approvals();
+
+            theme::card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("10자리 페어링 코드").color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&code_fmt)
+                                    .size(26.0)
+                                    .monospace()
+                                    .strong()
+                                    .color(theme::ACCENT_CYAN),
+                            );
+                            if ui.button("복사").clicked() {
+                                ui.ctx().copy_text(code_fmt.clone());
+                                toast_msg = Some("페어링 코드를 복사했습니다.".into());
+                            }
+                            if ui.button("재발급").clicked() {
+                                let _ = auth_arc.rotate_code();
+                                toast_msg = Some("새 페어링 코드를 발급했습니다.".into());
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("접속 URL").color(theme::TEXT_SECONDARY));
+                        for url in &urls {
+                            let tag = url_network_tag(url);
+                            ui.horizontal_wrapped(|ui| {
+                                theme::pill_badge(ui, tag, theme::STATUS_OK, theme::BG_ELEVATED);
+                                ui.monospace(url);
+                                if ui.small_button("복사").clicked() {
+                                    ui.ctx().copy_text(url.clone());
+                                    toast_msg = Some(format!("복사됨: {url}"));
+                                }
+                                if ui.small_button("브라우저").clicked() {
+                                    open_in_browser(url);
+                                }
+                                if ui.small_button("QR").clicked() {
+                                    next_qr_url = Some(url.clone());
+                                }
+                            });
+                        }
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(qr) = &self.qr_texture {
+                            ui.vertical(|ui| {
+                                ui.image((qr.id(), egui::vec2(132.0, 132.0)));
+                                ui.label(
+                                    egui::RichText::new(format!("QR: {}", self.qr_url))
+                                        .small()
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                            });
+                        }
+                    });
+                });
+            });
+
+            if !pending.is_empty() {
+                ui.add_space(10.0);
+                theme::warn_frame().show(ui, |ui| {
+                    ui.heading(
+                        egui::RichText::new("승인 대기 중인 연결 요청").color(theme::STATUS_WARN),
+                    );
+                    for req in pending {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!(
+                                "{} ({:?}) — IP: {}",
+                                req.device_name, req.os, req.remote_addr
+                            ));
+                            if ui.add(theme::success_button("승인")).clicked() {
+                                let _ = auth_arc.decide_approval(&req.request_id, true);
+                                toast_msg =
+                                    Some(format!("{} 연결을 승인했습니다.", req.device_name));
+                            }
+                            if ui.add(theme::danger_button("거부")).clicked() {
+                                let _ = auth_arc.decide_approval(&req.request_id, false);
+                                toast_msg =
+                                    Some(format!("{} 연결을 거부했습니다.", req.device_name));
+                            }
+                        });
+                    }
+                });
+            }
+
+            // Active Connected Viewers & Input Arbitration Panel
+            ui.add_space(10.0);
+            let summary = remote_arc.sessions_summary();
+            theme::card_frame().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading(format!("활성 연결 뷰어 ({})", summary.viewers.len()));
+                    let is_hw = summary.encoder_backend != "openh264"
+                        && !summary.encoder_backend.is_empty();
+                    theme::pill_badge(
+                        ui,
+                        &format!(
+                            "Encoder: {}{}",
+                            summary.encoder_backend,
+                            if is_hw { " (HW)" } else { " (SW)" }
+                        ),
+                        if is_hw {
+                            theme::STATUS_OK
+                        } else {
+                            theme::ACCENT_CYAN
+                        },
+                        theme::BG_ELEVATED,
+                    );
+                    theme::pill_badge(
+                        ui,
+                        &format!("Capture: {}", summary.capture_backend),
+                        theme::TEXT_SECONDARY,
+                        theme::BG_ELEVATED,
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("입력 중재 정책:").color(theme::TEXT_SECONDARY));
+                    for (pol, label) in [
+                        (ArbitrationPolicy::Shared, "Shared (공동 제어)"),
+                        (ArbitrationPolicy::SingleLock, "Single Lock (단독 잠금)"),
+                        (
+                            ArbitrationPolicy::HostPriority,
+                            "Host Priority (호스트 우선)",
+                        ),
+                    ] {
+                        if ui.selectable_label(summary.policy == pol, label).clicked()
+                            && summary.policy != pol
+                        {
+                            remote_arc.set_policy(pol);
+                            toast_msg = Some(format!("중재 정책을 {label} 로 변경했습니다."));
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                if summary.viewers.is_empty() {
+                    ui.label(
+                        egui::RichText::new("현재 연결된 원격 뷰어가 없습니다.")
+                            .color(theme::TEXT_MUTED),
+                    );
+                } else {
+                    for v in &summary.viewers {
+                        theme::sub_card_frame().show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{} ({:?})", v.device_name, v.os))
+                                        .strong(),
+                                );
+                                theme::pill_badge(
+                                    ui,
+                                    &v.transport,
+                                    theme::ACCENT_CYAN,
+                                    theme::BG_BASE,
+                                );
+                                theme::pill_badge(
+                                    ui,
+                                    &v.display_id,
+                                    theme::TEXT_SECONDARY,
+                                    theme::BG_BASE,
+                                );
+                                let rtt = v
+                                    .rtt_ms
+                                    .map(|r| format!("{r}ms"))
+                                    .unwrap_or_else(|| "--".into());
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.0}fps · {}kbps · RTT {rtt} · drop {}",
+                                        v.fps, v.bitrate_kbps, v.dropped_frames
+                                    ))
+                                    .small()
+                                    .monospace()
+                                    .color(theme::TEXT_SECONDARY),
+                                );
+                            });
+
+                            ui.horizontal_wrapped(|ui| {
+                                let (role_lbl, role_col) = match v.role {
+                                    InputRole::Controller => ("Controller", theme::STATUS_OK),
+                                    InputRole::ViewOnly => ("View-Only", theme::STATUS_WARN),
+                                };
+                                theme::pill_badge(ui, role_lbl, role_col, theme::BG_BASE);
+                                if v.has_input_lock {
+                                    theme::pill_badge(
+                                        ui,
+                                        "LOCK",
+                                        theme::ACCENT_PURPLE,
+                                        theme::BG_BASE,
+                                    );
+                                }
+
+                                let toggle_role = if v.role == InputRole::Controller {
+                                    InputRole::ViewOnly
+                                } else {
+                                    InputRole::Controller
+                                };
+                                let role_btn_lbl = if v.role == InputRole::Controller {
+                                    "View-Only로 전환"
+                                } else {
+                                    "Controller로 전환"
+                                };
+                                if ui.small_button(role_btn_lbl).clicked() {
+                                    let _ = remote_arc.set_viewer_role(
+                                        &v.session_id,
+                                        toggle_role,
+                                        None,
+                                    );
+                                }
+
+                                if summary.policy == ArbitrationPolicy::SingleLock
+                                    && v.role == InputRole::Controller
+                                {
+                                    let lock_lbl = if v.has_input_lock {
+                                        "Lock 해제"
+                                    } else {
+                                        "Grant Lock"
+                                    };
+                                    if ui.small_button(lock_lbl).clicked() {
+                                        let _ = remote_arc.set_viewer_role(
+                                            &v.session_id,
+                                            InputRole::Controller,
+                                            Some(!v.has_input_lock),
+                                        );
+                                    }
+                                }
+
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Kick")
+                                                .small()
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(theme::BTN_DANGER),
+                                    )
+                                    .clicked()
+                                    && remote_arc.kick_viewer(&v.session_id)
+                                {
+                                    toast_msg =
+                                        Some(format!("{} 세션을 추방했습니다.", v.device_name));
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+            });
+
+            if let Some(url) = next_qr_url {
+                self.refresh_qr(&url);
+            }
+            ui.add_space(10.0);
+        }
+
+        let active_auth = self
+            .running_host
+            .as_ref()
+            .map(|h| Arc::clone(&h.state.auth));
+        let mut revoke_target: Option<(String, String)> = None;
+        theme::card_frame().show(ui, |ui| {
+            ui.heading("신뢰된 기기");
+            let trusted = self
+                .store
+                .trusted_devices
+                .read()
+                .expect("trusted lock")
+                .clone();
+            if trusted.is_empty() {
+                ui.label(
+                    egui::RichText::new("등록된 신뢰 기기가 없습니다.")
+                        .color(theme::TEXT_SECONDARY),
+                );
+            } else {
+                for dev in trusted {
+                    ui.horizontal(|ui| {
+                        let fp_short = &dev.fingerprint[..12.min(dev.fingerprint.len())];
+                        ui.label(format!("{} ({:?}) — {}", dev.name, dev.os, fp_short));
+                        if ui.small_button("권한 해제").clicked() {
+                            revoke_target = Some((dev.device_id, dev.name));
+                        }
+                    });
+                }
+            }
+        });
+        if let Some((dev_id, dev_name)) = revoke_target {
+            if let Some(auth) = active_auth {
+                auth.revoke_device(&dev_id);
+            } else {
+                if let Ok(mut list) = self.store.trusted_devices.write() {
+                    list.retain(|d| d.device_id != dev_id);
+                }
+                let _ = self.store.save_trusted();
+            }
+            toast_msg = Some(format!("{dev_name} 권한을 해제했습니다."));
+        }
+        if let Some(msg) = toast_msg {
+            self.set_toast(msg);
+        }
+    }
+
+    fn render_connect_tab(&mut self, ui: &mut egui::Ui, fullscreen_immersive: bool) {
         let phase = self
             .session
             .as_ref()
@@ -996,14 +1481,14 @@ impl LinkAnythingApp {
             .unwrap_or(ViewerPhase::Disconnected);
         let is_connected = matches!(phase, ViewerPhase::Connected(_));
 
-        if !is_connected || !self.hide_viewer_toolbar {
-            card_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
+        if !fullscreen_immersive && (!is_connected || !self.hide_viewer_toolbar) {
+            theme::card_frame().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("호스트 주소:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.connect_target_input)
                             .hint_text("100.x.y.z 또는 http://192.168.0.10:8484")
-                            .desired_width(250.0),
+                            .desired_width(240.0),
                     );
                     ui.label("페어링 코드:");
                     ui.add(
@@ -1013,21 +1498,11 @@ impl LinkAnythingApp {
                     );
 
                     if self.session.is_some() {
-                        let disc = egui::Button::new(
-                            egui::RichText::new("연결 끊기").color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(220, 38, 38));
-                        if ui.add(disc).clicked() {
+                        if ui.add(theme::danger_button("연결 끊기")).clicked() {
                             self.disconnect_viewer();
                         }
-                    } else {
-                        let conn_btn = egui::Button::new(
-                            egui::RichText::new("연결").color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(37, 99, 235));
-                        if ui.add(conn_btn).clicked() {
-                            self.start_connect();
-                        }
+                    } else if ui.add(theme::primary_button("연결")).clicked() {
+                        self.start_connect();
                     }
 
                     if ui.button("브라우저 PWA (WebRTC H.264)").clicked() {
@@ -1055,7 +1530,7 @@ impl LinkAnythingApp {
             }
             ViewerPhase::Connecting(url) => {
                 ui.add_space(10.0);
-                card_frame().show(ui, |ui| {
+                theme::card_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(format!("{url} 에 연결 중..."));
@@ -1066,7 +1541,7 @@ impl LinkAnythingApp {
             }
             ViewerPhase::WaitingApproval { request_id } => {
                 ui.add_space(10.0);
-                card_frame().show(ui, |ui| {
+                theme::card_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(format!(
@@ -1077,20 +1552,21 @@ impl LinkAnythingApp {
             }
             ViewerPhase::Error(msg) => {
                 ui.add_space(10.0);
-                card_frame().show(ui, |ui| {
+                theme::card_frame().show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new(format!("연결 오류: {msg}"))
-                            .color(egui::Color32::from_rgb(248, 113, 113)),
+                        egui::RichText::new(format!("연결 오류: {msg}")).color(theme::STATUS_ERR),
                     );
                 });
                 ui.add_space(10.0);
                 self.render_peer_discovery_panel(ui);
             }
             ViewerPhase::Connected(info) => {
-                ui.add_space(6.0);
-                self.render_remote_toolbar(ui, info);
-                ui.add_space(6.0);
-                self.render_remote_canvas(ui);
+                if !fullscreen_immersive {
+                    ui.add_space(6.0);
+                    self.render_remote_toolbar(ui, info);
+                    ui.add_space(6.0);
+                }
+                self.render_remote_canvas(ui, fullscreen_immersive);
             }
         }
     }
@@ -1100,7 +1576,7 @@ impl LinkAnythingApp {
         let mut selected_target: Option<String> = None;
         let mut rescan_clicked = false;
 
-        card_frame().show(ui, |ui| {
+        theme::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("주변 기기 및 Tailscale 피어");
                 ui.add_space(8.0);
@@ -1118,21 +1594,21 @@ impl LinkAnythingApp {
                     egui::RichText::new(
                         "발견된 LAN / Tailscale 피어가 없습니다. 위 입력창에 IP를 직접 입력하세요.",
                     )
-                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                    .color(theme::TEXT_SECONDARY),
                 );
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("peers_scroll")
-                    .max_height(380.0)
+                    .max_height(400.0)
                     .show(ui, |ui| {
                         for peer in &self.peers {
                             ui.horizontal(|ui| {
                                 let (dot, state_text) = if peer.host_running {
-                                    (egui::Color32::from_rgb(52, 211, 153), "호스트 실행 중")
+                                    (theme::STATUS_OK, "호스트 실행 중")
                                 } else if peer.online_tailscale {
-                                    (egui::Color32::from_rgb(251, 191, 36), "온라인 (포트 대기)")
+                                    (theme::STATUS_WARN, "온라인 (포트 대기)")
                                 } else {
-                                    (egui::Color32::from_rgb(100, 116, 139), "오프라인")
+                                    (theme::TEXT_MUTED, "오프라인")
                                 };
 
                                 ui.label(egui::RichText::new("●").color(dot));
@@ -1153,7 +1629,7 @@ impl LinkAnythingApp {
                                     ui.label(
                                         egui::RichText::new(format!("v{v}"))
                                             .small()
-                                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                                            .color(theme::TEXT_SECONDARY),
                                     );
                                 }
 
@@ -1192,67 +1668,137 @@ impl LinkAnythingApp {
             return;
         };
         let mut toast_msg: Option<&'static str> = None;
+        let mut refresh_displays_clicked = false;
+        let mut enter_fullscreen = false;
+        let mut next_display: Option<String> = None;
+        let mut next_quality: Option<QualityPreset> = None;
+        let mut next_transport: Option<TransportMode> = None;
+        let mut req_lock = false;
+        let mut rel_lock = false;
 
-        card_frame().show(ui, |ui| {
+        let displays = {
+            let live = sess.current_displays();
+            if live.is_empty() {
+                info.displays.clone()
+            } else {
+                live
+            }
+        };
+        let resolved_disp = resolve_default_display_id(&displays, self.selected_display.as_deref());
+        if self.selected_display.is_none() {
+            self.selected_display = resolved_disp.clone();
+        }
+
+        let stats = sess.stats.lock().ok().and_then(|g| g.clone());
+        let session_state = sess.current_session_state();
+
+        theme::card_frame().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(format!("🖥 {} ({:?})", info.name, info.os)).strong());
 
-                if !info.displays.is_empty() {
-                    let current_id = self
-                        .selected_display
+                if !displays.is_empty() {
+                    let current_id = resolved_disp
                         .clone()
-                        .unwrap_or_else(|| info.displays[0].id.clone());
-                    let current_label = info
-                        .displays
+                        .unwrap_or_else(|| displays[0].id.clone());
+                    let current_label = displays
                         .iter()
                         .find(|d| d.id == current_id)
                         .map(|d| format!("{} ({}x{})", d.name, d.width, d.height))
-                        .unwrap_or(current_id.clone());
+                        .unwrap_or_else(|| current_id.clone());
 
                     egui::ComboBox::from_id_salt("viewer_disp_combo")
                         .selected_text(current_label)
                         .show_ui(ui, |ui| {
-                            for d in &info.displays {
-                                let label = format!("{} ({}x{})", d.name, d.width, d.height);
+                            for d in &displays {
+                                let label = if d.primary {
+                                    format!("★ {} ({}x{})", d.name, d.width, d.height)
+                                } else {
+                                    format!("{} ({}x{})", d.name, d.width, d.height)
+                                };
                                 if ui.selectable_label(current_id == d.id, label).clicked() {
-                                    self.selected_display = Some(d.id.clone());
-                                    sess.send_control(ControlMessage::SelectDisplay {
-                                        id: d.id.clone(),
-                                    });
+                                    next_display = Some(d.id.clone());
                                 }
                             }
                         });
                 }
 
-                let qual_label = match self.selected_quality {
-                    QualityPreset::Auto => "화질: 자동",
-                    QualityPreset::Crisp => "화질: 선명",
-                    QualityPreset::Balanced => "화질: 균형",
-                    QualityPreset::Low => "화질: 절전",
-                };
-                egui::ComboBox::from_id_salt("viewer_qual_combo")
-                    .selected_text(qual_label)
+                if ui
+                    .small_button("🔄")
+                    .on_hover_text("디스플레이 목록 새로고침")
+                    .clicked()
+                {
+                    refresh_displays_clicked = true;
+                }
+
+                egui::ComboBox::from_id_salt("viewer_transport_combo")
+                    .selected_text(transport_label(self.selected_transport))
                     .show_ui(ui, |ui| {
-                        for (q, lbl) in [
-                            (QualityPreset::Auto, "자동 (30fps)"),
-                            (QualityPreset::Crisp, "선명 (60fps)"),
-                            (QualityPreset::Balanced, "균형 (30fps)"),
-                            (QualityPreset::Low, "절전 (15fps)"),
+                        for mode in [
+                            TransportMode::Auto,
+                            TransportMode::WsH264,
+                            TransportMode::WsTile,
+                            TransportMode::WsMjpeg,
                         ] {
                             if ui
-                                .selectable_label(self.selected_quality == q, lbl)
+                                .selectable_label(
+                                    self.selected_transport == mode,
+                                    transport_label(mode),
+                                )
                                 .clicked()
                             {
-                                self.selected_quality = q;
-                                sess.send_control(ControlMessage::SetQuality {
-                                    preset: q,
-                                    fps: None,
-                                    max_edge: None,
-                                    bitrate_kbps: None,
-                                });
+                                next_transport = Some(mode);
                             }
                         }
                     });
+
+                egui::ComboBox::from_id_salt("viewer_qual_combo")
+                    .selected_text(quality_label(self.selected_quality))
+                    .show_ui(ui, |ui| {
+                        for q in [
+                            QualityPreset::Auto,
+                            QualityPreset::Crisp,
+                            QualityPreset::Balanced,
+                            QualityPreset::Low,
+                        ] {
+                            if ui
+                                .selectable_label(self.selected_quality == q, quality_label(q))
+                                .clicked()
+                            {
+                                next_quality = Some(q);
+                            }
+                        }
+                    });
+
+                // Input arbitration status & lock request/release
+                if let Some(ss) = &session_state {
+                    let (role_lbl, role_col) = match ss.role {
+                        InputRole::ViewOnly => ("View-Only", theme::STATUS_WARN),
+                        InputRole::Controller => {
+                            if ss.policy == ArbitrationPolicy::SingleLock {
+                                if ss.lock_holder.as_deref() == Some(ss.session_id.as_str()) {
+                                    ("Controller (Lock)", theme::STATUS_OK)
+                                } else {
+                                    ("Controller (대기)", theme::STATUS_ERR)
+                                }
+                            } else {
+                                ("Controller", theme::STATUS_OK)
+                            }
+                        }
+                    };
+                    theme::pill_badge(ui, role_lbl, role_col, theme::BG_ELEVATED);
+                    if ss.role == InputRole::Controller
+                        && ss.policy == ArbitrationPolicy::SingleLock
+                    {
+                        let has_lock = ss.lock_holder.as_deref() == Some(ss.session_id.as_str());
+                        if has_lock {
+                            if ui.small_button("잠금 해제").clicked() {
+                                rel_lock = true;
+                            }
+                        } else if ui.small_button("제어권 요청").clicked() {
+                            req_lock = true;
+                        }
+                    }
+                }
 
                 if ui.small_button("한/영").clicked() {
                     sess.send_control(ControlMessage::ToggleIme);
@@ -1278,7 +1824,7 @@ impl LinkAnythingApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.clipboard_draft)
                         .hint_text("클립보드 텍스트")
-                        .desired_width(130.0),
+                        .desired_width(120.0),
                 );
                 if ui.small_button("→전송").clicked() && !self.clipboard_draft.is_empty() {
                     sess.send_control(ControlMessage::ClipboardSet {
@@ -1287,91 +1833,193 @@ impl LinkAnythingApp {
                     toast_msg = Some("클립보드 텍스트를 원격 호스트로 보냈습니다.");
                 }
 
-                if let Some(st) = sess.stats.lock().ok().and_then(|g| g.clone()) {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}x{} · {:.0}fps · {}kbps",
-                            st.width, st.height, st.fps, st.bitrate_kbps
-                        ))
-                        .small()
-                        .color(egui::Color32::from_rgb(148, 163, 184)),
-                    );
+                // Clickable diagnostics pill
+                let telem =
+                    format_telemetry_pill(stats.as_ref(), self.last_codec, self.last_hw_encoded);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(telem)
+                                .small()
+                                .monospace()
+                                .color(theme::ACCENT_CYAN),
+                        )
+                        .fill(theme::BG_ELEVATED),
+                    )
+                    .on_hover_text("클릭하여 상세 스트림 진단 열기/닫기")
+                    .clicked()
+                {
+                    self.show_diagnostics_panel = !self.show_diagnostics_panel;
+                }
+
+                if ui.add(theme::primary_button("⛶ 전체화면 (F11)")).clicked() {
+                    enter_fullscreen = true;
                 }
 
                 let toggle_lbl = if self.hide_viewer_toolbar {
-                    "상단 바 펼치기"
+                    "연결 바 펼치기"
                 } else {
-                    "상단 바 접기"
+                    "연결 바 접기"
                 };
                 if ui.small_button(toggle_lbl).clicked() {
                     self.hide_viewer_toolbar = !self.hide_viewer_toolbar;
                 }
             });
+
+            if self.show_diagnostics_panel {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    render_diagnostics_details(
+                        ui,
+                        stats.as_ref(),
+                        session_state.as_ref(),
+                        self.last_codec,
+                        self.last_hw_encoded,
+                        self.last_decode_ms,
+                    );
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("색공간:")
+                            .small()
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    let mut cs = self.gl_video.color_space();
+                    if ui
+                        .selectable_label(cs == YuvColorSpace::Bt601Limited, "BT.601")
+                        .clicked()
+                    {
+                        cs = YuvColorSpace::Bt601Limited;
+                        self.gl_video.set_color_space(cs);
+                    }
+                    if ui
+                        .selectable_label(cs == YuvColorSpace::Bt709Limited, "BT.709")
+                        .clicked()
+                    {
+                        cs = YuvColorSpace::Bt709Limited;
+                        self.gl_video.set_color_space(cs);
+                    }
+                });
+            }
         });
 
+        if let Some(id) = next_display {
+            self.selected_display = Some(id.clone());
+            self.last_session_active_display = Some(id.clone());
+            sess.select_display(id);
+        }
+        if let Some(mode) = next_transport {
+            self.selected_transport = mode;
+            sess.switch_transport(mode);
+        }
+        if let Some(q) = next_quality {
+            self.selected_quality = q;
+            sess.set_quality(q);
+        }
+        if req_lock {
+            sess.request_input_control();
+        }
+        if rel_lock {
+            sess.release_input_control();
+        }
+        if refresh_displays_clicked {
+            self.trigger_refresh_displays();
+        }
+        if enter_fullscreen {
+            self.set_fullscreen(true);
+        }
         if let Some(msg) = toast_msg {
             self.set_toast(msg);
         }
     }
 
-    fn render_remote_canvas(&mut self, ui: &mut egui::Ui) {
-        let Some(sess) = &self.session else {
+    fn render_remote_canvas(&mut self, ui: &mut egui::Ui, fullscreen_immersive: bool) {
+        let Some(sess_ref) = self.session.as_ref() else {
             return;
         };
-
-        let frame_snapshot = sess.latest_frame.lock().ok().and_then(|g| g.clone());
+        let frame_snapshot = sess_ref.latest_frame.lock().ok().and_then(|g| g.clone());
 
         if let Some(frame) = frame_snapshot {
             if frame.seq != self.last_frame_seq {
                 self.last_frame_seq = frame.seq;
-                self.viewer_texture = Some(self.ctx.load_texture(
-                    "remote-desktop-frame",
-                    frame.image,
-                    egui::TextureOptions::LINEAR,
-                ));
+                self.last_codec = Some(frame.codec);
+                self.last_hw_encoded = frame.hw_encoded;
+                self.last_decode_ms = frame.decode_ms;
+                self.gl_video
+                    .update_frame(&self.ctx, frame.seq, &frame.data);
             }
         }
 
         let avail = ui.available_size();
         let (outer_rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
-        ui.painter()
-            .rect_filled(outer_rect, 6.0, egui::Color32::from_rgb(7, 10, 16));
+        let bg_color = if fullscreen_immersive {
+            egui::Color32::BLACK
+        } else {
+            egui::Color32::from_rgb(7, 10, 16)
+        };
+        let rounding = if fullscreen_immersive { 0.0 } else { 6.0 };
+        ui.painter().rect_filled(outer_rect, rounding, bg_color);
 
-        let Some(tex) = &self.viewer_texture else {
+        let Some(video_dims) = self.gl_video.video_size() else {
             ui.painter().text(
                 outer_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "원격 화면 프레임 수신 중...",
                 egui::FontId::proportional(16.0),
-                egui::Color32::from_rgb(148, 163, 184),
+                theme::TEXT_SECONDARY,
             );
             return;
         };
 
-        let tex_size = tex.size_vec2();
+        let tex_size = egui::vec2(video_dims[0] as f32, video_dims[1] as f32);
         let img_rect = fit_aspect_rect(outer_rect, tex_size);
-        ui.painter().image(
-            tex.id(),
-            img_rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
+        self.gl_video.paint(ui, img_rect);
 
-        if response.clicked() || response.drag_started() {
+        let hud_visible = self.hud.visible;
+        let hud_rect = self.hud.hud_rect;
+        let pointer_over_foreground = |pos: egui::Pos2| -> bool {
+            let over_hud = hud_visible
+                && hud_rect
+                    .map(|r| r.expand(6.0).contains(pos))
+                    .unwrap_or(false);
+            ui.ctx().memory(|m| m.any_popup_open())
+                || over_hud
+                || ui
+                    .ctx()
+                    .layer_id_at(pos)
+                    .map(|l| l.order != egui::Order::Background)
+                    .unwrap_or(false)
+        };
+
+        if (response.clicked() || response.drag_started())
+            && !ui.ctx().memory(|m| m.any_popup_open())
+        {
             self.viewer_focused = true;
         }
 
-        let events = ui.ctx().input(|i| i.events.clone());
+        let window_focused = ui.ctx().input(|i| i.focused);
+        if !window_focused || !self.viewer_focused || !self.capture_keyboard {
+            self.release_all_held_remote_inputs();
+        }
+
+        let events = std::mem::take(&mut self.frame_events);
+
         let cur_mods = ui.ctx().input(|i| i.modifiers);
-        let hovered = ui
-            .ctx()
-            .input(|i| i.pointer.hover_pos())
-            .filter(|p| img_rect.contains(*p));
+        let raw_hover = ui.ctx().input(|i| i.pointer.hover_pos());
+        let hovered = raw_hover.filter(|p| {
+            img_rect.contains(*p)
+                && !pointer_over_foreground(*p)
+                && (response.hovered() || response.dragged())
+        });
+
+        let Some(ctrl_tx) = self.session.as_ref().map(|s| s.control_tx.clone()) else {
+            return;
+        };
 
         if let Some(pos) = hovered {
             if self.last_mouse_sent.elapsed() >= Duration::from_millis(16) {
                 let (nx, ny) = normalize_pos_in_rect(pos, img_rect);
-                sess.send_control(ControlMessage::Input(InputEvent::MouseMoveAbs {
+                let _ = ctrl_tx.send(ControlMessage::Input(InputEvent::MouseMoveAbs {
                     x: nx,
                     y: ny,
                     display_id: self.selected_display.clone(),
@@ -1379,6 +2027,9 @@ impl LinkAnythingApp {
                 self.last_mouse_sent = Instant::now();
             }
         }
+
+        let wants_kb = ui.ctx().wants_keyboard_input();
+        let suppress_mods = self.hotkey_tracker.should_suppress_modifiers(cur_mods);
 
         for ev in events {
             match ev {
@@ -1388,36 +2039,55 @@ impl LinkAnythingApp {
                     pressed,
                     ..
                 } => {
-                    if img_rect.contains(pos) {
+                    let mapped = match button {
+                        egui::PointerButton::Primary => Some(MouseBtn::Left),
+                        egui::PointerButton::Secondary => Some(MouseBtn::Right),
+                        egui::PointerButton::Middle => Some(MouseBtn::Middle),
+                        _ => None,
+                    };
+                    let blocked = pointer_over_foreground(pos);
+                    if img_rect.contains(pos) && !blocked {
                         let (nx, ny) = normalize_pos_in_rect(pos, img_rect);
-                        sess.send_control(ControlMessage::Input(InputEvent::MouseMoveAbs {
+                        let _ = ctrl_tx.send(ControlMessage::Input(InputEvent::MouseMoveAbs {
                             x: nx,
                             y: ny,
                             display_id: self.selected_display.clone(),
                         }));
-                        let mapped = match button {
-                            egui::PointerButton::Primary => Some(MouseBtn::Left),
-                            egui::PointerButton::Secondary => Some(MouseBtn::Right),
-                            egui::PointerButton::Middle => Some(MouseBtn::Middle),
-                            _ => None,
-                        };
                         if let Some(btn) = mapped {
-                            sess.send_control(ControlMessage::Input(InputEvent::MouseButton {
+                            if pressed {
+                                if !self.held_remote_buttons.contains(&btn) {
+                                    self.held_remote_buttons.push(btn);
+                                }
+                            } else {
+                                self.held_remote_buttons.retain(|b| *b != btn);
+                            }
+                            let _ = ctrl_tx.send(ControlMessage::Input(InputEvent::MouseButton {
                                 button: btn,
                                 down: pressed,
                             }));
                         }
-                    } else if pressed {
+                    } else if !pressed {
+                        if let Some(btn) = mapped {
+                            let before = self.held_remote_buttons.len();
+                            self.held_remote_buttons.retain(|b| *b != btn);
+                            if self.held_remote_buttons.len() != before {
+                                let _ =
+                                    ctrl_tx.send(ControlMessage::Input(InputEvent::MouseButton {
+                                        button: btn,
+                                        down: false,
+                                    }));
+                            }
+                        }
+                    } else if pressed && !blocked {
                         self.viewer_focused = false;
+                        self.release_all_held_remote_inputs();
                     }
                 }
                 egui::Event::MouseWheel { unit, delta, .. } => {
                     if hovered.is_some() {
                         let (dx, dy) = scale_scroll_delta(unit, delta);
-                        sess.send_control(ControlMessage::Input(InputEvent::MouseScroll {
-                            dx,
-                            dy,
-                        }));
+                        let _ =
+                            ctrl_tx.send(ControlMessage::Input(InputEvent::MouseScroll { dx, dy }));
                     }
                 }
                 egui::Event::Key {
@@ -1427,16 +2097,20 @@ impl LinkAnythingApp {
                     modifiers,
                     ..
                 } => {
-                    if self.capture_keyboard
-                        && self.viewer_focused
-                        && !repeat
-                        && !ui.ctx().wants_keyboard_input()
-                    {
-                        sync_modifier_diff(sess, &mut self.prev_modifiers, modifiers);
+                    if self.capture_keyboard && self.viewer_focused && !repeat && !wants_kb {
+                        if !suppress_mods {
+                            sync_modifier_diff_tx(&ctrl_tx, &mut self.prev_modifiers, modifiers);
+                        }
                         if let Some(code) = egui_key_to_web_code(key) {
-                            sess.send_control(ControlMessage::Input(InputEvent::Key {
+                            let key_name = format!("{key:?}");
+                            if pressed {
+                                self.held_remote_keys.insert(key, (code, key_name.clone()));
+                            } else {
+                                self.held_remote_keys.remove(&key);
+                            }
+                            let _ = ctrl_tx.send(ControlMessage::Input(InputEvent::Key {
                                 code: code.to_string(),
-                                key: format!("{key:?}"),
+                                key: key_name,
                                 down: pressed,
                                 modifiers: modifiers_from_egui(&modifiers),
                             }));
@@ -1446,19 +2120,19 @@ impl LinkAnythingApp {
                 egui::Event::Text(text) | egui::Event::Paste(text)
                     if self.capture_keyboard
                         && self.viewer_focused
-                        && !ui.ctx().wants_keyboard_input()
+                        && !wants_kb
                         && !text.is_empty()
                         && (!text.is_ascii()
                             || !text.chars().all(|c| c.is_ascii_alphanumeric())) =>
                 {
-                    sess.send_control(ControlMessage::Input(InputEvent::Text { text }));
+                    let _ = ctrl_tx.send(ControlMessage::Input(InputEvent::Text { text }));
                 }
                 _ => {}
             }
         }
 
-        if self.capture_keyboard && self.viewer_focused && !ui.ctx().wants_keyboard_input() {
-            sync_modifier_diff(sess, &mut self.prev_modifiers, cur_mods);
+        if self.capture_keyboard && self.viewer_focused && !wants_kb && !suppress_mods {
+            sync_modifier_diff_tx(&ctrl_tx, &mut self.prev_modifiers, cur_mods);
         }
     }
 
@@ -1470,7 +2144,7 @@ impl LinkAnythingApp {
             .is_some();
 
         if !connected {
-            card_frame().show(ui, |ui| {
+            theme::card_frame().show(ui, |ui| {
                 ui.label("먼저 [원격 연결] 탭에서 호스트에 연결하세요.");
             });
             return;
@@ -1479,8 +2153,45 @@ impl LinkAnythingApp {
         let mut nav_target: Option<Option<String>> = None;
         let mut download_target: Option<(String, String)> = None;
         let mut mkdir_target: Option<(String, String)> = None;
+        let mut rename_target: Option<(String, String, String)> = None;
+        let mut delete_target: Option<(String, String)> = None;
+        type UploadBatch = (String, Vec<(String, Vec<u8>)>);
+        let mut upload_batch: Option<UploadBatch> = None;
 
-        card_frame().show(ui, |ui| {
+        // Handle drag-and-drop file upload on Files tab
+        if let Some(list) = &self.file_list {
+            if list.writable {
+                let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+                if !dropped.is_empty() {
+                    let mut batch = Vec::new();
+                    for df in dropped {
+                        if let Some(bytes) = df.bytes {
+                            let name = if df.name.is_empty() {
+                                "upload.bin".to_string()
+                            } else {
+                                df.name
+                            };
+                            batch.push((name, bytes.to_vec()));
+                        } else if let Some(path) = df.path {
+                            if let Ok(bytes) = std::fs::read(&path) {
+                                let name = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "upload.bin".into());
+                                batch.push((name, bytes));
+                            }
+                        }
+                    }
+                    if !batch.is_empty() {
+                        upload_batch = Some((list.path.clone(), batch));
+                    }
+                }
+            }
+        }
+
+        let hovering_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+
+        theme::card_frame().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("원격 파일 탐색기");
                 if ui.button("새로고침").clicked() {
@@ -1497,6 +2208,42 @@ impl LinkAnythingApp {
                 }
             });
 
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("검색:");
+                let search_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.files_search)
+                        .hint_text("파일/폴더 이름 필터...")
+                        .desired_width(200.0),
+                );
+                if search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let cur = self.file_list.as_ref().map(|l| l.path.clone());
+                    nav_target = Some(cur);
+                }
+                if ui.small_button("검색").clicked() {
+                    let cur = self.file_list.as_ref().map(|l| l.path.clone());
+                    nav_target = Some(cur);
+                }
+
+                ui.separator();
+                ui.label("정렬:");
+                for mode in [
+                    FileSortMode::Name,
+                    FileSortMode::Size,
+                    FileSortMode::Modified,
+                ] {
+                    if ui
+                        .selectable_label(self.files_sort == mode, mode.label())
+                        .clicked()
+                        && self.files_sort != mode
+                    {
+                        self.files_sort = mode;
+                        let cur = self.file_list.as_ref().map(|l| l.path.clone());
+                        nav_target = Some(cur);
+                    }
+                }
+            });
+
             if self.files_loading {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -1505,22 +2252,29 @@ impl LinkAnythingApp {
             }
 
             if let Some(err) = &self.files_error {
-                ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(248, 113, 113)));
+                ui.label(egui::RichText::new(err).color(theme::STATUS_ERR));
             }
 
             if let Some(list) = &self.file_list {
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                // Breadcrumbs bar
+                ui.horizontal_wrapped(|ui| {
                     if let Some(parent) = &list.parent {
                         if ui.button("⬆ 상위 폴더").clicked() {
                             nav_target = Some(Some(parent.clone()));
                         }
                     }
-                    ui.monospace(&list.path);
+                    for (label, target_path) in build_breadcrumbs(&self.file_roots, &list.path) {
+                        if ui.small_button(&label).clicked() {
+                            nav_target = Some(Some(target_path));
+                        }
+                        ui.label(egui::RichText::new("/").color(theme::TEXT_MUTED));
+                    }
                 });
 
                 if list.writable {
-                    ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_folder_name)
                                 .hint_text("새 폴더 이름")
@@ -1532,34 +2286,114 @@ impl LinkAnythingApp {
                             mkdir_target =
                                 Some((list.path.clone(), self.new_folder_name.trim().to_string()));
                         }
+                        ui.separator();
+                        let drop_text = if hovering_files {
+                            "📥 여기에 파일을 놓으면 업로드됩니다!"
+                        } else {
+                            "💡 창으로 파일을 드래그 앤 드롭하여 업로드"
+                        };
+                        theme::pill_badge(
+                            ui,
+                            drop_text,
+                            if hovering_files {
+                                theme::STATUS_OK
+                            } else {
+                                theme::TEXT_SECONDARY
+                            },
+                            theme::BG_ELEVATED,
+                        );
+                    });
+                }
+
+                // Inline delete confirmation banner
+                if let Some((del_path, del_name)) = &self.confirm_delete_path.clone() {
+                    ui.add_space(6.0);
+                    theme::warn_frame().show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("정말 '{del_name}' 을(를) 삭제하시겠습니까?"));
+                            if ui.add(theme::danger_button("삭제 확인")).clicked() {
+                                delete_target = Some((del_path.clone(), list.path.clone()));
+                            }
+                            if ui.button("취소").clicked() {
+                                self.confirm_delete_path = None;
+                            }
+                        });
                     });
                 }
 
                 ui.add_space(6.0);
+                let q_lower = self.files_search.trim().to_ascii_lowercase();
                 egui::ScrollArea::vertical()
                     .id_salt("files_scroll")
                     .show(ui, |ui| {
                         for entry in &list.entries {
+                            if !q_lower.is_empty()
+                                && !entry.name.to_ascii_lowercase().contains(&q_lower)
+                            {
+                                continue;
+                            }
+                            let is_renaming = self.renaming_path.as_deref() == Some(&entry.path);
                             ui.horizontal(|ui| {
-                                let icon = if entry.is_dir { "📁" } else { "📄" };
-                                if entry.is_dir {
-                                    if ui.button(format!("{icon} {}", entry.name)).clicked() {
-                                        nav_target = Some(Some(entry.path.clone()));
+                                let icon_glyph = if entry.is_dir { "📁" } else { "📄" };
+                                if is_renaming {
+                                    ui.label(icon_glyph);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.rename_draft)
+                                            .desired_width(200.0),
+                                    );
+                                    if ui.small_button("저장").clicked()
+                                        && !self.rename_draft.trim().is_empty()
+                                    {
+                                        rename_target = Some((
+                                            entry.path.clone(),
+                                            self.rename_draft.trim().to_string(),
+                                            list.path.clone(),
+                                        ));
+                                    }
+                                    if ui.small_button("취소").clicked() {
+                                        self.renaming_path = None;
+                                        self.rename_draft.clear();
                                     }
                                 } else {
-                                    ui.label(format!("{icon} {}", entry.name));
+                                    if entry.is_dir {
+                                        if ui
+                                            .button(format!("{icon_glyph} {}", entry.name))
+                                            .clicked()
+                                        {
+                                            nav_target = Some(Some(entry.path.clone()));
+                                        }
+                                    } else {
+                                        ui.label(format!("{icon_glyph} {}", entry.name));
+                                    }
+
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.small_button("다운로드").clicked() {
+                                            if list.writable {
+                                                if ui.small_button("삭제").clicked() {
+                                                    self.confirm_delete_path = Some((
+                                                        entry.path.clone(),
+                                                        entry.name.clone(),
+                                                    ));
+                                                }
+                                                if ui.small_button("이름변경").clicked() {
+                                                    self.renaming_path = Some(entry.path.clone());
+                                                    self.rename_draft = entry.name.clone();
+                                                }
+                                            }
+                                            if !entry.is_dir
+                                                && ui.small_button("다운로드").clicked()
+                                            {
                                                 download_target =
                                                     Some((entry.path.clone(), entry.name.clone()));
                                             }
-                                            ui.label(
-                                                egui::RichText::new(format_bytes(entry.size))
-                                                    .small()
-                                                    .color(egui::Color32::from_rgb(148, 163, 184)),
-                                            );
+                                            if !entry.is_dir {
+                                                ui.label(
+                                                    egui::RichText::new(format_bytes(entry.size))
+                                                        .small()
+                                                        .color(theme::TEXT_SECONDARY),
+                                                );
+                                            }
                                         },
                                     );
                                 }
@@ -1575,8 +2409,17 @@ impl LinkAnythingApp {
         if let Some((path, name)) = download_target {
             self.trigger_download_file(path, name);
         }
+        if let Some((dir, files)) = upload_batch {
+            self.trigger_upload_files(dir, files);
+        }
         if let Some((dir, name)) = mkdir_target {
             self.trigger_create_folder(dir, name);
+        }
+        if let Some((path, new_name, dir)) = rename_target {
+            self.trigger_rename_item(path, new_name, dir);
+        }
+        if let Some((path, dir)) = delete_target {
+            self.trigger_delete_item(path, dir);
         }
     }
 
@@ -1584,7 +2427,7 @@ impl LinkAnythingApp {
         egui::ScrollArea::vertical()
             .id_salt("doctor_scroll")
             .show(ui, |ui| {
-                card_frame().show(ui, |ui| {
+                theme::card_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.heading("시스템 진단 (Doctor)");
                         if ui.button("다시 검사").clicked() {
@@ -1621,6 +2464,27 @@ impl LinkAnythingApp {
                                 "없음"
                             });
                             ui.end_row();
+                            ui.label("HW 인코더:");
+                            ui.horizontal_wrapped(|ui| {
+                                if self.doctor.hw_encoders.is_empty() {
+                                    theme::pill_badge(
+                                        ui,
+                                        "감지된 HW 인코더 없음 (OpenH264 SW 사용)",
+                                        theme::TEXT_SECONDARY,
+                                        theme::BG_ELEVATED,
+                                    );
+                                } else {
+                                    for enc in &self.doctor.hw_encoders {
+                                        theme::pill_badge(
+                                            ui,
+                                            enc,
+                                            theme::STATUS_OK,
+                                            theme::BG_ELEVATED,
+                                        );
+                                    }
+                                }
+                            });
+                            ui.end_row();
                         });
 
                     ui.add_space(10.0);
@@ -1628,12 +2492,9 @@ impl LinkAnythingApp {
                     for (label, ok, detail) in &self.doctor.checks {
                         ui.horizontal(|ui| {
                             let badge = if *ok {
-                                egui::RichText::new("[OK]")
-                                    .color(egui::Color32::from_rgb(52, 211, 153))
-                                    .strong()
+                                egui::RichText::new("[OK]").color(theme::STATUS_OK).strong()
                             } else {
-                                egui::RichText::new("[--]")
-                                    .color(egui::Color32::from_rgb(251, 191, 36))
+                                egui::RichText::new("[--]").color(theme::STATUS_WARN)
                             };
                             ui.label(badge);
                             ui.label(label);
@@ -1657,6 +2518,65 @@ impl eframe::App for LinkAnythingApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_async_events();
 
+        if let Some(sess) = &self.session {
+            let sess_active = sess.current_active_display();
+            let displays = sess.current_displays();
+            sync_selected_display_from_session(
+                &mut self.selected_display,
+                &mut self.last_session_active_display,
+                sess_active,
+                &displays,
+            );
+        }
+
+        // Sync fullscreen state with OS/viewport every frame
+        if let Some(vp_fs) = ctx.input(|i| i.viewport().fullscreen) {
+            self.is_fullscreen = vp_fs;
+        }
+
+        let is_connected = self.is_viewer_connected();
+        let allow_hotkeys = self.tab == ActiveTab::Connect && is_connected;
+
+        // Intercept F11 / Ctrl+Alt+F / Escape BEFORE remote keyboard capture
+        let raw_events = ctx.input(|i| i.events.clone());
+        let (filtered, hk) = self.hotkey_tracker.process_events(
+            raw_events,
+            allow_hotkeys,
+            self.is_fullscreen,
+            self.capture_keyboard,
+        );
+        self.frame_events = filtered;
+        if hk.toggle_fullscreen {
+            self.release_all_held_remote_inputs();
+            self.set_fullscreen(!self.is_fullscreen);
+        } else if hk.exit_fullscreen {
+            self.release_all_held_remote_inputs();
+            self.set_fullscreen(false);
+        }
+
+        // Notify HostPriority when local GUI receives pointer/keyboard activity
+        if let Some(host) = &self.running_host {
+            if host.state.remote.policy() == ArbitrationPolicy::HostPriority {
+                let has_local_activity = ctx.input(|i| {
+                    i.events.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            egui::Event::PointerButton { .. }
+                                | egui::Event::PointerMoved(_)
+                                | egui::Event::Key { .. }
+                                | egui::Event::MouseWheel { .. }
+                        )
+                    })
+                });
+                if has_local_activity {
+                    host.state.remote.notify_host_activity();
+                }
+            }
+        }
+
+        let fullscreen_immersive =
+            self.is_fullscreen && self.tab == ActiveTab::Connect && is_connected;
+
         if self.running_host.is_some()
             || matches!(
                 self.session
@@ -1666,40 +2586,140 @@ impl eframe::App for LinkAnythingApp {
             )
         {
             ctx.request_repaint_after(Duration::from_millis(400));
+        } else if fullscreen_immersive && self.hud.visible && !self.hud.pinned {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
 
-        egui::TopBottomPanel::top("top_nav").show(ctx, |ui| {
-            ui.add_space(4.0);
-            self.render_top_bar(ui);
-            ui.add_space(4.0);
-        });
+        if !fullscreen_immersive {
+            egui::TopBottomPanel::top("top_nav").show(ctx, |ui| {
+                ui.add_space(4.0);
+                self.render_top_bar(ui);
+                ui.add_space(4.0);
+            });
+        }
 
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            ActiveTab::Host => self.render_host_tab(ui),
-            ActiveTab::Connect => self.render_connect_tab(ui),
-            ActiveTab::Files => self.render_files_tab(ui),
-            ActiveTab::Doctor => self.render_doctor_tab(ui),
-        });
+        let central_frame = if fullscreen_immersive {
+            egui::Frame::NONE.fill(egui::Color32::BLACK)
+        } else {
+            egui::Frame::central_panel(&ctx.style())
+        };
+
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ctx, |ui| match self.tab {
+                ActiveTab::Host => self.render_host_tab(ui),
+                ActiveTab::Connect => self.render_connect_tab(ui, fullscreen_immersive),
+                ActiveTab::Files => self.render_files_tab(ui),
+                ActiveTab::Doctor => self.render_doctor_tab(ui),
+            });
+
+        if fullscreen_immersive {
+            let hud_actions = if let Some(sess) = &self.session {
+                let displays = sess.current_displays();
+                Some(render_fullscreen_hud(
+                    ctx,
+                    &mut self.hud,
+                    sess,
+                    &displays,
+                    self.selected_display.as_deref(),
+                    self.selected_quality,
+                    self.selected_transport,
+                    &mut self.capture_keyboard,
+                    &self.clipboard_draft,
+                    self.last_codec,
+                    self.last_hw_encoded,
+                    self.last_decode_ms,
+                ))
+            } else {
+                None
+            };
+
+            if let Some(act) = hud_actions {
+                if let Some(id) = act.selected_display {
+                    self.selected_display = Some(id.clone());
+                    self.last_session_active_display = Some(id.clone());
+                    if let Some(sess) = &self.session {
+                        sess.select_display(id);
+                    }
+                }
+                if let Some(q) = act.selected_quality {
+                    self.selected_quality = q;
+                    if let Some(sess) = &self.session {
+                        sess.set_quality(q);
+                    }
+                }
+                if let Some(mode) = act.selected_transport {
+                    self.selected_transport = mode;
+                    if let Some(sess) = &self.session {
+                        sess.switch_transport(mode);
+                    }
+                }
+                if act.send_clipboard_text && !self.clipboard_draft.is_empty() {
+                    if let Some(sess) = &self.session {
+                        sess.send_control(ControlMessage::ClipboardSet {
+                            text: self.clipboard_draft.clone(),
+                        });
+                    }
+                    self.set_toast("클립보드 텍스트를 원격 호스트로 보냈습니다.");
+                }
+                if let Some(msg) = act.toast {
+                    self.set_toast(msg);
+                }
+                if act.exit_fullscreen {
+                    self.release_all_held_remote_inputs();
+                    self.set_fullscreen(false);
+                }
+            }
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        self.gl_video.destroy();
     }
 }
 
-fn card_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(egui::Color32::from_rgb(24, 32, 48))
-        .stroke(egui::Stroke::new(
-            1.0_f32,
-            egui::Color32::from_rgb(42, 54, 79),
-        ))
-        .corner_radius(8)
-        .inner_margin(12)
+fn sync_selected_display_from_session(
+    selected_display: &mut Option<String>,
+    last_session_active: &mut Option<String>,
+    session_active: Option<String>,
+    displays: &[DisplayInfo],
+) {
+    if session_active != *last_session_active {
+        *last_session_active = session_active.clone();
+        if let Some(id) = session_active {
+            *selected_display = Some(id);
+        }
+    }
+    if !displays.is_empty() {
+        let resolved = resolve_default_display_id(displays, selected_display.as_deref());
+        if *selected_display != resolved {
+            *selected_display = resolved;
+        }
+    }
 }
 
-fn apply_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = egui::Color32::from_rgb(15, 20, 30);
-    visuals.window_fill = egui::Color32::from_rgb(15, 20, 30);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(10, 14, 22);
-    ctx.set_visuals(visuals);
+fn build_breadcrumbs(roots: &[String], current_path: &str) -> Vec<(String, String)> {
+    let matched_root = roots
+        .iter()
+        .filter(|r| current_path.starts_with(r.as_str()))
+        .max_by_key(|r| r.len());
+
+    let Some(root) = matched_root else {
+        return vec![(current_path.to_string(), current_path.to_string())];
+    };
+
+    let mut crumbs = vec![(root.clone(), root.clone())];
+    let rest = current_path[root.len()..].trim_start_matches(['/', '\\']);
+    if rest.is_empty() {
+        return crumbs;
+    }
+
+    let mut acc = PathBuf::from(root);
+    for seg in rest.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        acc.push(seg);
+        crumbs.push((seg.to_string(), acc.to_string_lossy().into_owned()));
+    }
+    crumbs
 }
 
 fn install_cjk_fonts(ctx: &egui::Context) {
@@ -1744,6 +2764,14 @@ fn sync_modifier_diff(
     prev: &mut egui::Modifiers,
     next: egui::Modifiers,
 ) {
+    sync_modifier_diff_tx(&sess.control_tx, prev, next);
+}
+
+fn sync_modifier_diff_tx(
+    ctrl_tx: &mpsc::UnboundedSender<ControlMessage>,
+    prev: &mut egui::Modifiers,
+    next: egui::Modifiers,
+) {
     let pairs = [
         (prev.ctrl, next.ctrl, "ControlLeft"),
         (prev.shift, next.shift, "ShiftLeft"),
@@ -1752,7 +2780,7 @@ fn sync_modifier_diff(
     ];
     for (was, is, code) in pairs {
         if was != is {
-            sess.send_control(ControlMessage::Input(InputEvent::Key {
+            let _ = ctrl_tx.send(ControlMessage::Input(InputEvent::Key {
                 code: code.to_string(),
                 key: code.to_string(),
                 down: is,
@@ -1838,5 +2866,194 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_ev(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn fullscreen_hotkey_tracker_consumes_f11_and_ctrl_alt_f_down_and_up() {
+        let mut tracker = FullscreenHotkeyTracker::new();
+
+        // F11 press + release -> toggles fullscreen and suppresses both events
+        let (ev1, res1) = tracker.process_events(
+            vec![key_ev(egui::Key::F11, true, egui::Modifiers::NONE)],
+            true,
+            false,
+            true,
+        );
+        assert!(res1.toggle_fullscreen);
+        assert!(ev1.is_empty());
+
+        let (ev2, res2) = tracker.process_events(
+            vec![key_ev(egui::Key::F11, false, egui::Modifiers::NONE)],
+            true,
+            true,
+            true,
+        );
+        assert!(!res2.toggle_fullscreen);
+        assert!(ev2.is_empty(), "matching F11 key-up must be suppressed");
+
+        // Ctrl+Alt+F press + Text("f") + release -> toggles fullscreen, suppresses Text and key-up
+        let ctrl_alt = egui::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        let (ev3, res3) = tracker.process_events(
+            vec![
+                key_ev(egui::Key::F, true, ctrl_alt),
+                egui::Event::Text("f".into()),
+            ],
+            true,
+            true,
+            true,
+        );
+        assert!(res3.toggle_fullscreen);
+        assert!(res3.suppress_text_f);
+        assert!(ev3.is_empty());
+        assert!(tracker.should_suppress_modifiers(ctrl_alt));
+
+        let (ev4, _) = tracker.process_events(
+            vec![key_ev(egui::Key::F, false, ctrl_alt)],
+            true,
+            false,
+            true,
+        );
+        assert!(ev4.is_empty(), "matching F key-up must be suppressed");
+        assert!(!tracker.should_suppress_modifiers(egui::Modifiers::NONE));
+
+        // Escape exits fullscreen ONLY when !capture_keyboard
+        let (ev5, res5) = tracker.process_events(
+            vec![key_ev(egui::Key::Escape, true, egui::Modifiers::NONE)],
+            true,
+            true,
+            true,
+        );
+        assert!(!res5.exit_fullscreen);
+        assert_eq!(ev5.len(), 1);
+
+        let (ev6, res6) = tracker.process_events(
+            vec![key_ev(egui::Key::Escape, true, egui::Modifiers::NONE)],
+            true,
+            true,
+            false,
+        );
+        assert!(res6.exit_fullscreen);
+        assert!(ev6.is_empty());
+
+        let (ev7, _) = tracker.process_events(
+            vec![key_ev(egui::Key::Escape, false, egui::Modifiers::NONE)],
+            true,
+            false,
+            false,
+        );
+        assert!(ev7.is_empty(), "matching Escape key-up must be suppressed");
+    }
+
+    #[test]
+    fn breadcrumbs_build_clean_segments_from_matching_root() {
+        let roots = vec!["/srv/share".to_string(), "/home/user/docs".to_string()];
+        let crumbs = build_breadcrumbs(&roots, "/srv/share/projects/alpha");
+        assert_eq!(
+            crumbs,
+            vec![
+                ("/srv/share".to_string(), "/srv/share".to_string()),
+                ("projects".to_string(), "/srv/share/projects".to_string()),
+                ("alpha".to_string(), "/srv/share/projects/alpha".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn sync_selected_display_tracks_server_migration_and_local_selection() {
+        let placeholder = vec![DisplayInfo {
+            id: "default".into(),
+            name: "Primary".into(),
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
+            scale: 1.0,
+            primary: true,
+        }];
+        let wayland_displays = vec![
+            DisplayInfo {
+                id: "pw-101".into(),
+                name: "Stream 1".into(),
+                width: 2560,
+                height: 1440,
+                x: 0,
+                y: 0,
+                scale: 1.0,
+                primary: true,
+            },
+            DisplayInfo {
+                id: "pw-102".into(),
+                name: "Stream 2".into(),
+                width: 1920,
+                height: 1080,
+                x: 2560,
+                y: 0,
+                scale: 1.0,
+                primary: false,
+            },
+        ];
+
+        let mut selected = None;
+        let mut last_sess = None;
+
+        // Initial connection syncs to "default"
+        sync_selected_display_from_session(
+            &mut selected,
+            &mut last_sess,
+            Some("default".into()),
+            &placeholder,
+        );
+        assert_eq!(selected.as_deref(), Some("default"));
+        assert_eq!(last_sess.as_deref(), Some("default"));
+
+        // Server migrates display on lazy Wayland init ("default" -> "pw-101")
+        sync_selected_display_from_session(
+            &mut selected,
+            &mut last_sess,
+            Some("pw-101".into()),
+            &wayland_displays,
+        );
+        assert_eq!(selected.as_deref(), Some("pw-101"));
+        assert_eq!(last_sess.as_deref(), Some("pw-101"));
+
+        // Local user selects "pw-102" (toolbar/HUD updates both selected & last_sess via select_display)
+        selected = Some("pw-102".into());
+        last_sess = Some("pw-102".into());
+        sync_selected_display_from_session(
+            &mut selected,
+            &mut last_sess,
+            Some("pw-102".into()),
+            &wayland_displays,
+        );
+        assert_eq!(selected.as_deref(), Some("pw-102"));
+
+        // If displays list updates and drops "pw-102", falls back to primary ("pw-101")
+        let only_primary = vec![wayland_displays[0].clone()];
+        sync_selected_display_from_session(
+            &mut selected,
+            &mut last_sess,
+            Some("pw-102".into()),
+            &only_primary,
+        );
+        assert_eq!(selected.as_deref(), Some("pw-101"));
     }
 }
