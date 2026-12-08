@@ -208,7 +208,7 @@ impl DxgiCapturer {
 
         let mut infos: Vec<DisplayInfo> = outputs.iter().map(|o| o.display.clone()).collect();
         disambiguate_display_ids(&mut infos);
-        for (o, info) in outputs.iter_mut().zip(infos.into_iter()) {
+        for (o, info) in outputs.iter_mut().zip(infos) {
             o.display = info;
         }
 
