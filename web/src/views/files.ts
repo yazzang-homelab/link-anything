@@ -10,7 +10,23 @@ import {
   HostInfo,
 } from '../api';
 import { Lang, t } from '../i18n';
+import { icon } from '../icons';
 import { openConfirmDialog, openTextDialog } from '../modal';
+import { showToast } from '../toast';
+
+function renderFileIcon(entry: FileEntry): string {
+  if (entry.is_dir) return `<span class="file-icon-folder">${icon('folder', 16)}</span>`;
+  if (entry.is_video) return `<span class="file-icon-video">${icon('video', 16)}</span>`;
+  if (entry.is_image) return `<span class="file-icon-image">${icon('image', 16)}</span>`;
+  const lower = entry.name.toLowerCase();
+  if (/\.(zip|tar|gz|bz2|xz|7z|rar)$/.test(lower)) {
+    return `<span class="file-icon-archive">${icon('archive', 16)}</span>`;
+  }
+  if (entry.is_text || /\.(ts|tsx|js|jsx|rs|py|json|toml|yaml|yml|md|sh|css|html)$/.test(lower)) {
+    return `<span class="file-icon-code">${icon('code', 16)}</span>`;
+  }
+  return `<span class="file-icon-default">${icon('file', 16)}</span>`;
+}
 
 export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lang): () => void {
   const tr = t(lang);
@@ -27,13 +43,17 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
 
   container.innerHTML = `
     <div class="card" id="files-card">
-      <div class="row files-header" style="justify-content:space-between;margin-bottom:12px">
-        <h2 style="margin:0;font-size:18px">${escapeHtml(tr.filesTitle)}</h2>
+      <div class="drop-overlay">
+        ${icon('upload', 34)}
+        <span>${escapeHtml(tr.dropFilesHere)}</span>
+      </div>
+      <div class="row files-header" style="justify-content:space-between;margin-bottom:14px">
+        <h2 class="card-title">${icon('folder', 18)} ${escapeHtml(tr.filesTitle)}</h2>
         <div class="row files-actions">
-          <button type="button" class="btn sm" id="f-pin">${escapeHtml(tr.pinFolder)}</button>
-          <button type="button" class="btn sm" id="f-mkdir" style="display:none">${escapeHtml(tr.newFolderBtn)}</button>
+          <button type="button" class="btn sm" id="f-pin">${icon('star', 14)} ${escapeHtml(tr.pinFolder)}</button>
+          <button type="button" class="btn sm" id="f-mkdir" style="display:none">${icon('plus', 14)} ${escapeHtml(tr.newFolderBtn)}</button>
           <label class="btn sm primary" id="f-upload-lbl" style="display:none;cursor:pointer">
-            ${escapeHtml(tr.uploadBtn)}
+            ${icon('upload', 14)} ${escapeHtml(tr.uploadBtn)}
             <input type="file" id="f-upload-input" multiple hidden>
           </label>
         </div>
@@ -49,7 +69,13 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
           <option value="mtime">${escapeHtml(tr.sortTime)}</option>
         </select>
       </div>
-      <div id="f-upload-progress" style="margin-bottom:8px;font-size:12px;color:var(--accent-2)"></div>
+      <div id="f-upload-progress" style="display:none;margin-bottom:12px">
+        <div class="row" style="justify-content:space-between;font-size:12px;color:var(--accent-2)">
+          <span id="f-upload-text"></span>
+          <strong id="f-upload-pct">0%</strong>
+        </div>
+        <div class="upload-bar-wrap"><div class="upload-bar-fill" id="f-upload-fill" style="width:0%"></div></div>
+      </div>
       <div class="file-table-wrap">
         <table class="file-table">
           <thead>
@@ -73,6 +99,9 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
   const uploadLbl = container.querySelector('#f-upload-lbl') as HTMLElement;
   const uploadInput = container.querySelector('#f-upload-input') as HTMLInputElement;
   const uploadProgress = container.querySelector('#f-upload-progress') as HTMLElement;
+  const uploadText = container.querySelector('#f-upload-text') as HTMLElement;
+  const uploadPct = container.querySelector('#f-upload-pct') as HTMLElement;
+  const uploadFill = container.querySelector('#f-upload-fill') as HTMLElement;
   const modalHost = container.querySelector('#f-modal') as HTMLElement;
 
   const loadFavorites = async () => {
@@ -80,7 +109,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
     favsEl.innerHTML =
       favorites.length === 0
         ? ''
-        : `<span style="font-size:12px;color:var(--muted)">★ ${escapeHtml(tr.favorites)}:</span>` +
+        : `<span style="font-size:12px;color:var(--muted);display:inline-flex;align-items:center;gap:4px">${icon('star', 13)} ${escapeHtml(tr.favorites)}:</span>` +
           favorites
             .map(
               (f) =>
@@ -103,12 +132,14 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
 
     const segs = res.path.split('/').filter(Boolean);
     crumbsEl.innerHTML =
-      (res.parent ? `<button type="button" class="btn sm" data-nav="${escapeHtml(res.parent)}">↑</button>` : '') +
+      (res.parent
+        ? `<button type="button" class="btn sm icon-btn" data-nav="${escapeHtml(res.parent)}" title="Up">${icon('arrow-up', 14)}</button>`
+        : '') +
       `<button type="button" class="btn sm" data-nav="/">/</button>` +
       segs
         .map((seg, i) => {
           const p = '/' + segs.slice(0, i + 1).join('/');
-          return `<span style="color:var(--muted)">/</span><button type="button" class="btn sm" data-nav="${escapeHtml(p)}">${escapeHtml(seg)}</button>`;
+          return `<span style="color:var(--muted);display:inline-flex">${icon('chevron-right', 14)}</span><button type="button" class="btn sm" data-nav="${escapeHtml(p)}">${escapeHtml(seg)}</button>`;
         })
         .join('');
 
@@ -117,28 +148,28 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
     });
 
     if (res.entries.length === 0) {
-      tbodyEl.innerHTML = `<tr><td colspan="3" style="color:var(--muted)">${escapeHtml(tr.emptyFolder)}</td></tr>`;
+      tbodyEl.innerHTML = `<tr><td colspan="3" style="color:var(--muted);padding:18px 8px;text-align:center">${escapeHtml(tr.emptyFolder)}</td></tr>`;
       return;
     }
 
     tbodyEl.innerHTML = res.entries
       .map((entry) => {
-        const icon = entry.is_dir ? '📁' : entry.is_video ? '🎬' : entry.is_image ? '🖼️' : entry.is_pdf ? '📄' : '📃';
         const canPreview = !entry.is_dir && (entry.is_image || entry.is_pdf || entry.is_text);
         const dlUrl = authQueryUrl(`/api/files/download?path=${encodeURIComponent(entry.path)}`);
         return `
           <tr>
             <td class="file-name-cell">
               <a href="#" class="file-link" data-open="${escapeHtml(entry.path)}" data-dir="${entry.is_dir ? '1' : '0'}">
-                ${icon} ${escapeHtml(entry.name)}
+                ${renderFileIcon(entry)}
+                <span>${escapeHtml(entry.name)}</span>
               </a>
             </td>
             <td class="col-size" style="color:var(--muted);white-space:nowrap">${entry.is_dir ? '-' : formatBytes(entry.size)}</td>
             <td>
               <div class="row file-row-actions">
-                ${canPreview ? `<button type="button" class="btn sm" data-preview="${escapeHtml(entry.path)}">${escapeHtml(tr.preview)}</button>` : ''}
-                ${!entry.is_dir ? `<a class="btn sm" href="${dlUrl}" download="${escapeHtml(entry.name)}" style="text-decoration:none">${escapeHtml(tr.download)}</a>` : ''}
-                ${res.writable ? `<button type="button" class="btn sm" data-rename="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}">${escapeHtml(tr.rename)}</button><button type="button" class="btn sm danger" data-del="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}">${escapeHtml(tr.delete)}</button>` : ''}
+                ${canPreview ? `<button type="button" class="btn sm" data-preview="${escapeHtml(entry.path)}">${icon('search', 13)} ${escapeHtml(tr.preview)}</button>` : ''}
+                ${!entry.is_dir ? `<a class="btn sm" href="${dlUrl}" download="${escapeHtml(entry.name)}" style="text-decoration:none">${icon('download', 13)} ${escapeHtml(tr.download)}</a>` : ''}
+                ${res.writable ? `<button type="button" class="btn sm icon-btn" data-rename="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}" title="${escapeHtml(tr.rename)}" aria-label="${escapeHtml(tr.rename)}">${icon('edit', 13)}</button><button type="button" class="btn sm icon-btn danger" data-del="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}" title="${escapeHtml(tr.delete)}" aria-label="${escapeHtml(tr.delete)}">${icon('trash', 13)}</button>` : ''}
               </div>
             </td>
           </tr>
@@ -181,6 +212,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
           method: 'POST',
           body: JSON.stringify({ path: oldPath, new_name: newName.trim() }),
         });
+        showToast(tr.fileRenamed, 'success');
         loadDir(currentPath);
       };
     });
@@ -199,6 +231,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
         await apiFetch(`/api/files/item?path=${encodeURIComponent(b.dataset.del || '')}`, {
           method: 'DELETE',
         });
+        showToast(tr.fileDeleted, 'warn');
         loadDir(currentPath);
       };
     });
@@ -206,7 +239,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
 
   const openPreview = async (entry: FileEntry) => {
     const dlUrl = authQueryUrl(`/api/files/download?path=${encodeURIComponent(entry.path)}`);
-    let body = `<p><a class="btn primary" href="${dlUrl}" download="${escapeHtml(entry.name)}">${escapeHtml(tr.download)}</a></p>`;
+    let body = `<p><a class="btn primary" href="${dlUrl}" download="${escapeHtml(entry.name)}" style="text-decoration:none">${icon('download', 14)} ${escapeHtml(tr.download)}</a></p>`;
     if (entry.is_image) {
       body = `<img class="preview-media" src="${dlUrl}" alt="${escapeHtml(entry.name)}">`;
     } else if (entry.is_pdf) {
@@ -219,9 +252,12 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
     modalHost.innerHTML = `
       <div class="modal-backdrop" role="presentation">
         <div class="modal" role="dialog" aria-modal="true" aria-labelledby="f-prev-title">
-          <div class="row" style="justify-content:space-between;margin-bottom:12px">
-            <strong id="f-prev-title" style="word-break:break-word">${escapeHtml(entry.name)}</strong>
-            <button type="button" class="btn sm" id="f-modal-close">${escapeHtml(tr.close)}</button>
+          <div class="row" style="justify-content:space-between;margin-bottom:14px">
+            <strong id="f-prev-title" style="word-break:break-word;display:inline-flex;align-items:center;gap:8px">${renderFileIcon(entry)} ${escapeHtml(entry.name)}</strong>
+            <div class="row" style="gap:6px">
+              <a class="btn sm" href="${dlUrl}" download="${escapeHtml(entry.name)}" style="text-decoration:none">${icon('download', 13)} ${escapeHtml(tr.download)}</a>
+              <button type="button" class="btn sm icon-btn" id="f-modal-close" aria-label="${escapeHtml(tr.close)}">${icon('x', 15)}</button>
+            </div>
           </div>
           ${body}
         </div>
@@ -254,31 +290,48 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
     xhr.open('POST', `/api/files/upload?dir=${encodeURIComponent(currentPath)}`);
     const token = getSavedToken();
     if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    uploadProgress.style.display = 'block';
+    uploadText.textContent = `${tr.uploadBtn} (${files.length})`;
+    uploadPct.textContent = '0%';
+    uploadFill.style.width = '0%';
+
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable) {
         const pct = Math.round((ev.loaded / ev.total) * 100);
-        uploadProgress.textContent = `${tr.uploadBtn}: ${pct}%`;
+        uploadPct.textContent = `${pct}%`;
+        uploadFill.style.width = `${pct}%`;
       }
     };
     xhr.onload = () => {
-      uploadProgress.textContent = '';
+      uploadProgress.style.display = 'none';
+      showToast(tr.uploadComplete, 'success');
       loadDir(currentPath);
     };
     xhr.onerror = () => {
-      uploadProgress.textContent = 'Upload failed';
+      uploadProgress.style.display = 'none';
+      showToast(tr.uploadFailed, 'error');
     };
     xhr.send(form);
   };
 
   uploadInput.onchange = () => uploadFiles(uploadInput.files);
 
-  cardEl.ondragover = (e) => {
+  let dragDepth = 0;
+  cardEl.ondragenter = (e) => {
     e.preventDefault();
+    dragDepth++;
     cardEl.classList.add('dropzone-active');
   };
-  cardEl.ondragleave = () => cardEl.classList.remove('dropzone-active');
+  cardEl.ondragover = (e) => {
+    e.preventDefault();
+  };
+  cardEl.ondragleave = () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) cardEl.classList.remove('dropzone-active');
+  };
   cardEl.ondrop = (e) => {
     e.preventDefault();
+    dragDepth = 0;
     cardEl.classList.remove('dropzone-active');
     uploadFiles(e.dataTransfer?.files || null);
   };
@@ -289,6 +342,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
       method: 'POST',
       body: JSON.stringify({ label, path: currentPath }),
     });
+    showToast(tr.folderPinned, 'success');
     loadFavorites();
   };
 
@@ -304,6 +358,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
       method: 'POST',
       body: JSON.stringify({ dir: currentPath, name: name.trim() }),
     });
+    showToast(tr.folderCreated, 'success');
     loadDir(currentPath);
   };
 
@@ -320,7 +375,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
   (async () => {
     roots = await apiFetch<string[]>('/api/files/roots').catch(() => []);
     rootsEl.innerHTML = roots
-      .map((r) => `<button type="button" class="btn sm" data-root="${escapeHtml(r)}">💾 ${escapeHtml(r)}</button>`)
+      .map((r) => `<button type="button" class="btn sm" data-root="${escapeHtml(r)}">${icon('server', 13)} ${escapeHtml(r)}</button>`)
       .join('');
     rootsEl.querySelectorAll<HTMLButtonElement>('[data-root]').forEach((b) => {
       b.onclick = () => loadDir(b.dataset.root || '');

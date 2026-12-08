@@ -1,4 +1,5 @@
 import { escapeHtml } from './api';
+import { icon } from './icons';
 
 export interface TextDialogOptions {
   title: string;
@@ -26,9 +27,9 @@ export function openTextDialog(
     host.innerHTML = `
       <div class="modal-backdrop" role="presentation">
         <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
-          <div class="row" style="justify-content:space-between;margin-bottom:12px">
-            <strong id="dlg-title">${escapeHtml(opts.title)}</strong>
-            <button type="button" class="btn sm" id="dlg-x" aria-label="${escapeHtml(opts.cancelLabel)}">✕</button>
+          <div class="row" style="justify-content:space-between;margin-bottom:14px">
+            <strong id="dlg-title" style="font-size:15px">${escapeHtml(opts.title)}</strong>
+            <button type="button" class="btn sm icon-btn" id="dlg-x" aria-label="${escapeHtml(opts.cancelLabel)}">${icon('x', 15)}</button>
           </div>
           <form id="dlg-form">
             <div class="field">
@@ -91,9 +92,9 @@ export function openConfirmDialog(
     host.innerHTML = `
       <div class="modal-backdrop" role="presentation">
         <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="cdlg-title">
-          <div class="row" style="justify-content:space-between;margin-bottom:10px">
-            <strong id="cdlg-title">${escapeHtml(opts.title)}</strong>
-            <button type="button" class="btn sm" id="cdlg-x" aria-label="${escapeHtml(opts.cancelLabel)}">✕</button>
+          <div class="row" style="justify-content:space-between;margin-bottom:12px">
+            <strong id="cdlg-title" style="font-size:15px">${escapeHtml(opts.title)}</strong>
+            <button type="button" class="btn sm icon-btn" id="cdlg-x" aria-label="${escapeHtml(opts.cancelLabel)}">${icon('x', 15)}</button>
           </div>
           <p style="margin:0 0 16px;font-size:14px;color:var(--muted);line-height:1.5">${escapeHtml(opts.message)}</p>
           <div class="row" style="justify-content:flex-end">

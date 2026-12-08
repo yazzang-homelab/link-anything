@@ -3,12 +3,48 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use anyhow::{Context, Result};
 use link_capture::CaptureBackend;
 use link_protocol::{
     ArbitrationPolicy, DeviceIdentity, FavoriteEntry, HostPermissions, ResumeState, TrustedDevice,
 };
 use serde::{Deserialize, Serialize};
+
+fn default_ui_theme() -> String {
+    "dark".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecentHostEntry {
+    pub url: String,
+    pub name: String,
+    pub os: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub last_connected_unix: u64,
+}
+
+fn normalize_recent_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
@@ -24,6 +60,8 @@ pub struct HostConfig {
     pub capture_backend: String,
     #[serde(default)]
     pub arbitration_policy: ArbitrationPolicy,
+    #[serde(default = "default_ui_theme")]
+    pub ui_theme: String,
 }
 
 impl Default for HostConfig {
@@ -47,6 +85,7 @@ impl Default for HostConfig {
             auto_approve: false,
             capture_backend: "auto".to_string(),
             arbitration_policy: ArbitrationPolicy::default(),
+            ui_theme: default_ui_theme(),
         }
     }
 }
@@ -92,6 +131,7 @@ pub struct HostStore {
     pub trusted_devices: RwLock<Vec<TrustedDevice>>,
     pub favorites: RwLock<Vec<FavoriteEntry>>,
     pub resumes: RwLock<HashMap<String, ResumeState>>,
+    pub recent_hosts: RwLock<Vec<RecentHostEntry>>,
 }
 
 impl HostStore {
@@ -150,6 +190,16 @@ impl HostStore {
             HashMap::new()
         };
 
+        let recent_path = dir.join("recent_hosts.json");
+        let recent_hosts: Vec<RecentHostEntry> = if recent_path.exists() {
+            fs::read_to_string(&recent_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         Ok(Arc::new(Self {
             config_dir: dir,
             identity,
@@ -157,6 +207,7 @@ impl HostStore {
             trusted_devices: RwLock::new(trusted_devices),
             favorites: RwLock::new(favorites),
             resumes: RwLock::new(resumes),
+            recent_hosts: RwLock::new(recent_hosts),
         }))
     }
 
@@ -185,6 +236,7 @@ impl HostStore {
             trusted_devices: RwLock::new(Vec::new()),
             favorites: RwLock::new(Vec::new()),
             resumes: RwLock::new(HashMap::new()),
+            recent_hosts: RwLock::new(Vec::new()),
         })
     }
 
@@ -222,6 +274,105 @@ impl HostStore {
             serde_json::to_string_pretty(&map)?,
         )?;
         Ok(())
+    }
+
+    pub fn save_recent_hosts(&self) -> Result<()> {
+        let list = self.recent_hosts.read().expect("recent_hosts lock").clone();
+        fs::write(
+            self.config_dir.join("recent_hosts.json"),
+            serde_json::to_string_pretty(&list)?,
+        )?;
+        Ok(())
+    }
+
+    pub fn record_recent_host(&self, url: String, name: String, os: String) {
+        let norm = normalize_recent_url(&url);
+        if norm.is_empty() {
+            return;
+        }
+        let now = now_unix_secs();
+        {
+            let mut list = self.recent_hosts.write().expect("recent_hosts lock");
+            let mut pinned = false;
+            let mut existing_os = String::new();
+            let mut existing_name = String::new();
+            list.retain(|e| {
+                if normalize_recent_url(&e.url) == norm {
+                    pinned = pinned || e.pinned;
+                    if existing_os.is_empty() {
+                        existing_os = e.os.clone();
+                    }
+                    if existing_name.is_empty() {
+                        existing_name = e.name.clone();
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            let final_name = if name.trim().is_empty() {
+                if existing_name.is_empty() {
+                    norm.clone()
+                } else {
+                    existing_name
+                }
+            } else {
+                name.trim().to_string()
+            };
+            let final_os = if os.trim().is_empty() {
+                existing_os
+            } else {
+                os.trim().to_string()
+            };
+            list.push(RecentHostEntry {
+                url: norm,
+                name: final_name,
+                os: final_os,
+                pinned,
+                last_connected_unix: now,
+            });
+            list.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.last_connected_unix.cmp(&a.last_connected_unix))
+                    .then_with(|| a.url.cmp(&b.url))
+            });
+            if list.len() > 12 {
+                list.truncate(12);
+            }
+        }
+        let _ = self.save_recent_hosts();
+    }
+
+    pub fn toggle_pin_recent_host(&self, url: &str) -> bool {
+        let norm = normalize_recent_url(url);
+        let mut new_state = false;
+        {
+            let mut list = self.recent_hosts.write().expect("recent_hosts lock");
+            for e in list.iter_mut() {
+                if normalize_recent_url(&e.url) == norm {
+                    e.pinned = !e.pinned;
+                    new_state = e.pinned;
+                }
+            }
+            list.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.last_connected_unix.cmp(&a.last_connected_unix))
+                    .then_with(|| a.url.cmp(&b.url))
+            });
+        }
+        let _ = self.save_recent_hosts();
+        new_state
+    }
+
+    pub fn remove_recent_host(&self, url: &str) {
+        let norm = normalize_recent_url(url);
+        {
+            let mut list = self.recent_hosts.write().expect("recent_hosts lock");
+            list.retain(|e| normalize_recent_url(&e.url) != norm);
+        }
+        let _ = self.save_recent_hosts();
     }
 
     pub fn capture_backend(&self) -> CaptureBackend {
@@ -288,7 +439,56 @@ allow_audio = true
         assert!(parsed.auto_approve);
         assert_eq!(parsed.capture_backend, "x11");
         assert_eq!(parsed.arbitration_policy, ArbitrationPolicy::Shared);
+        assert_eq!(parsed.ui_theme, "dark");
         assert!(parsed.permissions.allow_file_write);
         assert!(!parsed.permissions.allow_clipboard);
+    }
+
+    #[test]
+    fn recent_hosts_record_pin_dedup_and_persist_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HostStore::load_or_init(Some(dir.path().to_path_buf())).expect("load store");
+
+        store.record_recent_host(
+            "192.168.1.10:8484/".into(),
+            "Studio PC".into(),
+            "windows".into(),
+        );
+        store.record_recent_host(
+            "http://192.168.1.20:8484".into(),
+            "Linux Box".into(),
+            "linux".into(),
+        );
+
+        // Pin first host and re-record with normalized URL -> deduplicates and preserves pin
+        assert!(store.toggle_pin_recent_host("http://192.168.1.10:8484"));
+        store.record_recent_host(
+            "http://192.168.1.10:8484/".into(),
+            "Studio PC Pro".into(),
+            "windows".into(),
+        );
+
+        {
+            let list = store.recent_hosts.read().unwrap();
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[0].url, "http://192.168.1.10:8484");
+            assert_eq!(list[0].name, "Studio PC Pro");
+            assert!(list[0].pinned);
+            assert_eq!(list[1].url, "http://192.168.1.20:8484");
+            assert!(!list[1].pinned);
+        }
+
+        // Reload from disk to verify persistence
+        let reloaded =
+            HostStore::load_or_init(Some(dir.path().to_path_buf())).expect("reload store");
+        {
+            let list = reloaded.recent_hosts.read().unwrap();
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[0].url, "http://192.168.1.10:8484");
+            assert!(list[0].pinned);
+        }
+
+        reloaded.remove_recent_host("192.168.1.20:8484");
+        assert_eq!(reloaded.recent_hosts.read().unwrap().len(), 1);
     }
 }

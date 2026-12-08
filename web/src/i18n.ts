@@ -154,6 +154,34 @@ export interface Translations {
   permClipboard: string;
   permAudio: string;
   saved: string;
+  copyCode: string;
+  copied: string;
+  codeRotated: string;
+  themeAutoDesc: string;
+  themeDarkDesc: string;
+  themeLightDesc: string;
+  permRemoteDesc: string;
+  permFilesDesc: string;
+  permWriteDesc: string;
+  permClipboardDesc: string;
+  permAudioDesc: string;
+  dropFilesHere: string;
+  monitorMap: string;
+  fpsHistory: string;
+  rttHistory: string;
+  displaySwitched: string;
+  clipboardSynced: string;
+  reconnecting: string;
+  fileRenamed: string;
+  fileDeleted: string;
+  folderCreated: string;
+  uploadComplete: string;
+  uploadFailed: string;
+  policyUpdated: string;
+  roleUpdated: string;
+  viewerKicked: string;
+  folderPinned: string;
+  studioBadge: string;
 }
 
 const ko: Translations = {
@@ -310,6 +338,34 @@ const ko: Translations = {
   permClipboard: '클립보드 동기화 허용',
   permAudio: '시스템 오디오 전송 허용',
   saved: '저장됨',
+  copyCode: '코드 복사',
+  copied: '클립보드에 복사되었습니다',
+  codeRotated: '새 10자리 연결 코드가 발급되었습니다',
+  themeAutoDesc: '시스템 설정에 맞춰 자동 전환',
+  themeDarkDesc: '깊은 옵시디언 다크 스튜디오',
+  themeLightDesc: '깔끔한 스튜디오 라이트 테마',
+  permRemoteDesc: '원격 화면 스트리밍 및 마우스·키보드 입력 제어',
+  permFilesDesc: '공유 폴더 탐색, 미리보기 및 파일 다운로드',
+  permWriteDesc: '파일 업로드, 새 폴더 생성, 이름 변경 및 삭제',
+  permClipboardDesc: '호스트와 뷰어 간 양방향 텍스트 클립보드 동기화',
+  permAudioDesc: '호스트 시스템 오디오를 실시간으로 전송',
+  dropFilesHere: '여기에 파일을 놓아 바로 업로드하세요',
+  monitorMap: '모니터 배치 지도',
+  fpsHistory: 'FPS 추이',
+  rttHistory: 'RTT 지연 (ms)',
+  displaySwitched: '모니터 전환됨',
+  clipboardSynced: '클립보드가 동기화되었습니다',
+  reconnecting: '스트림 다시 연결 중...',
+  fileRenamed: '이름이 변경되었습니다',
+  fileDeleted: '항목이 삭제되었습니다',
+  folderCreated: '새 폴더가 생성되었습니다',
+  uploadComplete: '업로드 완료',
+  uploadFailed: '업로드 실패',
+  policyUpdated: '입력 제어 정책이 변경되었습니다',
+  roleUpdated: '뷰어 권한이 변경되었습니다',
+  viewerKicked: '뷰어 연결이 해제되었습니다',
+  folderPinned: '즐겨찾기에 추가되었습니다',
+  studioBadge: 'Studio Edition',
 };
 
 const en: Translations = {
@@ -466,6 +522,34 @@ const en: Translations = {
   permClipboard: 'Allow Clipboard Sync',
   permAudio: 'Allow System Audio Streaming',
   saved: 'Saved',
+  copyCode: 'Copy Code',
+  copied: 'Copied to clipboard',
+  codeRotated: 'New 10-digit pairing code generated',
+  themeAutoDesc: 'Follows your OS appearance automatically',
+  themeDarkDesc: 'Deep obsidian dark studio workspace',
+  themeLightDesc: 'Crisp studio light workspace',
+  permRemoteDesc: 'Screen streaming and remote mouse/keyboard input',
+  permFilesDesc: 'Browse shared folders, preview & download files',
+  permWriteDesc: 'Upload files, create folders, rename & delete items',
+  permClipboardDesc: 'Two-way text clipboard sync with the host',
+  permAudioDesc: 'Stream host system audio in real time',
+  dropFilesHere: 'Drop files here to upload immediately',
+  monitorMap: 'Monitor Topology',
+  fpsHistory: 'FPS History',
+  rttHistory: 'RTT Latency (ms)',
+  displaySwitched: 'Switched display',
+  clipboardSynced: 'Clipboard synced',
+  reconnecting: 'Reconnecting stream...',
+  fileRenamed: 'Item renamed',
+  fileDeleted: 'Item deleted',
+  folderCreated: 'Folder created',
+  uploadComplete: 'Upload complete',
+  uploadFailed: 'Upload failed',
+  policyUpdated: 'Arbitration policy updated',
+  roleUpdated: 'Viewer role updated',
+  viewerKicked: 'Viewer disconnected',
+  folderPinned: 'Pinned to favorites',
+  studioBadge: 'Studio Edition',
 };
 
 export function detectLang(): Lang {

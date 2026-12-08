@@ -1,5 +1,6 @@
 import './styles.css';
 import {
+  escapeHtml,
   fetchHostInfo,
   getSavedToken,
   HostInfo,
@@ -8,6 +9,8 @@ import {
   setSavedToken,
 } from './api';
 import { detectLang, Lang, setLang, t } from './i18n';
+import { icon } from './icons';
+import { showToast } from './toast';
 import { mountDevicesView } from './views/devices';
 import { mountFilesView } from './views/files';
 import { mountRemoteView } from './views/remote';
@@ -20,6 +23,22 @@ let lang: Lang = detectLang();
 let activeTab: Tab = 'remote';
 let hostInfo: HostInfo | null = null;
 let cleanupCurrentView: (() => void) | null = null;
+
+function getEffectiveTheme(): 'dark' | 'light' {
+  const saved = localStorage.getItem('link_theme') || 'auto';
+  if (saved === 'dark' || saved === 'light') return saved;
+  return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+}
+
+function applyTheme(theme: string): void {
+  localStorage.setItem('link_theme', theme);
+  document.documentElement.setAttribute('data-theme', theme);
+}
+
+function toggleQuickTheme(): void {
+  const next = getEffectiveTheme() === 'dark' ? 'light' : 'dark';
+  applyTheme(next);
+}
 
 document.documentElement.setAttribute('data-theme', localStorage.getItem('link_theme') || 'auto');
 
@@ -49,6 +68,14 @@ async function bootstrap() {
   renderAuthGate();
 }
 
+function formatPairingInput(raw: string): string {
+  const digits = raw.replace(/\D/g, '').slice(0, 10);
+  if (digits.length > 5) {
+    return `${digits.slice(0, 5)}-${digits.slice(5)}`;
+  }
+  return digits;
+}
+
 function renderAuthGate(errorMsg = '') {
   if (cleanupCurrentView) {
     cleanupCurrentView();
@@ -56,39 +83,60 @@ function renderAuthGate(errorMsg = '') {
   }
   const tr = t(lang);
   const savedName = localStorage.getItem('link_device_name') || navigator.platform || 'Browser Viewer';
+  const isDark = getEffectiveTheme() === 'dark';
 
   app.innerHTML = `
     <header class="topbar">
-      <div class="brand"><img src="./icon.svg" alt=""><span>${tr.appName}</span></div>
+      <div class="brand">
+        <img src="./icon.svg" alt="">
+        <span>${escapeHtml(tr.appName)}</span>
+        <span class="badge violet">${escapeHtml(tr.studioBadge)}</span>
+      </div>
       <div class="topbar-actions">
-        <select id="gate-lang" style="width:auto">
+        <button type="button" class="btn sm icon-btn ghost" id="gate-theme" title="${escapeHtml(tr.theme)}" aria-label="${escapeHtml(tr.theme)}">
+          ${icon(isDark ? 'sun' : 'moon', 16)}
+        </button>
+        <select id="gate-lang" style="width:auto;padding:5px 10px;font-size:12px" aria-label="${escapeHtml(tr.language)}">
           <option value="ko" ${lang === 'ko' ? 'selected' : ''}>한국어</option>
           <option value="en" ${lang === 'en' ? 'selected' : ''}>English</option>
         </select>
       </div>
     </header>
-    <main class="main-content">
+    <main class="auth-backdrop">
       <div class="auth-wrap">
-        <div class="card">
-          <h1 style="margin:0 0 6px;font-size:22px">${tr.pairTitle}</h1>
-          <p style="margin:0 0 16px;color:var(--muted);font-size:14px">${tr.pairSubtitle}</p>
-          ${errorMsg ? `<p class="badge err" style="margin-bottom:12px">${escapeHtml(errorMsg)}</p>` : ''}
+        <div class="auth-hero">
+          <div class="auth-logo-glow">
+            <img src="./icon.svg" alt="">
+          </div>
+          <h1 style="margin:0;font-size:24px;letter-spacing:-0.02em">${escapeHtml(tr.pairTitle)}</h1>
+          <p style="margin:0;color:var(--muted);font-size:13.5px;max-width:380px;line-height:1.5">${escapeHtml(tr.tagline)}</p>
+        </div>
+        <div class="auth-card">
+          <p style="margin:0 0 16px;color:var(--muted);font-size:13px;text-align:center">${escapeHtml(tr.pairSubtitle)}</p>
+          ${errorMsg ? `<div class="badge err" style="width:100%;justify-content:center;padding:8px 12px;margin-bottom:14px">${icon('alert', 14)} ${escapeHtml(errorMsg)}</div>` : ''}
           <form id="pair-form">
             <div class="field">
-              <label>${tr.pairingCode}</label>
-              <input type="text" id="pair-code" inputmode="numeric" autocomplete="one-time-code" placeholder="${escapeHtml(tr.pairingPlaceholder)}" required>
+              <label for="pair-code">${icon('key', 13)} ${escapeHtml(tr.pairingCode)}</label>
+              <input type="text" class="otp-code-input" id="pair-code" inputmode="numeric" autocomplete="one-time-code" maxlength="11" placeholder="${escapeHtml(tr.pairingPlaceholder)}" required>
             </div>
             <div class="field">
-              <label>${tr.deviceName}</label>
+              <label for="pair-name">${icon('monitor', 13)} ${escapeHtml(tr.deviceName)}</label>
               <input type="text" id="pair-name" value="${escapeHtml(savedName)}" placeholder="${escapeHtml(tr.deviceNamePlaceholder)}" required>
             </div>
-            <button type="submit" class="btn primary" style="width:100%">${tr.connectBtn}</button>
+            <button type="submit" class="btn cta" style="width:100%">
+              ${icon('shield', 16)} ${escapeHtml(tr.connectBtn)}
+            </button>
           </form>
-          <div id="pair-wait" style="margin-top:12px;color:var(--accent-2);font-size:13px"></div>
+          <div id="pair-wait"></div>
         </div>
       </div>
     </main>
   `;
+
+  (document.getElementById('gate-theme') as HTMLButtonElement).onclick = () => {
+    toggleQuickTheme();
+    renderAuthGate(errorMsg);
+  };
 
   (document.getElementById('gate-lang') as HTMLSelectElement).onchange = (e) => {
     lang = (e.target as HTMLSelectElement).value as Lang;
@@ -96,11 +144,19 @@ function renderAuthGate(errorMsg = '') {
     renderAuthGate(errorMsg);
   };
 
+  const codeInput = document.getElementById('pair-code') as HTMLInputElement;
+  codeInput.addEventListener('input', () => {
+    const formatted = formatPairingInput(codeInput.value);
+    if (codeInput.value !== formatted) {
+      codeInput.value = formatted;
+    }
+  });
+
   const form = document.getElementById('pair-form') as HTMLFormElement;
   const waitEl = document.getElementById('pair-wait') as HTMLElement;
   form.onsubmit = async (e) => {
     e.preventDefault();
-    const code = (document.getElementById('pair-code') as HTMLInputElement).value;
+    const code = codeInput.value;
     const name = (document.getElementById('pair-name') as HTMLInputElement).value.trim() || 'Viewer';
     localStorage.setItem('link_device_name', name);
 
@@ -109,9 +165,10 @@ function renderAuthGate(errorMsg = '') {
       if (res.status === 'approved' && res.token) {
         setSavedToken(res.token);
         hostInfo = res.host || (await fetchHostInfo());
+        showToast(`${tr.connectedTo}: ${hostInfo.name}`, 'success');
         renderShell();
       } else if (res.status === 'pending' && res.request_id) {
-        waitEl.textContent = tr.waitingApproval;
+        waitEl.innerHTML = `<div class="waiting-pill"><span class="waiting-spinner"></span><span>${escapeHtml(tr.waitingApproval)}</span></div>`;
         pollLoop(res.request_id);
       }
     } catch (err) {
@@ -128,6 +185,7 @@ async function pollLoop(requestId: string) {
       if (st.status === 'approved' && st.token) {
         setSavedToken(st.token);
         hostInfo = st.host || (await fetchHostInfo());
+        showToast(`${t(lang).connectedTo}: ${hostInfo.name}`, 'success');
         renderShell();
         return;
       }
@@ -141,22 +199,31 @@ async function pollLoop(requestId: string) {
 function renderShell() {
   if (!hostInfo) return;
   const tr = t(lang);
+  const isDark = getEffectiveTheme() === 'dark';
 
   app.innerHTML = `
     <header class="topbar">
       <div class="brand">
         <img src="./icon.svg" alt="">
-        <span>${escapeHtml(hostInfo.name)}</span>
+        <div class="topbar-host-pill" title="${escapeHtml(hostInfo.name)}">
+          <span class="live-dot"></span>
+          <span>${escapeHtml(hostInfo.name)}</span>
+        </div>
       </div>
-      <nav class="nav-tabs">
-        <button class="tab-btn ${activeTab === 'remote' ? 'active' : ''}" data-tab="remote">${tr.tabRemote}</button>
-        <button class="tab-btn ${activeTab === 'files' ? 'active' : ''}" data-tab="files">${tr.tabFiles}</button>
-        <button class="tab-btn ${activeTab === 'video' ? 'active' : ''}" data-tab="video">${tr.tabVideo}</button>
-        <button class="tab-btn ${activeTab === 'devices' ? 'active' : ''}" data-tab="devices">${tr.tabDevices}</button>
-        <button class="tab-btn ${activeTab === 'settings' ? 'active' : ''}" data-tab="settings">${tr.tabSettings}</button>
+      <nav class="nav-tabs" role="tablist">
+        <button class="tab-btn ${activeTab === 'remote' ? 'active' : ''}" data-tab="remote">${icon('monitor', 15)}<span>${escapeHtml(tr.tabRemote)}</span></button>
+        <button class="tab-btn ${activeTab === 'files' ? 'active' : ''}" data-tab="files">${icon('folder', 15)}<span>${escapeHtml(tr.tabFiles)}</span></button>
+        <button class="tab-btn ${activeTab === 'video' ? 'active' : ''}" data-tab="video">${icon('video', 15)}<span>${escapeHtml(tr.tabVideo)}</span></button>
+        <button class="tab-btn ${activeTab === 'devices' ? 'active' : ''}" data-tab="devices">${icon('users', 15)}<span>${escapeHtml(tr.tabDevices)}</span></button>
+        <button class="tab-btn ${activeTab === 'settings' ? 'active' : ''}" data-tab="settings">${icon('settings', 15)}<span>${escapeHtml(tr.tabSettings)}</span></button>
       </nav>
       <div class="topbar-actions">
-        <button class="btn sm danger" id="logout-btn">${tr.disconnect}</button>
+        <button type="button" class="btn sm icon-btn ghost" id="shell-theme" title="${escapeHtml(tr.theme)}" aria-label="${escapeHtml(tr.theme)}">
+          ${icon(isDark ? 'sun' : 'moon', 16)}
+        </button>
+        <button type="button" class="btn sm icon-btn danger" id="logout-btn" title="${escapeHtml(tr.disconnect)}" aria-label="${escapeHtml(tr.disconnect)}">
+          ${icon('power', 15)}
+        </button>
       </div>
     </header>
     <main id="tab-root" class="main-content ${activeTab === 'remote' ? 'remote-full' : ''}"></main>
@@ -168,6 +235,14 @@ function renderShell() {
       renderShell();
     };
   });
+
+  (document.getElementById('shell-theme') as HTMLButtonElement).onclick = () => {
+    toggleQuickTheme();
+    const themeBtn = document.getElementById('shell-theme');
+    if (themeBtn) {
+      themeBtn.innerHTML = icon(getEffectiveTheme() === 'dark' ? 'sun' : 'moon', 16);
+    }
+  };
 
   (document.getElementById('logout-btn') as HTMLButtonElement).onclick = () => {
     setSavedToken(null);
@@ -204,10 +279,6 @@ function renderShell() {
       },
     );
   }
-}
-
-function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] || c));
 }
 
 bootstrap();

@@ -7,6 +7,7 @@ import {
   TransportMode,
 } from '../api';
 import { Lang, t } from '../i18n';
+import { icon } from '../icons';
 import { InputController, InputMode } from '../input';
 import { openTextDialog } from '../modal';
 import {
@@ -15,6 +16,7 @@ import {
   SessionStateInfo,
   StreamStats,
 } from '../rtc';
+import { showToast } from '../toast';
 
 export interface RemoteViewHandle {
   dispose: () => void;
@@ -48,6 +50,28 @@ function resolvePreferredDisplay(displays: DisplayInfo[], currentId?: string): s
   return primary?.id ?? displays[0]?.id ?? '';
 }
 
+function buildSparklineSvg(values: number[], color: string, maxFloor = 10): string {
+  const w = 116;
+  const h = 30;
+  if (values.length < 2) {
+    return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><line x1="0" y1="${h - 4}" x2="${w}" y2="${h - 4}" stroke="rgba(255,255,255,0.12)" stroke-width="1.5" stroke-dasharray="3 3"/></svg>`;
+  }
+  const maxVal = Math.max(maxFloor, ...values);
+  const step = w / Math.max(1, values.length - 1);
+  const pts = values
+    .map((v, i) => {
+      const x = (i * step).toFixed(1);
+      const y = (h - 3 - (Math.max(0, v) / maxVal) * (h - 6)).toFixed(1);
+      return `${x},${y}`;
+    })
+    .join(' ');
+  const areaPts = `0,${h} ${pts} ${w},${h}`;
+  return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+    <polygon points="${areaPts}" fill="${color}" fill-opacity="0.16"/>
+    <polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>`;
+}
+
 export function mountRemoteView(
   container: HTMLElement,
   host: HostInfo,
@@ -63,6 +87,7 @@ export function mountRemoteView(
   let audioOn = false;
   let modalOpen = false;
   let diagOpen = false;
+  let mapOpen = false;
   let drawerOpen = false;
   let isFullscreen = false;
   let hudVisible = false;
@@ -74,6 +99,9 @@ export function mountRemoteView(
   let selectedDisplayId = resolvePreferredDisplay(currentDisplays);
   let lastStats: StreamStats | null = null;
   let lastSessionState: SessionStateInfo | null = null;
+  let prevRole: string | null = null;
+  const fpsHistory: number[] = [];
+  const rttHistory: number[] = [];
   const suppressedKeyUpCodes = new Set<string>();
 
   const savedQuality = localStorage.getItem('link_default_quality') || 'auto';
@@ -83,8 +111,16 @@ export function mountRemoteView(
   const renderDisplayOptions = (displays: DisplayInfo[], activeId: string) =>
     displays
       .map(
-        (d) =>
-          `<option value="${escapeHtml(d.id)}" ${d.id === activeId ? 'selected' : ''}>${escapeHtml(d.name)} (${d.width}x${d.height})${d.primary ? ' ★' : ''}</option>`,
+        (d, idx) =>
+          `<option value="${escapeHtml(d.id)}" ${d.id === activeId ? 'selected' : ''}>${idx + 1}. ${escapeHtml(d.name)} (${d.width}x${d.height})${d.primary ? ' *' : ''}</option>`,
+      )
+      .join('');
+
+  const renderMonitorChipsHtml = (displays: DisplayInfo[], activeId: string) =>
+    displays
+      .map(
+        (d, idx) =>
+          `<button type="button" class="monitor-chip ${d.id === activeId ? 'active' : ''}" data-disp-chip="${escapeHtml(d.id)}" title="${escapeHtml(d.name)} (${d.width}x${d.height})">${idx + 1}</button>`,
       )
       .join('');
 
@@ -97,15 +133,17 @@ export function mountRemoteView(
           <span class="badge" id="rm-lock-badge" style="display:none"></span>
           <button type="button" class="btn sm" id="rm-ctrl-btn" style="display:none"></button>
           <div class="remote-head-spacer"></div>
-          <button type="button" class="btn sm mobile-only" id="rm-drawer-toggle" aria-expanded="false">${escapeHtml(tr.controlsBtn)} ▾</button>
-          <button type="button" class="btn sm mobile-only" id="rm-fs-mobile" title="${escapeHtml(tr.fullscreen)}">⛶</button>
+          <button type="button" class="btn sm mobile-only" id="rm-drawer-toggle" aria-expanded="false">${icon('sliders', 14)} ${escapeHtml(tr.controlsBtn)}</button>
+          <button type="button" class="btn sm icon-btn mobile-only" id="rm-fs-mobile" title="${escapeHtml(tr.fullscreen)}" aria-label="${escapeHtml(tr.fullscreen)}">${icon('maximize', 14)}</button>
         </div>
         <div class="remote-controls-group" id="rm-controls-group">
           <div class="remote-display-wrap">
+            <div class="monitor-chips desktop-only" id="rm-disp-chips">${renderMonitorChipsHtml(currentDisplays, selectedDisplayId)}</div>
+            <button type="button" class="btn sm icon-btn desktop-only" id="rm-disp-map-btn" title="${escapeHtml(tr.monitorMap)}" aria-label="${escapeHtml(tr.monitorMap)}">${icon('multi-monitor', 14)}</button>
             <select id="rm-display" aria-label="${escapeHtml(tr.displayLabel)}">
               ${renderDisplayOptions(currentDisplays, selectedDisplayId)}
             </select>
-            <button type="button" class="btn sm icon-btn" id="rm-refresh-disp" title="${escapeHtml(tr.refreshDisplays)}" aria-label="${escapeHtml(tr.refreshDisplays)}">↻</button>
+            <button type="button" class="btn sm icon-btn" id="rm-refresh-disp" title="${escapeHtml(tr.refreshDisplays)}" aria-label="${escapeHtml(tr.refreshDisplays)}">${icon('refresh', 14)}</button>
           </div>
           <select id="rm-transport" aria-label="Transport">
             <option value="auto">${escapeHtml(tr.transportAuto)}</option>
@@ -125,16 +163,17 @@ export function mountRemoteView(
             <option value="direct">${escapeHtml(tr.modeDirect)}</option>
             <option value="mouse">${escapeHtml(tr.modeMouse)}</option>
           </select>
-          <button type="button" class="btn sm" id="rm-ime">${escapeHtml(tr.imeToggle)}</button>
-          <button type="button" class="btn sm" id="rm-kb">${escapeHtml(tr.keyboardBtn)}</button>
-          <button type="button" class="btn sm" id="rm-clip">${escapeHtml(tr.clipboardBtn)}</button>
-          <button type="button" class="btn sm" id="rm-audio">${escapeHtml(tr.audioOff)}</button>
-          <button type="button" class="btn sm desktop-only" id="rm-fs" title="${escapeHtml(tr.fullscreen)} (F11)">${escapeHtml(tr.fullscreen)}</button>
-          <button type="button" class="btn sm primary" id="rm-reconnect">${escapeHtml(tr.reconnect)}</button>
+          <button type="button" class="btn sm" id="rm-ime">${icon('globe', 13)} ${escapeHtml(tr.imeToggle)}</button>
+          <button type="button" class="btn sm" id="rm-kb" title="${escapeHtml(tr.keyboardBtn)}">${icon('keyboard', 14)} ${escapeHtml(tr.keyboardBtn)}</button>
+          <button type="button" class="btn sm" id="rm-clip" title="${escapeHtml(tr.clipboardBtn)}">${icon('clipboard', 14)} ${escapeHtml(tr.clipboardBtn)}</button>
+          <button type="button" class="btn sm" id="rm-audio">${icon('volume-x', 14)} <span>${escapeHtml(tr.audioOff)}</span></button>
+          <button type="button" class="btn sm desktop-only" id="rm-fs" title="${escapeHtml(tr.fullscreen)} (F11)">${icon('maximize', 14)} <span>${escapeHtml(tr.fullscreen)}</span></button>
+          <button type="button" class="btn sm primary" id="rm-reconnect">${icon('refresh', 13)} ${escapeHtml(tr.reconnect)}</button>
         </div>
       </div>
 
       <div class="diag-popover" id="rm-diag-popover" style="display:none" role="dialog" aria-label="${escapeHtml(tr.diagnosticsTitle)}"></div>
+      <div class="monitor-map-popover" id="rm-map-popover" style="display:none" role="dialog" aria-label="${escapeHtml(tr.monitorMap)}"></div>
 
       <button type="button" class="hud-grabber" id="rm-hud-grabber" aria-label="Show HUD">
         <span class="hud-grabber-bar"></span>
@@ -143,6 +182,8 @@ export function mountRemoteView(
       <div class="remote-hud" id="rm-hud" aria-hidden="true">
         <span class="badge warn" id="hud-status">${escapeHtml(tr.statusConnecting)}</span>
         <button type="button" class="badge badge-btn" id="hud-stats">-- fps</button>
+        <div class="monitor-chips" id="hud-disp-chips">${renderMonitorChipsHtml(currentDisplays, selectedDisplayId)}</div>
+        <button type="button" class="btn sm icon-btn" id="hud-disp-map-btn" title="${escapeHtml(tr.monitorMap)}" aria-label="${escapeHtml(tr.monitorMap)}">${icon('multi-monitor', 14)}</button>
         <select id="hud-display" aria-label="${escapeHtml(tr.displayLabel)}">
           ${renderDisplayOptions(currentDisplays, selectedDisplayId)}
         </select>
@@ -161,10 +202,10 @@ export function mountRemoteView(
         </select>
         <span class="badge" id="hud-lock-badge" style="display:none"></span>
         <button type="button" class="btn sm" id="hud-ctrl-btn" style="display:none"></button>
-        <button type="button" class="btn sm" id="hud-clip">${escapeHtml(tr.clipboardBtn)}</button>
-        <button type="button" class="btn sm" id="hud-audio">${escapeHtml(tr.audioOff)}</button>
-        <button type="button" class="btn sm" id="hud-pin">${escapeHtml(tr.pinHud)}</button>
-        <button type="button" class="btn sm primary" id="hud-exit-fs">${escapeHtml(tr.exitFullscreen)}</button>
+        <button type="button" class="btn sm icon-btn" id="hud-clip" title="${escapeHtml(tr.clipboardBtn)}" aria-label="${escapeHtml(tr.clipboardBtn)}">${icon('clipboard', 14)}</button>
+        <button type="button" class="btn sm" id="hud-audio">${icon('volume-x', 14)} <span>${escapeHtml(tr.audioOff)}</span></button>
+        <button type="button" class="btn sm icon-btn" id="hud-pin" title="${escapeHtml(tr.pinHud)}" aria-label="${escapeHtml(tr.pinHud)}">${icon('pin', 14)}</button>
+        <button type="button" class="btn sm primary" id="hud-exit-fs">${icon('minimize', 14)} ${escapeHtml(tr.exitFullscreen)}</button>
       </div>
 
       <div class="remote-stage" id="rm-stage">
@@ -193,7 +234,12 @@ export function mountRemoteView(
   const drawerToggleBtn = container.querySelector('#rm-drawer-toggle') as HTMLButtonElement;
   const shortcutBarEl = container.querySelector('#rm-shortcuts') as HTMLElement;
   const diagPopoverEl = container.querySelector('#rm-diag-popover') as HTMLElement;
+  const mapPopoverEl = container.querySelector('#rm-map-popover') as HTMLElement;
 
+  const dispChipsEl = container.querySelector('#rm-disp-chips') as HTMLElement;
+  const hudDispChipsEl = container.querySelector('#hud-disp-chips') as HTMLElement;
+  const dispMapBtn = container.querySelector('#rm-disp-map-btn') as HTMLButtonElement;
+  const hudDispMapBtn = container.querySelector('#hud-disp-map-btn') as HTMLButtonElement;
   const displaySel = container.querySelector('#rm-display') as HTMLSelectElement;
   const refreshDispBtn = container.querySelector('#rm-refresh-disp') as HTMLButtonElement;
   const transportSel = container.querySelector('#rm-transport') as HTMLSelectElement;
@@ -238,6 +284,80 @@ export function mountRemoteView(
     }
   });
 
+  const renderMonitorMap = () => {
+    if (!mapOpen) {
+      mapPopoverEl.style.display = 'none';
+      return;
+    }
+    mapPopoverEl.style.display = 'block';
+    const displays = currentDisplays;
+    if (displays.length === 0) {
+      mapPopoverEl.innerHTML = `<div class="row" style="justify-content:space-between"><strong>${escapeHtml(tr.monitorMap)}</strong><button type="button" class="btn sm icon-btn" id="map-close">${icon('x', 14)}</button></div>`;
+      (mapPopoverEl.querySelector('#map-close') as HTMLButtonElement).onclick = () => {
+        mapOpen = false;
+        renderMonitorMap();
+      };
+      return;
+    }
+
+    const minX = Math.min(...displays.map((d) => d.x));
+    const minY = Math.min(...displays.map((d) => d.y));
+    const maxX = Math.max(...displays.map((d) => d.x + d.width));
+    const maxY = Math.max(...displays.map((d) => d.y + d.height));
+    const totalW = Math.max(1, maxX - minX);
+    const totalH = Math.max(1, maxY - minY);
+
+    const nodesHtml = displays
+      .map((d, idx) => {
+        const leftPct = 6 + ((d.x - minX) / totalW) * 88;
+        const topPct = 10 + ((d.y - minY) / totalH) * 80;
+        const widthPct = Math.max(16, (d.width / totalW) * 86);
+        const heightPct = Math.max(24, (d.height / totalH) * 76);
+        return `
+          <button type="button" class="monitor-map-node ${d.id === selectedDisplayId ? 'active' : ''}" data-map-disp="${escapeHtml(d.id)}" style="left:${leftPct.toFixed(1)}%;top:${topPct.toFixed(1)}%;width:${widthPct.toFixed(1)}%;height:${heightPct.toFixed(1)}%">
+            <span>${idx + 1}${d.primary ? ' ★' : ''}</span>
+            <small>${d.width}×${d.height}</small>
+          </button>
+        `;
+      })
+      .join('');
+
+    mapPopoverEl.innerHTML = `
+      <div class="row" style="justify-content:space-between">
+        <strong style="font-size:13px;display:inline-flex;align-items:center;gap:6px">${icon('multi-monitor', 15)} ${escapeHtml(tr.monitorMap)}</strong>
+        <button type="button" class="btn sm icon-btn" id="map-close" aria-label="${escapeHtml(tr.close)}">${icon('x', 14)}</button>
+      </div>
+      <div class="monitor-map-canvas">${nodesHtml}</div>
+    `;
+    (mapPopoverEl.querySelector('#map-close') as HTMLButtonElement).onclick = () => {
+      mapOpen = false;
+      renderMonitorMap();
+    };
+    mapPopoverEl.querySelectorAll<HTMLButtonElement>('[data-map-disp]').forEach((btn) => {
+      btn.onclick = () => {
+        const id = btn.dataset.mapDisp || '';
+        if (id) onDisplayChange(id);
+        mapOpen = false;
+        renderMonitorMap();
+      };
+    });
+  };
+
+  const syncMonitorChips = () => {
+    const html = renderMonitorChipsHtml(currentDisplays, selectedDisplayId);
+    dispChipsEl.innerHTML = html;
+    hudDispChipsEl.innerHTML = html;
+    [dispChipsEl, hudDispChipsEl].forEach((wrap) => {
+      wrap.querySelectorAll<HTMLButtonElement>('[data-disp-chip]').forEach((btn) => {
+        btn.onclick = () => {
+          const id = btn.dataset.dispChip || '';
+          if (id) onDisplayChange(id);
+        };
+      });
+    });
+    if (mapOpen) renderMonitorMap();
+  };
+
   const renderDiagnostics = () => {
     if (!diagOpen) {
       diagPopoverEl.style.display = 'none';
@@ -261,10 +381,23 @@ export function mountRemoteView(
         ? '-'
         : `${escapeHtml(encoderLabel)} (${isHw ? 'HW' : 'SW'})`;
 
+    const curFps = st ? `${Math.round(st.fps)} fps` : '--';
+    const curRtt = st?.rtt_ms != null ? `${st.rtt_ms} ms` : '--';
+
     diagPopoverEl.innerHTML = `
-      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
         <strong style="font-size:13px">${escapeHtml(tr.diagnosticsTitle)}</strong>
-        <button type="button" class="btn sm" id="diag-close">${escapeHtml(tr.close)}</button>
+        <button type="button" class="btn sm icon-btn" id="diag-close" aria-label="${escapeHtml(tr.close)}">${icon('x', 14)}</button>
+      </div>
+      <div class="sparkline-row">
+        <div class="sparkline-box">
+          <div class="sparkline-head"><span>${escapeHtml(tr.fpsHistory)}</span><strong>${curFps}</strong></div>
+          ${buildSparklineSvg(fpsHistory, '#38bdf8', 60)}
+        </div>
+        <div class="sparkline-box">
+          <div class="sparkline-head"><span>${escapeHtml(tr.rttHistory)}</span><strong>${curRtt}</strong></div>
+          ${buildSparklineSvg(rttHistory, '#a855f7', 50)}
+        </div>
       </div>
       <div class="diag-grid">
         <span>${escapeHtml(tr.diagTransport)}</span><strong>${escapeHtml(st?.transport || client.getActiveTransportLabel())}</strong>
@@ -297,6 +430,14 @@ export function mountRemoteView(
       return;
     }
 
+    if (prevRole !== null && prevRole !== state.role) {
+      showToast(
+        `${tr.roleUpdated}: ${state.role === 'view_only' ? tr.roleViewOnly : tr.roleController}`,
+        'info',
+      );
+    }
+    prevRole = state.role;
+
     const isViewOnly = state.role === 'view_only';
     const hasLock =
       state.policy !== 'single_lock' || state.lock_holder === state.session_id;
@@ -305,27 +446,33 @@ export function mountRemoteView(
 
     let badgeText = tr.roleController;
     let badgeClass = 'badge ok';
+    let badgeIcon = icon('unlock', 12);
     if (isViewOnly) {
       badgeText = tr.roleViewOnly;
       badgeClass = 'badge warn';
+      badgeIcon = icon('lock', 12);
     } else if (state.policy === 'single_lock') {
       if (hasLock) {
         badgeText = tr.inputLockYou;
         badgeClass = 'badge ok';
+        badgeIcon = icon('unlock', 12);
       } else {
         badgeText = tr.inputLockOther;
         badgeClass = 'badge warn';
+        badgeIcon = icon('lock', 12);
       }
     } else if (state.policy === 'host_priority') {
       badgeText = tr.inputHostPriority;
       badgeClass = 'badge';
+      badgeIcon = icon('shield', 12);
     }
 
+    const badgeHtml = `${badgeIcon} ${escapeHtml(badgeText)}`;
     lockBadgeEl.className = badgeClass;
-    lockBadgeEl.textContent = badgeText;
+    lockBadgeEl.innerHTML = badgeHtml;
     lockBadgeEl.style.display = 'inline-flex';
     hudLockBadgeEl.className = badgeClass;
-    hudLockBadgeEl.textContent = badgeText;
+    hudLockBadgeEl.innerHTML = badgeHtml;
     hudLockBadgeEl.style.display = 'inline-flex';
 
     const showCtrlBtn = !isViewOnly && state.policy === 'single_lock';
@@ -356,6 +503,7 @@ export function mountRemoteView(
       displaySel.value = nextId;
       hudDisplaySel.value = nextId;
     }
+    syncMonitorChips();
 
     inputCtrl.setDisplayId(nextId || undefined);
     client.setInitialDisplay(nextId || undefined);
@@ -388,6 +536,12 @@ export function mountRemoteView(
     },
     onStats: (stats: StreamStats) => {
       lastStats = stats;
+      fpsHistory.push(stats.fps);
+      if (fpsHistory.length > 40) fpsHistory.shift();
+      if (stats.rtt_ms != null) {
+        rttHistory.push(stats.rtt_ms);
+        if (rttHistory.length > 40) rttHistory.shift();
+      }
       const rtt = stats.rtt_ms !== undefined && stats.rtt_ms !== null ? ` · ${stats.rtt_ms}ms` : '';
       const text = `${stats.width}×${stats.height} · ${Math.round(stats.fps)} fps · ${stats.bitrate_kbps} kbps${rtt}`;
       statsEl.textContent = text;
@@ -398,6 +552,7 @@ export function mountRemoteView(
       const ta = modalHost.querySelector('#clip-text') as HTMLTextAreaElement | null;
       if (ta) ta.value = text;
       navigator.clipboard?.writeText(text).catch(() => {});
+      showToast(tr.clipboardSynced, 'success');
     },
     onDisplays: (displays) => {
       applyDisplaysList(displays, true);
@@ -409,6 +564,7 @@ export function mountRemoteView(
         displaySel.value = sel.id;
         hudDisplaySel.value = sel.id;
       }
+      syncMonitorChips();
       inputCtrl.setDisplayId(sel.id);
       client.setInitialDisplay(sel.id);
     },
@@ -417,6 +573,7 @@ export function mountRemoteView(
         selectedDisplayId = state.active_display;
         displaySel.value = state.active_display;
         hudDisplaySel.value = state.active_display;
+        syncMonitorChips();
         inputCtrl.setDisplayId(state.active_display);
       }
       updateLockUi(state);
@@ -439,7 +596,7 @@ export function mountRemoteView(
     shortcutBarEl.innerHTML =
       shortcuts
         .map((sc) => `<button type="button" class="btn sm" data-sc="${escapeHtml(sc)}">${escapeHtml(sc)}</button>`)
-        .join('') + `<button type="button" class="btn sm" id="rm-add-sc">${escapeHtml(tr.shortcutAdd)}</button>`;
+        .join('') + `<button type="button" class="btn sm" id="rm-add-sc">${icon('plus', 13)} ${escapeHtml(tr.shortcutAdd.replace(/^\+\s*/, ''))}</button>`;
 
     shortcutBarEl.querySelectorAll<HTMLButtonElement>('[data-sc]').forEach((btn) => {
       btn.onclick = () => inputCtrl.sendShortcut(btn.dataset.sc || '');
@@ -470,12 +627,27 @@ export function mountRemoteView(
     selectedDisplayId = id;
     displaySel.value = id;
     hudDisplaySel.value = id;
+    syncMonitorChips();
     inputCtrl.setDisplayId(id);
     client.setInitialDisplay(id);
     client.sendControl({ type: 'select_display', id });
+    const disp = currentDisplays.find((d) => d.id === id);
+    showToast(`${tr.displaySwitched}: ${disp ? disp.name : id}`, 'info');
   };
   displaySel.onchange = () => onDisplayChange(displaySel.value);
   hudDisplaySel.onchange = () => onDisplayChange(hudDisplaySel.value);
+  syncMonitorChips();
+
+  const toggleMap = () => {
+    mapOpen = !mapOpen;
+    if (mapOpen) {
+      diagOpen = false;
+      renderDiagnostics();
+    }
+    renderMonitorMap();
+  };
+  dispMapBtn.onclick = toggleMap;
+  hudDispMapBtn.onclick = toggleMap;
 
   refreshDispBtn.onclick = async () => {
     refreshDispBtn.disabled = true;
@@ -522,6 +694,10 @@ export function mountRemoteView(
 
   const toggleDiag = () => {
     diagOpen = !diagOpen;
+    if (diagOpen) {
+      mapOpen = false;
+      renderMonitorMap();
+    }
     renderDiagnostics();
   };
   statsEl.onclick = toggleDiag;
@@ -532,7 +708,7 @@ export function mountRemoteView(
     controlsGroupEl.classList.toggle('is-open', drawerOpen);
     shortcutBarEl.classList.toggle('is-open', drawerOpen);
     drawerToggleBtn.setAttribute('aria-expanded', drawerOpen ? 'true' : 'false');
-    drawerToggleBtn.textContent = `${tr.controlsBtn} ${drawerOpen ? '▴' : '▾'}`;
+    drawerToggleBtn.classList.toggle('primary', drawerOpen);
   };
 
   (container.querySelector('#rm-ime') as HTMLButtonElement).onclick = () => {
@@ -554,16 +730,17 @@ export function mountRemoteView(
   const toggleAudio = () => {
     audioOn = !audioOn;
     const label = audioOn ? tr.audioOn : tr.audioOff;
-    audioBtn.textContent = label;
+    const html = `${icon(audioOn ? 'volume' : 'volume-x', 14)} <span>${escapeHtml(label)}</span>`;
+    audioBtn.innerHTML = html;
     audioBtn.classList.toggle('primary', audioOn);
-    hudAudioBtn.textContent = label;
+    hudAudioBtn.innerHTML = html;
     hudAudioBtn.classList.toggle('primary', audioOn);
     client.setAudio(audioOn);
   };
   audioBtn.onclick = toggleAudio;
   hudAudioBtn.onclick = toggleAudio;
 
-  // Fullscreen & Auto-Hide HUD Logic
+  // Fullscreen & Auto-Hide Dynamic Island HUD Logic
   const clearHudTimer = () => {
     if (hudHideTimer !== null) {
       window.clearTimeout(hudHideTimer);
@@ -576,7 +753,7 @@ export function mountRemoteView(
     hudEl.classList.toggle('is-visible', shouldShow);
     hudEl.setAttribute('aria-hidden', shouldShow ? 'false' : 'true');
     hudGrabberEl.style.display = isFullscreen && !shouldShow ? 'flex' : 'none';
-    hudPinBtn.textContent = hudPinned ? tr.unpinHud : tr.pinHud;
+    hudPinBtn.title = hudPinned ? tr.unpinHud : tr.pinHud;
     hudPinBtn.classList.toggle('primary', hudPinned);
   };
 
@@ -599,7 +776,7 @@ export function mountRemoteView(
   const setFullscreenState = (next: boolean) => {
     isFullscreen = next;
     shell.classList.toggle('is-fullscreen', next);
-    fsBtn.textContent = next ? tr.exitFullscreen : tr.fullscreen;
+    fsBtn.innerHTML = `${icon(next ? 'minimize' : 'maximize', 14)} <span>${escapeHtml(next ? tr.exitFullscreen : tr.fullscreen)}</span>`;
     if (next) {
       hudVisible = true;
       updateHudClasses();
@@ -650,7 +827,6 @@ export function mountRemoteView(
     } else if (active) {
       setFullscreenState(true);
     } else if (!active && isFullscreen) {
-      // Native fullscreen exited via browser Esc/UI
       setFullscreenState(false);
     }
   };
@@ -704,6 +880,7 @@ export function mountRemoteView(
 
   (container.querySelector('#rm-reconnect') as HTMLButtonElement).onclick = () => {
     inputCtrl.resetZoom();
+    showToast(tr.reconnecting, 'info');
     client.connect(transportSel.value as TransportMode, selectedDisplayId || undefined);
   };
 
@@ -711,17 +888,17 @@ export function mountRemoteView(
     modalOpen = true;
     modalHost.innerHTML = `
       <div class="modal-backdrop" role="presentation">
-        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="clip-title">
-          <div class="row" style="justify-content:space-between;margin-bottom:10px">
-            <strong id="clip-title">${escapeHtml(tr.clipboardTitle)}</strong>
-            <button type="button" class="btn sm" id="clip-close">${escapeHtml(tr.close)}</button>
+        <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="clip-title">
+          <div class="row" style="justify-content:space-between;margin-bottom:12px">
+            <strong id="clip-title" style="display:inline-flex;align-items:center;gap:6px">${icon('clipboard', 16)} ${escapeHtml(tr.clipboardTitle)}</strong>
+            <button type="button" class="btn sm icon-btn" id="clip-close" aria-label="${escapeHtml(tr.close)}">${icon('x', 15)}</button>
           </div>
           <div class="field">
             <textarea id="clip-text" rows="5" placeholder="${escapeHtml(tr.clipboardPlaceholder)}"></textarea>
           </div>
           <div class="row" style="justify-content:flex-end">
-            <button type="button" class="btn" id="clip-get">${escapeHtml(tr.clipboardFetch)}</button>
-            <button type="button" class="btn primary" id="clip-send">${escapeHtml(tr.clipboardSend)}</button>
+            <button type="button" class="btn" id="clip-get">${icon('download', 14)} ${escapeHtml(tr.clipboardFetch)}</button>
+            <button type="button" class="btn primary" id="clip-send">${icon('upload', 14)} ${escapeHtml(tr.clipboardSend)}</button>
           </div>
         </div>
       </div>
@@ -749,6 +926,7 @@ export function mountRemoteView(
       try {
         const res = await apiFetch<{ text: string }>('/api/remote/clipboard');
         ta.value = res.text;
+        showToast(tr.clipboardSynced, 'success');
       } catch {
         // DataChannel will update asynchronously
       }
@@ -759,6 +937,7 @@ export function mountRemoteView(
         method: 'POST',
         body: JSON.stringify({ text: ta.value }),
       }).catch(() => {});
+      showToast(tr.clipboardSynced, 'success');
       closeClip();
     };
     requestAnimationFrame(() => ta.focus());
