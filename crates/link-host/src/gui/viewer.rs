@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use link_protocol::{ControlMessage, FileListResponse, HostInfo, KeyModifiers, StreamStats};
 use serde_json::json;
 use tokio::sync::{mpsc, Notify};
-use tokio_tungstenite::{connect_async, tungstenite::Message as TMsg};
+use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::Message as TMsg};
 
 use crate::client_cli::{
     parse_api_json, poll_pair_status_once, submit_pair_request, try_ed25519_login,
@@ -176,7 +176,10 @@ pub fn connect_remote_session(
         set_phase(&phase, ViewerPhase::Connected(host_info), &ctx);
 
         let ws_url = to_ws_url(&base_url, &session_token);
-        let ws_stream = match connect_async(&ws_url).await {
+        let connector = ws_url
+            .starts_with("wss://")
+            .then(crate::tls::self_signed_ws_connector);
+        let ws_stream = match connect_async_tls_with_config(&ws_url, None, false, connector).await {
             Ok((ws, _)) => ws,
             Err(e) => {
                 set_phase(

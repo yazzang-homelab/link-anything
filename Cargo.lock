@@ -2606,7 +2606,7 @@ dependencies = [
 
 [[package]]
 name = "link-capture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-foundation 0.10.1",
  "core-graphics 0.24.0",
@@ -2627,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "link-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2651,6 +2651,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rust-embed",
+ "rustls",
  "serde",
  "serde_json",
  "subtle",
@@ -2669,7 +2670,7 @@ dependencies = [
 
 [[package]]
 name = "link-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2682,7 +2683,7 @@ dependencies = [
 
 [[package]]
 name = "link-relay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "futures-util",

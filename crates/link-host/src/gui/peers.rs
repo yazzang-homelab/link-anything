@@ -212,15 +212,17 @@ pub async fn discover_all_peers() -> Vec<DiscoveredPeer> {
         let probes = peers.iter().enumerate().filter_map(|(idx, p)| {
             if p.source == PeerSource::LanMdns || p.online_tailscale {
                 let cli = client.clone();
-                let url = format!("{}/api/health", p.url());
+                let addr = p.address.clone();
+                let port = p.port;
+                let primary_tls = p.tls;
                 Some(async move {
-                    if let Ok(resp) = cli.get(url).send().await {
-                        if resp.status().is_success() {
-                            if let Ok(health) = resp.json::<HealthResp>().await {
-                                if health.status == "ok" {
-                                    return Some((idx, health.version));
-                                }
-                            }
+                    let primary_scheme = if primary_tls { "https" } else { "http" };
+                    if let Some(ver) = probe_peer_health(&cli, primary_scheme, &addr, port).await {
+                        return Some((idx, primary_tls, ver));
+                    }
+                    if !primary_tls {
+                        if let Some(ver) = probe_peer_health(&cli, "https", &addr, port).await {
+                            return Some((idx, true, ver));
                         }
                     }
                     None
@@ -231,8 +233,9 @@ pub async fn discover_all_peers() -> Vec<DiscoveredPeer> {
         });
 
         for hit in join_all(probes).await.into_iter().flatten() {
-            let (idx, ver) = hit;
+            let (idx, used_tls, ver) = hit;
             if let Some(peer) = peers.get_mut(idx) {
+                peer.tls = used_tls;
                 peer.host_running = true;
                 if ver.is_some() {
                     peer.host_version = ver;
@@ -248,6 +251,21 @@ pub async fn discover_all_peers() -> Vec<DiscoveredPeer> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     peers
+}
+
+async fn probe_peer_health(
+    client: &reqwest::Client,
+    scheme: &str,
+    addr: &str,
+    port: u16,
+) -> Option<Option<String>> {
+    let url = format!("{scheme}://{addr}:{port}/api/health");
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let health = resp.json::<HealthResp>().await.ok()?;
+    (health.status == "ok").then_some(health.version)
 }
 
 #[cfg(test)]
