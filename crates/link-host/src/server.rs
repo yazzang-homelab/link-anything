@@ -735,6 +735,38 @@ mod tests {
         );
         let bytes = range_res.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..], b"456789");
+
+        // Korean / non-ASCII filename download with &download=1 -> 200 OK attachment (never 500 JSON)
+        let ko_file = root.path().join("테스트_문서.txt");
+        std::fs::write(&ko_file, "안녕하세요 Link Anything".as_bytes()).unwrap();
+        let ko_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/files/download?path={}&download=1",
+                        url_encode_query(&ko_file.to_string_lossy())
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ko_res.status(), StatusCode::OK);
+        let cd = ko_res
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cd.starts_with("attachment; "), "unexpected CD: {cd}");
+        assert!(
+            cd.contains("filename*=UTF-8''"),
+            "missing RFC 5987 filename*: {cd}"
+        );
+        let ko_bytes = ko_res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&ko_bytes[..], "안녕하세요 Link Anything".as_bytes());
     }
 
     #[tokio::test]

@@ -66,7 +66,9 @@ export function mountVideoView(container: HTMLElement, host: HostInfo, lang: Lan
     const streamUrl = authQueryUrl(
       `/api/video/stream?path=${encodeURIComponent(item.path)}${transmux ? '&transmux=1' : ''}`,
     );
-    const dlUrl = authQueryUrl(`/api/files/download?path=${encodeURIComponent(item.path)}`);
+    const dlUrl = authQueryUrl(
+      `/api/files/download?path=${encodeURIComponent(item.path)}&download=1`,
+    );
 
     playerWrap.style.display = 'block';
     playerWrap.innerHTML = `
@@ -111,7 +113,7 @@ export function mountVideoView(container: HTMLElement, host: HostInfo, lang: Lan
           </select>
           <button type="button" class="btn sm" id="v-pip">${icon('pip', 14)} ${escapeHtml(tr.videoPip)}</button>
           ${!item.native_playable && !transmux && item.transmux_available ? `<button type="button" class="btn sm primary" id="v-transmux">${icon('play', 13)} ${escapeHtml(tr.videoTransmuxTry)}</button>` : ''}
-          <a class="btn sm" href="${dlUrl}" download="${escapeHtml(item.name)}" style="text-decoration:none">${icon('download', 13)} ${escapeHtml(tr.download)}</a>
+          <a class="btn sm" href="${escapeHtml(dlUrl)}" download="${escapeHtml(item.name)}" style="text-decoration:none">${icon('download', 13)} ${escapeHtml(tr.download)}</a>
         </div>
         ${!item.native_playable ? `<p style="font-size:12px;color:var(--muted);margin:10px 0 0">${escapeHtml(tr.videoTransmuxNote)}</p>` : ''}
       </div>

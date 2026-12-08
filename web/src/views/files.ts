@@ -130,16 +130,40 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
     mkdirBtn.style.display = res.writable ? 'inline-flex' : 'none';
     uploadLbl.style.display = res.writable ? 'inline-flex' : 'none';
 
-    const segs = res.path.split('/').filter(Boolean);
+    const matchedRoot = roots
+      .filter((r) => res.path.startsWith(r))
+      .sort((a, b) => b.length - a.length)[0];
+    const sep = (matchedRoot || res.path).includes('\\') ? '\\' : '/';
+    const crumbs: Array<{ label: string; path: string }> = [];
+    if (matchedRoot) {
+      crumbs.push({ label: matchedRoot, path: matchedRoot });
+      const rest = res.path.slice(matchedRoot.length).replace(/^[/\\]+/, '');
+      let acc = matchedRoot;
+      for (const seg of rest.split(/[/\\]+/).filter(Boolean)) {
+        if (!acc.endsWith('/') && !acc.endsWith('\\')) acc += sep;
+        acc += seg;
+        crumbs.push({ label: seg, path: acc });
+      }
+    } else {
+      const segs = res.path.split(/[/\\]+/).filter(Boolean);
+      crumbs.push({ label: sep, path: sep });
+      let acc = '';
+      for (const seg of segs) {
+        acc = acc ? `${acc}${sep}${seg}` : sep === '/' ? `/${seg}` : seg;
+        crumbs.push({ label: seg, path: acc });
+      }
+    }
     crumbsEl.innerHTML =
       (res.parent
         ? `<button type="button" class="btn sm icon-btn" data-nav="${escapeHtml(res.parent)}" title="Up">${icon('arrow-up', 14)}</button>`
         : '') +
-      `<button type="button" class="btn sm" data-nav="/">/</button>` +
-      segs
-        .map((seg, i) => {
-          const p = '/' + segs.slice(0, i + 1).join('/');
-          return `<span style="color:var(--muted);display:inline-flex">${icon('chevron-right', 14)}</span><button type="button" class="btn sm" data-nav="${escapeHtml(p)}">${escapeHtml(seg)}</button>`;
+      crumbs
+        .map((c, idx) => {
+          const chevron =
+            idx === 0
+              ? ''
+              : `<span style="color:var(--muted);display:inline-flex">${icon('chevron-right', 14)}</span>`;
+          return `${chevron}<button type="button" class="btn sm" data-nav="${escapeHtml(c.path)}">${escapeHtml(c.label)}</button>`;
         })
         .join('');
 
@@ -155,7 +179,9 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
     tbodyEl.innerHTML = res.entries
       .map((entry) => {
         const canPreview = !entry.is_dir && (entry.is_image || entry.is_pdf || entry.is_text);
-        const dlUrl = authQueryUrl(`/api/files/download?path=${encodeURIComponent(entry.path)}`);
+        const dlUrl = authQueryUrl(
+          `/api/files/download?path=${encodeURIComponent(entry.path)}&download=1`,
+        );
         return `
           <tr>
             <td class="file-name-cell">
@@ -168,7 +194,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
             <td>
               <div class="row file-row-actions">
                 ${canPreview ? `<button type="button" class="btn sm" data-preview="${escapeHtml(entry.path)}">${icon('search', 13)} ${escapeHtml(tr.preview)}</button>` : ''}
-                ${!entry.is_dir ? `<a class="btn sm" href="${dlUrl}" download="${escapeHtml(entry.name)}" style="text-decoration:none">${icon('download', 13)} ${escapeHtml(tr.download)}</a>` : ''}
+                ${!entry.is_dir ? `<a class="btn sm" href="${escapeHtml(dlUrl)}" download="${escapeHtml(entry.name)}" style="text-decoration:none">${icon('download', 13)} ${escapeHtml(tr.download)}</a>` : ''}
                 ${res.writable ? `<button type="button" class="btn sm icon-btn" data-rename="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}" title="${escapeHtml(tr.rename)}" aria-label="${escapeHtml(tr.rename)}">${icon('edit', 13)}</button><button type="button" class="btn sm icon-btn danger" data-del="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}" title="${escapeHtml(tr.delete)}" aria-label="${escapeHtml(tr.delete)}">${icon('trash', 13)}</button>` : ''}
               </div>
             </td>
@@ -238,12 +264,15 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
   };
 
   const openPreview = async (entry: FileEntry) => {
-    const dlUrl = authQueryUrl(`/api/files/download?path=${encodeURIComponent(entry.path)}`);
-    let body = `<p><a class="btn primary" href="${dlUrl}" download="${escapeHtml(entry.name)}" style="text-decoration:none">${icon('download', 14)} ${escapeHtml(tr.download)}</a></p>`;
+    const inlineUrl = authQueryUrl(`/api/files/download?path=${encodeURIComponent(entry.path)}`);
+    const dlUrl = authQueryUrl(
+      `/api/files/download?path=${encodeURIComponent(entry.path)}&download=1`,
+    );
+    let body = `<p><a class="btn primary" href="${escapeHtml(dlUrl)}" download="${escapeHtml(entry.name)}" style="text-decoration:none">${icon('download', 14)} ${escapeHtml(tr.download)}</a></p>`;
     if (entry.is_image) {
-      body = `<img class="preview-media" src="${dlUrl}" alt="${escapeHtml(entry.name)}">`;
+      body = `<img class="preview-media" src="${escapeHtml(inlineUrl)}" alt="${escapeHtml(entry.name)}">`;
     } else if (entry.is_pdf) {
-      body = `<iframe src="${dlUrl}" style="width:100%;height:70dvh;border:none;border-radius:8px"></iframe>`;
+      body = `<iframe src="${escapeHtml(inlineUrl)}" style="width:100%;height:70dvh;border:none;border-radius:8px"></iframe>`;
     } else if (entry.is_text) {
       const txt = await apiFetch<string>(`/api/files/download?path=${encodeURIComponent(entry.path)}`);
       body = `<pre class="preview-text">${escapeHtml(txt.slice(0, 64_000))}</pre>`;
@@ -255,7 +284,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
           <div class="row" style="justify-content:space-between;margin-bottom:14px">
             <strong id="f-prev-title" style="word-break:break-word;display:inline-flex;align-items:center;gap:8px">${renderFileIcon(entry)} ${escapeHtml(entry.name)}</strong>
             <div class="row" style="gap:6px">
-              <a class="btn sm" href="${dlUrl}" download="${escapeHtml(entry.name)}" style="text-decoration:none">${icon('download', 13)} ${escapeHtml(tr.download)}</a>
+              <a class="btn sm" href="${escapeHtml(dlUrl)}" download="${escapeHtml(entry.name)}" style="text-decoration:none">${icon('download', 13)} ${escapeHtml(tr.download)}</a>
               <button type="button" class="btn sm icon-btn" id="f-modal-close" aria-label="${escapeHtml(tr.close)}">${icon('x', 15)}</button>
             </div>
           </div>

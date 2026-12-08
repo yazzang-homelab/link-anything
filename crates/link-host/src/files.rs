@@ -171,6 +171,15 @@ pub async fn list_dir(
 pub struct PathQuery {
     pub path: String,
     pub size: Option<u32>,
+    #[serde(default)]
+    pub download: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentDispositionMode {
+    None,
+    Inline,
+    Attachment,
 }
 
 pub async fn download_file(
@@ -183,22 +192,27 @@ pub async fn download_file(
     if !path.is_file() {
         return Err(err(StatusCode::BAD_REQUEST, "Target is not a file"));
     }
-    serve_file_with_range(&path, &headers, true).await
+    let mode = if query.download.unwrap_or(0) != 0 {
+        ContentDispositionMode::Attachment
+    } else {
+        ContentDispositionMode::Inline
+    };
+    serve_file_with_range(&path, &headers, mode).await
 }
 
 pub async fn serve_file_with_range(
     path: &Path,
     headers: &HeaderMap,
-    as_attachment: bool,
+    disposition: ContentDispositionMode,
 ) -> Result<Response, ApiErr> {
     let meta = tokio::fs::metadata(path)
         .await
         .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
     let total = meta.len();
     let mime = guess_mime(path);
-    let filename = path
+    let raw_filename = path
         .file_name()
-        .map(|n| n.to_string_lossy().replace('"', "_"))
+        .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
 
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
@@ -235,11 +249,20 @@ pub async fn serve_file_with_range(
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, len.to_string());
 
-    if as_attachment {
-        resp = resp.header(
-            header::CONTENT_DISPOSITION,
-            format!("inline; filename=\"{filename}\""),
-        );
+    match disposition {
+        ContentDispositionMode::None => {}
+        ContentDispositionMode::Inline => {
+            resp = resp.header(
+                header::CONTENT_DISPOSITION,
+                build_content_disposition("inline", &raw_filename),
+            );
+        }
+        ContentDispositionMode::Attachment => {
+            resp = resp.header(
+                header::CONTENT_DISPOSITION,
+                build_content_disposition("attachment", &raw_filename),
+            );
+        }
     }
     if status == StatusCode::PARTIAL_CONTENT {
         resp = resp.header(
@@ -544,5 +567,94 @@ pub fn guess_mime(path: &Path) -> &'static str {
         "html" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+/// Builds an RFC 6266 / RFC 5987 ASCII-safe `Content-Disposition` header value
+/// so non-ASCII (e.g. Korean) or control characters in filenames never fail
+/// HTTP header validation.
+pub fn build_content_disposition(disposition: &str, raw_filename: &str) -> String {
+    let sanitized: String = raw_filename
+        .chars()
+        .map(|c| if c.is_control() || c == '\0' { '_' } else { c })
+        .collect();
+
+    let ascii_raw: String = sanitized
+        .chars()
+        .map(|c| {
+            if c.is_ascii()
+                && (0x20..=0x7E).contains(&(c as u32))
+                && c != '"'
+                && c != '\\'
+                && c != ';'
+            {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    let ascii_trimmed = ascii_raw.trim();
+    let stem_has_alnum = Path::new(ascii_trimmed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.chars().any(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or(false);
+    let ascii_fallback = if stem_has_alnum {
+        ascii_trimmed.to_string()
+    } else if let Some(ext) = Path::new(&sanitized)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        format!("download.{ext}")
+    } else {
+        "download".to_string()
+    };
+
+    let mut utf8_encoded = String::with_capacity(sanitized.len() * 2);
+    for &b in sanitized.as_bytes() {
+        let is_attr_char = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if is_attr_char {
+            utf8_encoded.push(b as char);
+        } else {
+            utf8_encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+
+    format!("{disposition}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_encoded}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn content_disposition_handles_korean_unicode_quotes_and_newlines_as_valid_header() {
+        let cases = [
+            ("attachment", "보고서 최종 (2026).pdf"),
+            ("inline", "weird\"name\nline.txt"),
+            ("attachment", "한글만"),
+            ("attachment", "normal-file_1.zip"),
+        ];
+        for (disp, name) in cases {
+            let hdr = build_content_disposition(disp, name);
+            assert!(
+                HeaderValue::from_str(&hdr).is_ok(),
+                "invalid HeaderValue for {name:?}: {hdr}"
+            );
+            assert!(hdr.starts_with(&format!("{disp}; filename=\"")));
+            assert!(hdr.contains("filename*=UTF-8''"));
+        }
+
+        let ko_pdf = build_content_disposition("attachment", "보고서.pdf");
+        assert!(ko_pdf.contains("filename=\"download.pdf\""));
+        assert!(ko_pdf.contains("filename*=UTF-8''%EB%B3%B4%EA%B3%A0%EC%84%9C.pdf"));
     }
 }

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use tokio::process::Command;
 use tokio_util::io::ReaderStream;
 
-use crate::files::{err, resolve_safe_path, serve_file_with_range, ApiErr};
+use crate::files::{err, resolve_safe_path, serve_file_with_range, ApiErr, ContentDispositionMode};
 use crate::server::AppState;
 
 const VIDEO_EXTS: &[&str] = &["mp4", "mov", "mkv", "webm", "avi", "m4v"];
@@ -182,7 +182,7 @@ pub async fn stream_video(
         return stream_ffmpeg_transmux(&path).await;
     }
 
-    serve_file_with_range(&path, &headers, false).await
+    serve_file_with_range(&path, &headers, ContentDispositionMode::None).await
 }
 
 async fn stream_ffmpeg_transmux(path: &Path) -> Result<Response, ApiErr> {
