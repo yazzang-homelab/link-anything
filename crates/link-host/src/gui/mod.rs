@@ -2714,10 +2714,18 @@ fn build_breadcrumbs(roots: &[String], current_path: &str) -> Vec<(String, Strin
         return crumbs;
     }
 
-    let mut acc = PathBuf::from(root);
+    let sep = if root.contains('\\') || current_path.contains('\\') {
+        '\\'
+    } else {
+        '/'
+    };
+    let mut acc = root.clone();
     for seg in rest.split(['/', '\\']).filter(|s| !s.is_empty()) {
-        acc.push(seg);
-        crumbs.push((seg.to_string(), acc.to_string_lossy().into_owned()));
+        if !acc.ends_with(['/', '\\']) {
+            acc.push(sep);
+        }
+        acc.push_str(seg);
+        crumbs.push((seg.to_string(), acc.clone()));
     }
     crumbs
 }
@@ -2973,6 +2981,17 @@ mod tests {
                 ("/srv/share".to_string(), "/srv/share".to_string()),
                 ("projects".to_string(), "/srv/share/projects".to_string()),
                 ("alpha".to_string(), "/srv/share/projects/alpha".to_string()),
+            ]
+        );
+
+        let win_roots = vec![r"C:\Users\demo".to_string()];
+        let win_crumbs = build_breadcrumbs(&win_roots, r"C:\Users\demo\Docs\sub");
+        assert_eq!(
+            win_crumbs,
+            vec![
+                (r"C:\Users\demo".to_string(), r"C:\Users\demo".to_string()),
+                ("Docs".to_string(), r"C:\Users\demo\Docs".to_string()),
+                ("sub".to_string(), r"C:\Users\demo\Docs\sub".to_string()),
             ]
         );
     }
