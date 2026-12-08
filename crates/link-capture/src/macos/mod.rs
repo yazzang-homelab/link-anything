@@ -145,6 +145,12 @@ impl MacOsInputInjector {
     }
 }
 
+impl Default for MacOsInputInjector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InputInjector for MacOsInputInjector {
     fn inject(&mut self, event: &InputEvent) -> Result<(), CaptureError> {
         let src = Self::event_source()?;

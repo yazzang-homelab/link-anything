@@ -418,6 +418,18 @@ mod tests {
     use tokio_tungstenite::{connect_async, tungstenite::Message as TMsg};
     use tower::ServiceExt;
 
+    fn url_encode_query(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
     fn test_state() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
         let cfg_dir = tempfile::tempdir().expect("cfg tempdir");
         let root_dir = tempfile::tempdir().expect("root tempdir");
@@ -600,13 +612,14 @@ mod tests {
         let token = pair_test_token(&app, &code).await;
 
         // Path traversal attempt -> 403
+        let trav_raw = format!("{}/../secret.txt", root.path().display());
         let trav = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri(format!(
-                        "/api/files/download?path={}/../secret.txt",
-                        root.path().display()
+                        "/api/files/download?path={}",
+                        url_encode_query(&trav_raw)
                     ))
                     .header("authorization", format!("Bearer {token}"))
                     .body(Body::empty())
@@ -624,7 +637,10 @@ mod tests {
                 .clone()
                 .oneshot(
                     Request::builder()
-                        .uri(format!("/api/files/download?path={}", link_path.display()))
+                        .uri(format!(
+                            "/api/files/download?path={}",
+                            url_encode_query(&link_path.to_string_lossy())
+                        ))
                         .header("authorization", format!("Bearer {token}"))
                         .body(Body::empty())
                         .unwrap(),
@@ -641,7 +657,7 @@ mod tests {
                 Request::builder()
                     .uri(format!(
                         "/api/files/download?path={}",
-                        sample_file.display()
+                        url_encode_query(&sample_file.to_string_lossy())
                     ))
                     .header("authorization", format!("Bearer {token}"))
                     .header("range", "bytes=4-9")
@@ -698,7 +714,10 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/api/video/subtitle?path={}", srt.display()))
+                    .uri(format!(
+                        "/api/video/subtitle?path={}",
+                        url_encode_query(&srt.to_string_lossy())
+                    ))
                     .header("authorization", format!("Bearer {token}"))
                     .body(Body::empty())
                     .unwrap(),
@@ -745,7 +764,10 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/api/video/resume?path={}", mp4.display()))
+                    .uri(format!(
+                        "/api/video/resume?path={}",
+                        url_encode_query(&mp4.to_string_lossy())
+                    ))
                     .header("authorization", format!("Bearer {token}"))
                     .body(Body::empty())
                     .unwrap(),

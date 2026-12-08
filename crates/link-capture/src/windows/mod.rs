@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use link_protocol::{DisplayInfo, InputEvent, MouseBtn, OsKind};
-use windows_sys::Win32::Foundation::{BOOL, HGLOBAL, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
@@ -89,7 +89,7 @@ fn enumerate_monitors() -> Vec<DisplayInfo> {
     let mut list = Vec::new();
     unsafe {
         EnumDisplayMonitors(
-            0,
+            null_mut(),
             std::ptr::null(),
             Some(enum_monitor_cb),
             (&mut list as *mut Vec<DisplayInfo>) as LPARAM,
@@ -136,8 +136,8 @@ impl ScreenCapturer for WindowsCapturer {
         let mut buf = vec![0u8; (disp.width * disp.height * 4) as usize];
 
         unsafe {
-            let hdc_screen = GetDC(0);
-            if hdc_screen == 0 {
+            let hdc_screen = GetDC(null_mut());
+            if hdc_screen.is_null() {
                 return Err(CaptureError::Unavailable("GetDC(0) failed".into()));
             }
             let hdc_mem = CreateCompatibleDC(hdc_screen);
@@ -168,7 +168,7 @@ impl ScreenCapturer for WindowsCapturer {
             SelectObject(hdc_mem, old);
             DeleteObject(hbmp);
             DeleteDC(hdc_mem);
-            ReleaseDC(0, hdc_screen);
+            ReleaseDC(null_mut(), hdc_screen);
         }
 
         let timestamp_ms = SystemTime::now()
@@ -210,6 +210,12 @@ impl WindowsInputInjector {
                 size_of::<INPUT>() as i32,
             );
         }
+    }
+}
+
+impl Default for WindowsInputInjector {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -425,20 +431,20 @@ const CF_UNICODETEXT_ID: u32 = 13;
 impl ClipboardProvider for WindowsClipboard {
     fn get_text(&self) -> Result<String, CaptureError> {
         unsafe {
-            if OpenClipboard(0 as HWND) == 0 {
+            if OpenClipboard(null_mut()) == 0 {
                 return Ok(String::new());
             }
             let handle = GetClipboardData(CF_UNICODETEXT_ID);
             let mut result = String::new();
-            if handle != 0 {
-                let ptr = GlobalLock(handle as HGLOBAL) as *const u16;
+            if !handle.is_null() {
+                let ptr = GlobalLock(handle) as *const u16;
                 if !ptr.is_null() {
                     let mut len = 0usize;
                     while *ptr.add(len) != 0 && len < 1_048_576 {
                         len += 1;
                     }
                     result = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
-                    GlobalUnlock(handle as HGLOBAL);
+                    GlobalUnlock(handle);
                 }
             }
             CloseClipboard();
@@ -451,12 +457,12 @@ impl ClipboardProvider for WindowsClipboard {
         utf16.push(0);
         let bytes_len = utf16.len() * 2;
         unsafe {
-            if OpenClipboard(0 as HWND) == 0 {
+            if OpenClipboard(null_mut()) == 0 {
                 return Err(CaptureError::Unavailable("OpenClipboard failed".into()));
             }
             EmptyClipboard();
             let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes_len);
-            if hmem != 0 {
+            if !hmem.is_null() {
                 let ptr = GlobalLock(hmem);
                 if !ptr.is_null() {
                     copy_nonoverlapping(utf16.as_ptr().cast::<u8>(), ptr.cast::<u8>(), bytes_len);

@@ -11,6 +11,7 @@ pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
 
@@ -270,6 +271,7 @@ pub fn detect_capabilities(
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn command_exists(name: &str) -> bool {
     Command::new("which")
         .arg(name)
