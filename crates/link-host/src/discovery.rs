@@ -1,0 +1,151 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use link_protocol::{DiscoveredHost, OsKind};
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+
+const SERVICE_TYPE: &str = "_link-anything._tcp.local.";
+
+pub struct MdnsAdvertiser {
+    daemon: ServiceDaemon,
+    fullname: String,
+}
+
+impl MdnsAdvertiser {
+    pub fn start(host_id: &str, name: &str, port: u16, tls: bool, version: &str) -> Option<Self> {
+        let daemon = ServiceDaemon::new().ok()?;
+        let os = match OsKind::current_host() {
+            OsKind::Linux => "linux",
+            OsKind::MacOs => "macos",
+            OsKind::Windows => "windows",
+            _ => "other",
+        };
+        let tls_str = if tls { "1" } else { "0" };
+        let short_id: String = host_id.chars().take(12).collect();
+        let instance_name = format!("{}-{}", sanitize_label(name), short_id);
+        let host_label = format!("{}.local.", sanitize_label(name));
+
+        let props = [
+            ("host_id", host_id),
+            ("name", name),
+            ("os", os),
+            ("tls", tls_str),
+            ("version", version),
+        ];
+
+        let info = ServiceInfo::new(
+            SERVICE_TYPE,
+            &instance_name,
+            &host_label,
+            "",
+            port,
+            &props[..],
+        )
+        .ok()?
+        .enable_addr_auto();
+
+        let fullname = info.get_fullname().to_string();
+        if let Err(e) = daemon.register(info) {
+            tracing::warn!("mDNS registration failed: {e}");
+            let _ = daemon.shutdown();
+            return None;
+        }
+        tracing::debug!(service = %fullname, port, "mDNS advertisement started");
+        Some(Self { daemon, fullname })
+    }
+}
+
+impl Drop for MdnsAdvertiser {
+    fn drop(&mut self) {
+        let _ = self.daemon.unregister(&self.fullname);
+        let _ = self.daemon.shutdown();
+    }
+}
+
+/// Discovers `link-anything` hosts on the local network via mDNS.
+pub fn discover_lan_hosts(timeout_ms: u64) -> Vec<DiscoveredHost> {
+    let Ok(daemon) = ServiceDaemon::new() else {
+        return Vec::new();
+    };
+    let Ok(rx) = daemon.browse(SERVICE_TYPE) else {
+        let _ = daemon.shutdown();
+        return Vec::new();
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(150, 5000));
+    let mut found: HashMap<String, DiscoveredHost> = HashMap::new();
+
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(ServiceEvent::ServiceResolved(info)) => {
+                let host_id = info
+                    .get_property_val_str("host_id")
+                    .unwrap_or(info.get_fullname())
+                    .to_string();
+                let name = info
+                    .get_property_val_str("name")
+                    .unwrap_or(info.get_hostname())
+                    .to_string();
+                let os = match info.get_property_val_str("os").unwrap_or("other") {
+                    "linux" => OsKind::Linux,
+                    "macos" => OsKind::MacOs,
+                    "windows" => OsKind::Windows,
+                    _ => OsKind::Other,
+                };
+                let tls = info.get_property_val_str("tls") == Some("1");
+                let version = info
+                    .get_property_val_str("version")
+                    .unwrap_or("0.1.0")
+                    .to_string();
+
+                let mut addrs: Vec<String> = info
+                    .get_addresses()
+                    .iter()
+                    .filter(|ip| !ip.is_loopback())
+                    .map(|ip| ip.to_string())
+                    .collect();
+                addrs.sort();
+
+                if !addrs.is_empty() {
+                    found.insert(
+                        host_id.clone(),
+                        DiscoveredHost {
+                            host_id,
+                            name,
+                            os,
+                            addresses: addrs,
+                            port: info.get_port(),
+                            tls,
+                            version,
+                        },
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+
+    let _ = daemon.shutdown();
+    found.into_values().collect()
+}
+
+fn sanitize_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(24)
+        .collect();
+    if cleaned.is_empty() {
+        "link-host".to_string()
+    } else {
+        cleaned
+    }
+}

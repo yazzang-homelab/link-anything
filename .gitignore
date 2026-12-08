@@ -1,0 +1,29 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Web build artifacts (note: web/dist IS committed so cargo build works without Node/Bun)
+/web/node_modules/
+/web/.vite/
+
+# Local config, secrets, certificates, and logs
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+*.log
+identity.json
+trusted_devices.json
+config.toml
+resume.json
+favorites.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

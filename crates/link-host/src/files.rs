@@ -1,0 +1,548 @@
+use std::fs;
+use std::io::SeekFrom;
+use std::path::{Component, Path, PathBuf};
+
+use axum::body::Body;
+use axum::extract::{Multipart, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::Json;
+use chrono::{DateTime, Utc};
+use image::ImageReader;
+use link_protocol::{FavoriteEntry, FileEntry, FileListResponse};
+use serde::Deserialize;
+use serde_json::json;
+use tokio_util::io::ReaderStream;
+
+use crate::server::AppState;
+
+pub type ApiErr = (StatusCode, Json<serde_json::Value>);
+
+pub fn err(status: StatusCode, msg: impl Into<String>) -> ApiErr {
+    (status, Json(json!({ "error": msg.into() })))
+}
+
+/// Validates and canonicalizes a requested path strictly inside one of `roots`.
+pub fn resolve_safe_path(roots: &[PathBuf], raw_path: &str) -> Result<PathBuf, ApiErr> {
+    if raw_path.is_empty() || raw_path.contains('\0') {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid path"));
+    }
+    let req = Path::new(raw_path);
+    if req.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(err(StatusCode::FORBIDDEN, "Path traversal denied"));
+    }
+
+    let canon = fs::canonicalize(req).map_err(|_| err(StatusCode::NOT_FOUND, "Path not found"))?;
+    for root in roots {
+        if let Ok(canon_root) = fs::canonicalize(root) {
+            if canon.starts_with(&canon_root) {
+                return Ok(canon);
+            }
+        }
+    }
+    Err(err(StatusCode::FORBIDDEN, "Path outside shared roots"))
+}
+
+/// Validates a new child entry inside an existing canonicalized directory inside `roots`.
+pub fn resolve_safe_new_child(
+    roots: &[PathBuf],
+    dir_raw: &str,
+    child_name: &str,
+) -> Result<PathBuf, ApiErr> {
+    if child_name.is_empty()
+        || child_name == "."
+        || child_name == ".."
+        || child_name.contains('/')
+        || child_name.contains('\\')
+        || child_name.contains('\0')
+    {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid file or folder name"));
+    }
+    let dir = resolve_safe_path(roots, dir_raw)?;
+    if !dir.is_dir() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Target parent is not a directory",
+        ));
+    }
+    Ok(dir.join(child_name))
+}
+
+fn ensure_files_allowed(state: &AppState) -> Result<(), ApiErr> {
+    if !state.store.permissions().allow_files {
+        return Err(err(StatusCode::FORBIDDEN, "File browsing disabled by host"));
+    }
+    Ok(())
+}
+
+fn ensure_write_allowed(state: &AppState) -> Result<(), ApiErr> {
+    ensure_files_allowed(state)?;
+    if !state.store.permissions().allow_file_write {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "File modification disabled by host",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn get_roots(State(state): State<AppState>) -> Result<Json<Vec<String>>, ApiErr> {
+    ensure_files_allowed(&state)?;
+    let roots = state
+        .store
+        .shared_roots()
+        .into_iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    Ok(Json(roots))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    pub path: Option<String>,
+    pub sort: Option<String>,
+    pub q: Option<String>,
+}
+
+pub async fn list_dir(
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<FileListResponse>, ApiErr> {
+    ensure_files_allowed(&state)?;
+    let roots = state.store.shared_roots();
+    let req_path = match query.path.filter(|s| !s.is_empty()) {
+        Some(p) => p,
+        None => roots
+            .first()
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "No shared roots"))?
+            .to_string_lossy()
+            .into_owned(),
+    };
+
+    let dir = resolve_safe_path(&roots, &req_path)?;
+    if !dir.is_dir() {
+        return Err(err(StatusCode::BAD_REQUEST, "Not a directory"));
+    }
+
+    let filter_q = query.q.unwrap_or_default().trim().to_ascii_lowercase();
+    let mut entries = Vec::new();
+    let read_dir =
+        fs::read_dir(&dir).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    for item in read_dir.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if !filter_q.is_empty() && !name.to_ascii_lowercase().contains(&filter_q) {
+            continue;
+        }
+        let Ok(meta) = item.metadata() else { continue };
+        let path = item.path();
+        entries.push(build_file_entry(&name, &path, &meta));
+    }
+
+    let sort_mode = query.sort.unwrap_or_else(|| "name".into());
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| match sort_mode.as_str() {
+                "size" => b.size.cmp(&a.size),
+                "mtime" => b.modified_ts.cmp(&a.modified_ts),
+                _ => a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase()),
+            })
+    });
+
+    let parent = dir.parent().and_then(|p| {
+        let p_str = p.to_string_lossy().into_owned();
+        resolve_safe_path(&roots, &p_str).ok().map(|_| p_str)
+    });
+
+    Ok(Json(FileListResponse {
+        path: dir.to_string_lossy().into_owned(),
+        parent,
+        entries,
+        writable: state.store.permissions().allow_file_write,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PathQuery {
+    pub path: String,
+    pub size: Option<u32>,
+}
+
+pub async fn download_file(
+    State(state): State<AppState>,
+    Query(query): Query<PathQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiErr> {
+    ensure_files_allowed(&state)?;
+    let path = resolve_safe_path(&state.store.shared_roots(), &query.path)?;
+    if !path.is_file() {
+        return Err(err(StatusCode::BAD_REQUEST, "Target is not a file"));
+    }
+    serve_file_with_range(&path, &headers, true).await
+}
+
+pub async fn serve_file_with_range(
+    path: &Path,
+    headers: &HeaderMap,
+    as_attachment: bool,
+) -> Result<Response, ApiErr> {
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let total = meta.len();
+    let mime = guess_mime(path);
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().replace('"', "_"))
+        .unwrap_or_else(|| "file".into());
+
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+
+    let (start, end, status) = if let Some(raw_range) = range_hdr {
+        if total == 0 {
+            return Err(err(StatusCode::RANGE_NOT_SATISFIABLE, "Empty file"));
+        }
+        let (s, e) = parse_single_range(raw_range, total)
+            .ok_or_else(|| err(StatusCode::RANGE_NOT_SATISFIABLE, "Invalid Range header"))?;
+        (s, e, StatusCode::PARTIAL_CONTENT)
+    } else {
+        (0, total.saturating_sub(1), StatusCode::OK)
+    };
+
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if start > 0 {
+        use tokio::io::AsyncSeekExt;
+        file.seek(SeekFrom::Start(start))
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+
+    let len = if total == 0 { 0 } else { end - start + 1 };
+    let limited = tokio::io::AsyncReadExt::take(file, len);
+    let stream = ReaderStream::new(limited);
+    let body = Body::from_stream(stream);
+
+    let mut resp = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len.to_string());
+
+    if as_attachment {
+        resp = resp.header(
+            header::CONTENT_DISPOSITION,
+            format!("inline; filename=\"{filename}\""),
+        );
+    }
+    if status == StatusCode::PARTIAL_CONTENT {
+        resp = resp.header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total}"),
+        );
+    }
+
+    resp.body(body)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+pub fn parse_single_range(hdr: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = hdr.strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (s_str, e_str) = first.split_once('-')?;
+    if s_str.is_empty() {
+        let suffix: u64 = e_str.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        Some((start, total - 1))
+    } else {
+        let start: u64 = s_str.parse().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end = if e_str.is_empty() {
+            total - 1
+        } else {
+            e_str.parse::<u64>().ok()?.min(total - 1)
+        };
+        if start <= end {
+            Some((start, end))
+        } else {
+            None
+        }
+    }
+}
+
+pub async fn thumbnail(
+    State(state): State<AppState>,
+    Query(query): Query<PathQuery>,
+) -> Result<Response, ApiErr> {
+    ensure_files_allowed(&state)?;
+    let path = resolve_safe_path(&state.store.shared_roots(), &query.path)?;
+    let max_edge = query.size.unwrap_or(256).clamp(64, 512);
+
+    let img_bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let reader = ImageReader::open(&path)?.with_guessed_format()?;
+        let img = reader.decode()?;
+        let thumb = img.thumbnail(max_edge, max_edge);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        thumb.write_to(&mut buf, image::ImageFormat::Jpeg)?;
+        Ok(buf.into_inner())
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::UNSUPPORTED_MEDIA_TYPE, e.to_string()))?;
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/jpeg")
+        .body(Body::from(img_bytes))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DirQuery {
+    pub dir: String,
+}
+
+pub async fn upload_files(
+    State(state): State<AppState>,
+    Query(query): Query<DirQuery>,
+    mut multipart: Multipart,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    ensure_write_allowed(&state)?;
+    let roots = state.store.shared_roots();
+    let mut saved = Vec::new();
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?
+    {
+        let raw_name = field
+            .file_name()
+            .map(str::to_string)
+            .unwrap_or_else(|| "upload.bin".to_string());
+        let safe_name = Path::new(&raw_name)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "upload.bin".to_string());
+        let dst = resolve_safe_new_child(&roots, &query.dir, &safe_name)?;
+        let data = field
+            .bytes()
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        tokio::fs::write(&dst, &data)
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        saved.push(dst.to_string_lossy().into_owned());
+    }
+
+    Ok(Json(json!({ "uploaded": saved })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MkdirBody {
+    pub dir: String,
+    pub name: String,
+}
+
+pub async fn mkdir(
+    State(state): State<AppState>,
+    Json(body): Json<MkdirBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    ensure_write_allowed(&state)?;
+    let dst = resolve_safe_new_child(&state.store.shared_roots(), &body.dir, &body.name)?;
+    tokio::fs::create_dir(&dst)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "created": dst.to_string_lossy() })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenameBody {
+    pub path: String,
+    pub new_name: String,
+}
+
+pub async fn rename_item(
+    State(state): State<AppState>,
+    Json(body): Json<RenameBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    ensure_write_allowed(&state)?;
+    let roots = state.store.shared_roots();
+    let src = resolve_safe_path(&roots, &body.path)?;
+    let parent = src
+        .parent()
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Cannot rename root"))?;
+    let dst = resolve_safe_new_child(&roots, &parent.to_string_lossy(), &body.new_name)?;
+    tokio::fs::rename(&src, &dst)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "path": dst.to_string_lossy() })))
+}
+
+pub async fn delete_item(
+    State(state): State<AppState>,
+    Query(query): Query<PathQuery>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    ensure_write_allowed(&state)?;
+    let target = resolve_safe_path(&state.store.shared_roots(), &query.path)?;
+    // Refuse deleting a configured root directory itself.
+    for root in state.store.shared_roots() {
+        if let Ok(cr) = fs::canonicalize(root) {
+            if cr == target {
+                return Err(err(StatusCode::FORBIDDEN, "Cannot delete shared root"));
+            }
+        }
+    }
+    if target.is_dir() {
+        tokio::fs::remove_dir_all(&target)
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    } else {
+        tokio::fs::remove_file(&target)
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
+    Ok(Json(json!({ "deleted": query.path })))
+}
+
+pub async fn get_favorites(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<FavoriteEntry>>, ApiErr> {
+    ensure_files_allowed(&state)?;
+    Ok(Json(
+        state.store.favorites.read().expect("fav lock").clone(),
+    ))
+}
+
+pub async fn add_favorite(
+    State(state): State<AppState>,
+    Json(body): Json<FavoriteEntry>,
+) -> Result<Json<Vec<FavoriteEntry>>, ApiErr> {
+    ensure_files_allowed(&state)?;
+    let canon = resolve_safe_path(&state.store.shared_roots(), &body.path)?;
+    let canon_str = canon.to_string_lossy().into_owned();
+    let updated = {
+        let mut favs = state.store.favorites.write().expect("fav lock");
+        if !favs.iter().any(|f| f.path == canon_str) {
+            favs.push(FavoriteEntry {
+                label: body.label,
+                path: canon_str,
+            });
+        }
+        favs.clone()
+    };
+    let _ = state.store.save_favorites();
+    Ok(Json(updated))
+}
+
+pub async fn remove_favorite(
+    State(state): State<AppState>,
+    Query(query): Query<PathQuery>,
+) -> Result<Json<Vec<FavoriteEntry>>, ApiErr> {
+    ensure_files_allowed(&state)?;
+    let updated = {
+        let mut favs = state.store.favorites.write().expect("fav lock");
+        favs.retain(|f| f.path != query.path);
+        favs.clone()
+    };
+    let _ = state.store.save_favorites();
+    Ok(Json(updated))
+}
+
+fn build_file_entry(name: &str, path: &Path, meta: &fs::Metadata) -> FileEntry {
+    let is_dir = meta.is_dir();
+    let modified_ts = meta.modified().ok().map(|t| {
+        let dt: DateTime<Utc> = t.into();
+        dt.timestamp()
+    });
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_image = !is_dir
+        && matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg"
+        );
+    let is_video =
+        !is_dir && matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v");
+    let is_pdf = !is_dir && ext == "pdf";
+    let is_text = !is_dir
+        && matches!(
+            ext.as_str(),
+            "txt"
+                | "md"
+                | "rs"
+                | "ts"
+                | "js"
+                | "json"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "py"
+                | "sh"
+                | "log"
+                | "csv"
+                | "html"
+                | "css"
+                | "xml"
+        );
+
+    FileEntry {
+        name: name.to_string(),
+        path: path.to_string_lossy().into_owned(),
+        is_dir,
+        size: if is_dir { 0 } else { meta.len() },
+        modified_ts,
+        mime: if is_dir {
+            "inode/directory".into()
+        } else {
+            guess_mime(path).into()
+        },
+        is_image,
+        is_video,
+        is_pdf,
+        is_text,
+    }
+}
+
+pub fn guess_mime(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "txt" | "md" | "log" | "rs" | "ts" | "js" | "toml" | "yaml" | "yml" | "py" | "sh" => {
+            "text/plain; charset=utf-8"
+        }
+        "json" => "application/json",
+        "html" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}

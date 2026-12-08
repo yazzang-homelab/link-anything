@@ -1,0 +1,19 @@
+[package]
+name = "link-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Shared wire protocol, Ed25519 identity/auth helpers, and subtitle converters for link-anything"
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

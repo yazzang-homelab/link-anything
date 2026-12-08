@@ -1,0 +1,17 @@
+{
+  "name": "Link Anything",
+  "short_name": "LinkAnything",
+  "description": "Cross-platform remote desktop, file explorer, and video streaming",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0b1020",
+  "theme_color": "#4f46e5",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
