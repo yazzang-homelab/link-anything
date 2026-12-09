@@ -4,7 +4,7 @@
     <string name="tagline">Remote desktop, files and video for every device you own. No cloud, no accounts.</string>
 
     <string name="connect_title">Connect to a host</string>
-    <string name="connect_hint">IP, host name or URL — e.g. 192.168.0.10:8484</string>
+    <string name="connect_hint">IP or URL — e.g. 192.168.0.10</string>
     <string name="connect_button">Connect</string>
     <string name="scan_qr">Scan QR code</string>
     <string name="connect_help">After connecting, pair with the 10-digit code shown on the host.</string>
