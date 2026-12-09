@@ -84,6 +84,7 @@ export class RemoteStreamClient {
   private closed = false;
   private connGen = 0;
   private rttTimer: number | null = null;
+  private rtcVideoWatchdog: number | null = null;
   private lastRttMs: number | undefined;
   private initialDisplayId: string | undefined;
   private webCodecsSupported = false;
@@ -261,6 +262,27 @@ export class RemoteStreamClient {
     const { sdp } = (await answerRes.json()) as { sdp: string };
     if (this.closed || gen !== this.connGen) return;
     await pc.setRemoteDescription({ type: 'answer', sdp });
+
+    // If WebRTC ICE stalls or no video frame renders within 3.5s in Auto mode, fall back cleanly to WS.
+    if (this.transport === 'auto') {
+      if (this.rtcVideoWatchdog !== null) window.clearTimeout(this.rtcVideoWatchdog);
+      const clearWatchdog = () => {
+        if (this.rtcVideoWatchdog !== null) {
+          window.clearTimeout(this.rtcVideoWatchdog);
+          this.rtcVideoWatchdog = null;
+        }
+      };
+      this.videoEl.addEventListener('loadeddata', clearWatchdog, { once: true });
+      this.videoEl.addEventListener('playing', clearWatchdog, { once: true });
+      this.rtcVideoWatchdog = window.setTimeout(() => {
+        this.rtcVideoWatchdog = null;
+        if (this.closed || gen !== this.connGen) return;
+        if (this.videoEl.videoWidth > 0) return;
+        this.cleanupWebRtc();
+        const fallbackMode: TransportMode = this.webCodecsSupported ? 'ws-h264' : 'ws-tile';
+        this.connectWs(fallbackMode, gen);
+      }, 3500);
+    }
   }
 
   private connectWs(preferredMode: TransportMode, gen: number): void {
@@ -822,6 +844,10 @@ export class RemoteStreamClient {
   }
 
   private cleanupWebRtc(): void {
+    if (this.rtcVideoWatchdog !== null) {
+      window.clearTimeout(this.rtcVideoWatchdog);
+      this.rtcVideoWatchdog = null;
+    }
     if (this.dc) {
       this.dc.close();
       this.dc = null;

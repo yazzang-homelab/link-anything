@@ -2640,10 +2640,12 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
     let mut resync_keyframe = false;
     let mut last_tile_seq: Option<u32> = None;
 
-    let mut video_sub: Option<EncoderSubscription> = {
-        let bucket = quality.lock().expect("qual lock").bucket_for(active_codec);
-        Some(hub.coord.subscribe(initial_display, active_codec, bucket))
-    };
+    let mut video_sub: Option<EncoderSubscription> = None;
+    let mut legacy_armed = true;
+    let legacy_fallback = tokio::time::sleep(Duration::from_millis(200));
+    tokio::pin!(legacy_fallback);
+    let mut last_kf_req = Instant::now() - Duration::from_secs(5);
+    const KF_REQ_COOLDOWN: Duration = Duration::from_millis(750);
 
     let audio_info = hub.subscribe_audio();
     let (audio_rate, audio_ch, mut audio_rx) = match audio_info {
@@ -2677,6 +2679,17 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
 
         tokio::select! {
             _ = abort_notify.notified() => break,
+            _ = &mut legacy_fallback, if legacy_armed => {
+                legacy_armed = false;
+                if !negotiated && video_enabled && video_sub.is_none() {
+                    let d = selected_display.lock().expect("disp lock").clone();
+                    let b = quality.lock().expect("qual lock").bucket_for(active_codec);
+                    let sub = hub.coord.subscribe(d, active_codec, b);
+                    sub.request_keyframe();
+                    last_kf_req = Instant::now();
+                    video_sub = Some(sub);
+                }
+            }
             ev_res = hub_events.recv() => {
                 if let Ok(HostHubEvent::DisplaysMigrated { displays, fallback }) = ev_res {
                     if !audio_only_conn {
@@ -2713,6 +2726,12 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                     Some(Ok(pkt)) => {
                         if resync_keyframe {
                             if !pkt.is_keyframe {
+                                if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
+                                    if let Some(sub) = &video_sub {
+                                        sub.request_keyframe();
+                                    }
+                                    last_kf_req = Instant::now();
+                                }
                                 continue;
                             }
                             resync_keyframe = false;
@@ -2731,8 +2750,11 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                 if !*full_frame_reset && last_tile_seq != Some(*base_seq) {
                                     resync_keyframe = true;
                                     dropped_frames = dropped_frames.saturating_add(1);
-                                    if let Some(sub) = &video_sub {
-                                        sub.request_keyframe();
+                                    if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
+                                        if let Some(sub) = &video_sub {
+                                            sub.request_keyframe();
+                                        }
+                                        last_kf_req = Instant::now();
                                     }
                                     None
                                 } else {
@@ -2762,8 +2784,11 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                 Err(mpsc::error::TrySendError::Full(_)) => {
                                     dropped_frames = dropped_frames.saturating_add(1);
                                     resync_keyframe = true;
-                                    if let Some(sub) = &video_sub {
-                                        sub.request_keyframe();
+                                    if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
+                                        if let Some(sub) = &video_sub {
+                                            sub.request_keyframe();
+                                        }
+                                        last_kf_req = Instant::now();
                                     }
                                 }
                                 Err(mpsc::error::TrySendError::Closed(_)) => break,
@@ -2773,8 +2798,11 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                     Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                         dropped_frames = dropped_frames.saturating_add(skipped);
                         resync_keyframe = true;
-                        if let Some(sub) = &video_sub {
-                            sub.request_keyframe();
+                        if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
+                            if let Some(sub) = &video_sub {
+                                sub.request_keyframe();
+                            }
+                            last_kf_req = Instant::now();
                         }
                     }
                     Some(Err(broadcast::error::RecvError::Closed)) => {
@@ -2869,6 +2897,7 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                     continue;
                                 }
                                 negotiated = true;
+                                legacy_armed = false;
                                 let has_hw_h264 = tokio::task::spawn_blocking(|| {
                                     probe_working_hw_encoder().is_some()
                                 })
@@ -2888,13 +2917,19 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                     os,
                                     transport_name,
                                 );
-                                if new_vid != video_enabled || new_codec != active_codec {
+                                if new_vid != video_enabled
+                                    || new_codec != active_codec
+                                    || (new_vid && video_sub.is_none())
+                                {
                                     video_enabled = new_vid;
                                     active_codec = new_codec;
                                     if video_enabled {
                                         let d = selected_display.lock().expect("disp lock").clone();
                                         let b = quality.lock().expect("qual lock").bucket_for(active_codec);
-                                        video_sub = Some(hub.coord.subscribe(d, active_codec, b));
+                                        let sub = hub.coord.subscribe(d, active_codec, b);
+                                        sub.request_keyframe();
+                                        last_kf_req = Instant::now();
+                                        video_sub = Some(sub);
                                         resync_keyframe = true;
                                         last_tile_seq = None;
                                     } else {
@@ -2916,6 +2951,7 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                     continue;
                                 }
                                 negotiated = true;
+                                legacy_armed = false;
                                 let has_hw_h264 = tokio::task::spawn_blocking(|| {
                                     probe_working_hw_encoder().is_some()
                                 })
@@ -2929,13 +2965,19 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                         has_hw_h264,
                                     );
                                 hub.update_session_transport(&session_id, transport_name, true);
-                                if new_vid != video_enabled || new_codec != active_codec {
+                                if new_vid != video_enabled
+                                    || new_codec != active_codec
+                                    || (new_vid && video_sub.is_none())
+                                {
                                     video_enabled = new_vid;
                                     active_codec = new_codec;
                                     if video_enabled {
                                         let d = selected_display.lock().expect("disp lock").clone();
                                         let b = quality.lock().expect("qual lock").bucket_for(active_codec);
-                                        video_sub = Some(hub.coord.subscribe(d, active_codec, b));
+                                        let sub = hub.coord.subscribe(d, active_codec, b);
+                                        sub.request_keyframe();
+                                        last_kf_req = Instant::now();
+                                        video_sub = Some(sub);
                                         resync_keyframe = true;
                                         last_tile_seq = None;
                                     } else {

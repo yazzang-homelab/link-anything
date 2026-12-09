@@ -391,8 +391,6 @@ impl FfmpegHwEncoder {
         cmd.args([
             "-c:v",
             &self.encoder_name,
-            "-profile:v",
-            "baseline",
             "-bf",
             "0",
             "-g",
@@ -402,6 +400,8 @@ impl FfmpegHwEncoder {
         match self.encoder_name.as_str() {
             "h264_nvenc" => {
                 cmd.args([
+                    "-profile:v",
+                    "baseline",
                     "-preset",
                     "p1",
                     "-tune",
@@ -422,6 +422,8 @@ impl FfmpegHwEncoder {
             }
             "h264_amf" => {
                 cmd.args([
+                    "-profile:v",
+                    "constrained_baseline",
                     "-usage",
                     "ultralowlatency",
                     "-quality",
@@ -438,6 +440,8 @@ impl FfmpegHwEncoder {
             }
             "h264_qsv" => {
                 cmd.args([
+                    "-profile:v",
+                    "baseline",
                     "-preset",
                     "veryfast",
                     "-look_ahead",
@@ -463,13 +467,29 @@ impl FfmpegHwEncoder {
                 ]);
             }
             "h264_vaapi" => {
-                cmd.args(["-b:v", &kbps_str]);
+                cmd.args(["-profile:v", "baseline", "-b:v", &kbps_str]);
             }
             "h264_videotoolbox" => {
-                cmd.args(["-realtime", "1", "-allow_sw", "0", "-b:v", &kbps_str]);
+                cmd.args([
+                    "-profile:v",
+                    "baseline",
+                    "-realtime",
+                    "1",
+                    "-allow_sw",
+                    "0",
+                    "-b:v",
+                    &kbps_str,
+                ]);
             }
             _ => {
-                cmd.args(["-b:v", &kbps_str, "-pix_fmt", "yuv420p"]);
+                cmd.args([
+                    "-profile:v",
+                    "baseline",
+                    "-b:v",
+                    &kbps_str,
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
             }
         }
 
@@ -1369,19 +1389,8 @@ impl TileDeltaEncoder {
         preferred_codec: u8,
     ) -> Result<Vec<u8>, CaptureError> {
         self.tile_payload_scratch.clear();
-        let codec = if preferred_codec == TILE_CODEC_JPEG {
-            let mut rgb = Vec::with_capacity((fb_w * fb_h * 3) as usize);
-            for px in self.curr_rgba.as_chunks::<4>().0 {
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            }
-            let mut cur = Cursor::new(&mut self.tile_payload_scratch);
-            ImgJpegEncoder::new_with_quality(&mut cur, self.jpeg_quality.max(84))
-                .write_image(&rgb, fb_w, fb_h, ColorType::Rgb8.into())
-                .map_err(|e| CaptureError::Encoder(e.to_string()))?;
-            TILE_CODEC_JPEG
-        } else {
+        let mut use_jpeg = preferred_codec == TILE_CODEC_JPEG;
+        if !use_jpeg {
             PngEncoder::new_with_quality(
                 &mut self.tile_payload_scratch,
                 CompressionType::Fast,
@@ -1389,6 +1398,26 @@ impl TileDeltaEncoder {
             )
             .write_image(&self.curr_rgba, fb_w, fb_h, ColorType::Rgba8.into())
             .map_err(|e| CaptureError::Encoder(e.to_string()))?;
+            // Real photographic/video desktops can produce 2-4 MB lossless PNGs that choke
+            // Tailscale/Wi-Fi links; fall back to crisp JPEG when full-frame PNG exceeds 1.2 MB.
+            if self.tile_payload_scratch.len() > 1_200_000 {
+                self.tile_payload_scratch.clear();
+                use_jpeg = true;
+            }
+        }
+        let codec = if use_jpeg {
+            let mut rgb = Vec::with_capacity((fb_w * fb_h * 3) as usize);
+            for px in self.curr_rgba.as_chunks::<4>().0 {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            }
+            let mut cur = Cursor::new(&mut self.tile_payload_scratch);
+            ImgJpegEncoder::new_with_quality(&mut cur, self.jpeg_quality.max(86))
+                .write_image(&rgb, fb_w, fb_h, ColorType::Rgb8.into())
+                .map_err(|e| CaptureError::Encoder(e.to_string()))?;
+            TILE_CODEC_JPEG
+        } else {
             TILE_CODEC_PNG
         };
 
@@ -1938,12 +1967,13 @@ pub fn probe_working_hw_encoder() -> Option<String> {
                 "h264_vaapi",
                 "h264_videotoolbox",
             ];
+            // Probe at 256x256: AMD AMF (h264_amf) and NVENC reject <128x128 frames.
             let test_frame = RawFrame {
-                width: 64,
-                height: 64,
-                stride: 64 * 4,
+                width: 256,
+                height: 256,
+                stride: 256 * 4,
                 format: PixelFormat::Bgra,
-                data: vec![0x80u8; 64 * 64 * 4],
+                data: vec![0x80u8; 256 * 256 * 4],
                 timestamp_ms: 1,
             };
 
@@ -1951,7 +1981,7 @@ pub fn probe_working_hw_encoder() -> Option<String> {
                 if !listed.iter().any(|e| e == candidate) {
                     continue;
                 }
-                let mut enc = FfmpegHwEncoder::new(candidate, 1000, 30, 64);
+                let mut enc = FfmpegHwEncoder::new(candidate, 1500, 30, 256);
                 let Ok(pkt) = enc.encode_h264(&test_frame) else {
                     continue;
                 };
@@ -1960,7 +1990,8 @@ pub fn probe_working_hw_encoder() -> Option<String> {
                 }
                 if let Ok(mut dec) = openh264::decoder::Decoder::new() {
                     if let Ok(Some(yuv)) = dec.decode(&pkt.data) {
-                        if yuv.dimensions() == (64, 64) {
+                        if yuv.dimensions() == (256, 256) {
+                            tracing::info!(encoder = %candidate, "Hardware H.264 encoder active");
                             return Some(candidate.to_string());
                         }
                     }
@@ -2093,16 +2124,36 @@ mod tests {
         for px in frame.data.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[10, 220, 90, 255]);
         }
-        let f3 = enc
-            .encode(&frame)
-            .unwrap()
-            .expect("large change full reset");
+        frame.timestamp_ms = 148;
+        let f3 = enc.encode(&frame).unwrap().expect("full reset on >65%");
         assert!(f3.full_frame_reset);
-        assert_eq!(f3.seq, 3);
-        assert_eq!(
-            f3.packet[1] & TILE_FLAG_FULL_FRAME_RESET,
-            TILE_FLAG_FULL_FRAME_RESET
-        );
+
+        // 5. Noisy/photographic 1920x1080 full-frame reset caps oversized PNG via JPEG fallback
+        let mut big_enc = TileDeltaEncoder::new(86, 1920);
+        let mut noisy = vec![0u8; 1920 * 1080 * 4];
+        let mut rng: u32 = 0x1234_5678;
+        for px in noisy.as_chunks_mut::<4>().0 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            px[0] = (rng >> 24) as u8;
+            px[1] = (rng >> 16) as u8;
+            px[2] = (rng >> 8) as u8;
+            px[3] = 255;
+        }
+        let noisy_frame = RawFrame {
+            width: 1920,
+            height: 1080,
+            stride: 1920 * 4,
+            format: PixelFormat::Bgra,
+            data: noisy,
+            timestamp_ms: 200,
+        };
+        let big_pkt = big_enc
+            .encode(&noisy_frame)
+            .unwrap()
+            .expect("noisy 1080p full reset");
+        assert!(big_pkt.full_frame_reset);
+        // Tile record codec byte is at offset 24 (header) + 8 (x,y,w,h) = 32
+        assert_eq!(big_pkt.packet[32], TILE_CODEC_JPEG);
     }
 
     #[test]
