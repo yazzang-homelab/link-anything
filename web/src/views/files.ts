@@ -48,7 +48,10 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
         <span>${escapeHtml(tr.dropFilesHere)}</span>
       </div>
       <div class="row files-header" style="justify-content:space-between;margin-bottom:14px">
-        <h2 class="card-title">${icon('folder', 18)} ${escapeHtml(tr.filesTitle)}</h2>
+        <div class="row" style="gap:8px;align-items:center">
+          <h2 class="card-title">${icon('folder', 18)} ${escapeHtml(tr.filesTitle)}</h2>
+          <span class="badge" id="f-write-badge" style="display:none"></span>
+        </div>
         <div class="row files-actions">
           <button type="button" class="btn sm" id="f-pin">${icon('star', 14)} ${escapeHtml(tr.pinFolder)}</button>
           <button type="button" class="btn sm" id="f-mkdir" style="display:none">${icon('plus', 14)} ${escapeHtml(tr.newFolderBtn)}</button>
@@ -76,13 +79,23 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
         </div>
         <div class="upload-bar-wrap"><div class="upload-bar-fill" id="f-upload-fill" style="width:0%"></div></div>
       </div>
+      <div class="files-selection-bar" id="f-sel-bar" style="display:none">
+        <span id="f-sel-count"></span>
+        <div class="row" style="gap:6px">
+          <button type="button" class="btn sm" id="f-batch-dl">${icon('download', 13)} ${escapeHtml(tr.batchDownload)}</button>
+          <button type="button" class="btn sm danger" id="f-batch-del" style="display:none">${icon('trash', 13)} ${escapeHtml(tr.batchDelete)}</button>
+        </div>
+      </div>
       <div class="file-table-wrap">
         <table class="file-table">
           <thead>
-            <tr><th>Name</th><th class="col-size">Size</th><th>Actions</th></tr>
+            <tr><th style="width:32px"><input type="checkbox" id="f-sel-all" aria-label="${escapeHtml(tr.selectAll)}"></th><th>Name</th><th class="col-size">Size</th><th>Actions</th></tr>
           </thead>
           <tbody id="f-tbody"></tbody>
         </table>
+      </div>
+      <div class="files-shortcut-bar">
+        <span>${escapeHtml(tr.shortcutHint)}</span>
       </div>
     </div>
     <div id="f-modal"></div>
@@ -103,6 +116,70 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
   const uploadPct = container.querySelector('#f-upload-pct') as HTMLElement;
   const uploadFill = container.querySelector('#f-upload-fill') as HTMLElement;
   const modalHost = container.querySelector('#f-modal') as HTMLElement;
+  const writeBadge = container.querySelector('#f-write-badge') as HTMLElement;
+  const selBar = container.querySelector('#f-sel-bar') as HTMLElement;
+  const selCountEl = container.querySelector('#f-sel-count') as HTMLElement;
+  const selAllChk = container.querySelector('#f-sel-all') as HTMLInputElement;
+  const batchDlBtn = container.querySelector('#f-batch-dl') as HTMLButtonElement;
+  const batchDelBtn = container.querySelector('#f-batch-del') as HTMLButtonElement;
+
+  let currentEntries: FileEntry[] = [];
+  let currentWritable = false;
+  const selectedPaths = new Set<string>();
+
+  const updateSelectionUi = () => {
+    const count = selectedPaths.size;
+    selBar.style.display = count > 0 ? 'flex' : 'none';
+    selCountEl.textContent = `${count} ${tr.selectedCount}`;
+    batchDelBtn.style.display = currentWritable && count > 0 ? 'inline-flex' : 'none';
+    selAllChk.checked = currentEntries.length > 0 && count === currentEntries.length;
+    tbodyEl.querySelectorAll<HTMLTableRowElement>('tr[data-path]').forEach((row) => {
+      const p = row.dataset.path || '';
+      const isSel = selectedPaths.has(p);
+      row.classList.toggle('selected', isSel);
+      const cb = row.querySelector<HTMLInputElement>('input[type="checkbox"]');
+      if (cb) cb.checked = isSel;
+    });
+  };
+
+  selAllChk.onchange = () => {
+    selectedPaths.clear();
+    if (selAllChk.checked) {
+      currentEntries.forEach((e) => selectedPaths.add(e.path));
+    }
+    updateSelectionUi();
+  };
+
+  batchDlBtn.onclick = () => {
+    const targets = currentEntries.filter((e) => !e.is_dir && selectedPaths.has(e.path));
+    targets.forEach((entry) => {
+      const a = document.createElement('a');
+      a.href = authQueryUrl(`/api/files/download?path=${encodeURIComponent(entry.path)}&download=1`);
+      a.download = entry.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    });
+  };
+
+  batchDelBtn.onclick = async () => {
+    const paths = Array.from(selectedPaths);
+    if (paths.length === 0) return;
+    const ok = await openConfirmDialog(modalHost, {
+      title: tr.deleteTitle,
+      message: `${tr.deleteConfirm} (${paths.length})`,
+      confirmLabel: tr.delete,
+      cancelLabel: tr.cancel,
+      danger: true,
+    });
+    if (!ok) return;
+    for (const p of paths) {
+      await apiFetch(`/api/files/item?path=${encodeURIComponent(p)}`, { method: 'DELETE' });
+    }
+    selectedPaths.clear();
+    showToast(tr.fileDeleted, 'warn');
+    loadDir(currentPath);
+  };
 
   const loadFavorites = async () => {
     favorites = await apiFetch<FavoriteEntry[]>('/api/files/favorites').catch(() => []);
@@ -129,6 +206,13 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
 
     mkdirBtn.style.display = res.writable ? 'inline-flex' : 'none';
     uploadLbl.style.display = res.writable ? 'inline-flex' : 'none';
+    currentEntries = res.entries;
+    currentWritable = res.writable;
+    selectedPaths.clear();
+    writeBadge.style.display = 'inline-flex';
+    writeBadge.className = res.writable ? 'badge ok' : 'badge warn';
+    writeBadge.textContent = res.writable ? tr.writableBadge : tr.readOnlyBadge;
+    updateSelectionUi();
 
     const matchedRoot = roots
       .filter((r) => res.path.startsWith(r))
@@ -172,7 +256,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
     });
 
     if (res.entries.length === 0) {
-      tbodyEl.innerHTML = `<tr><td colspan="3" style="color:var(--muted);padding:18px 8px;text-align:center">${escapeHtml(tr.emptyFolder)}</td></tr>`;
+      tbodyEl.innerHTML = `<tr><td colspan="4" style="color:var(--muted);padding:18px 8px;text-align:center">${escapeHtml(tr.emptyFolder)}</td></tr>`;
       return;
     }
 
@@ -183,7 +267,8 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
           `/api/files/download?path=${encodeURIComponent(entry.path)}&download=1`,
         );
         return `
-          <tr>
+          <tr class="file-row" data-path="${escapeHtml(entry.path)}">
+            <td><input type="checkbox" class="f-row-chk" data-chk="${escapeHtml(entry.path)}" aria-label="${escapeHtml(entry.name)}"></td>
             <td class="file-name-cell">
               <a href="#" class="file-link" data-open="${escapeHtml(entry.path)}" data-dir="${entry.is_dir ? '1' : '0'}">
                 ${renderFileIcon(entry)}
@@ -202,6 +287,15 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
         `;
       })
       .join('');
+
+    tbodyEl.querySelectorAll<HTMLInputElement>('.f-row-chk').forEach((chk) => {
+      chk.onchange = () => {
+        const p = chk.dataset.chk || '';
+        if (chk.checked) selectedPaths.add(p);
+        else selectedPaths.delete(p);
+        updateSelectionUi();
+      };
+    });
 
     tbodyEl.querySelectorAll<HTMLAnchorElement>('[data-open]').forEach((a) => {
       a.onclick = (e) => {

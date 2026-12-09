@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 350" width="1280" height="350" role="img" aria-label="DOS Dual-Pane File Commander">
+  <rect width="1280" height="350" rx="18" fill="#090b10" stroke="#1e293b" stroke-width="1.5"/>
+  <!-- Window top chrome -->
+  <rect x="0" y="0" width="1280" height="36" rx="18" fill="#131722"/>
+  <rect x="0" y="18" width="1280" height="18" fill="#131722"/>
+  <circle cx="22" cy="18" r="5.5" fill="#ef4444"/>
+  <circle cx="40" cy="18" r="5.5" fill="#f59e0b"/>
+  <circle cx="58" cy="18" r="5.5" fill="#22c55e"/>
+  <text x="640" y="22" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#94a3b8">Link Anything Studio · DOS Dual-Pane File Commander</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+    <!-- Left Pane: Local Host -->
+    <rect x="20" y="48" width="576" height="244" rx="12" fill="#0f1420" stroke="#38bdf8" stroke-width="2"/>
+    <text x="36" y="72" font-family="Inter, sans-serif" font-size="13.5" font-weight="700" fill="#f1f5f9">Local Host (Linux / macOS / Windows)</text>
+    <rect x="498" y="57" width="82" height="20" rx="10" fill="rgba(56,189,248,0.18)"/>
+    <text x="539" y="71" text-anchor="middle" font-size="10.5" font-weight="700" fill="#38bdf8">ACTIVE</text>
+    <text x="36" y="94" font-size="11.5" fill="#94a3b8">/home/user  ›  projects  ›  releases</text>
+    <rect x="32" y="104" width="552" height="22" rx="4" fill="#182032"/>
+    <text x="42" y="119" font-size="11" fill="#64748b">NAME</text>
+    <text x="572" y="119" text-anchor="end" font-size="11" fill="#64748b">SIZE</text>
+
+    <text x="42" y="144" font-size="12" fill="#38bdf8">↑  .. (Parent)</text>
+    <text x="572" y="144" text-anchor="end" font-size="11" fill="#64748b">&lt;UP&gt;</text>
+
+    <!-- Selected rows + marquee box -->
+    <rect x="32" y="152" width="552" height="24" rx="4" fill="rgba(99,102,241,0.28)" stroke="#38bdf8" stroke-width="1"/>
+    <text x="42" y="168" font-size="12" font-weight="700" fill="#fbbf24">✓  📁  studio-assets/</text>
+    <text x="572" y="168" text-anchor="end" font-size="11" fill="#94a3b8">&lt;DIR&gt;</text>
+
+    <rect x="32" y="180" width="552" height="24" rx="4" fill="rgba(99,102,241,0.28)"/>
+    <text x="42" y="196" font-size="12" font-weight="700" fill="#fbbf24">✓  📄  demo-4k-stream.mp4</text>
+    <text x="572" y="196" text-anchor="end" font-size="11" fill="#94a3b8">1.4 GB</text>
+
+    <text x="42" y="224" font-size="12" fill="#e2e8f0">   📄  architecture.pdf</text>
+    <text x="572" y="224" text-anchor="end" font-size="11" fill="#64748b">4.2 MB</text>
+
+    <text x="42" y="250" font-size="12" fill="#e2e8f0">   📄  checksums.txt</text>
+    <text x="572" y="250" text-anchor="end" font-size="11" fill="#64748b">1.8 KB</text>
+
+    <!-- Translucent Marquee Rubber-Band Selection Box -->
+    <rect x="190" y="148" width="230" height="62" rx="3" fill="rgba(56,189,248,0.14)" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="5 3"/>
+    <text x="36" y="280" font-size="11" fill="#fbbf24">4 items · 2 selected (1.4 GB)</text>
+
+    <!-- Center Transfer Gutter -->
+    <rect x="612" y="114" width="56" height="40" rx="8" fill="#6366f1"/>
+    <text x="640" y="140" text-anchor="middle" font-size="20" font-weight="800" fill="#ffffff">→</text>
+    <rect x="612" y="164" width="56" height="40" rx="8" fill="#0ea5e9"/>
+    <text x="640" y="190" text-anchor="middle" font-size="20" font-weight="800" fill="#ffffff">←</text>
+    <rect x="612" y="214" width="56" height="32" rx="8" fill="#182032" stroke="#334155"/>
+    <text x="640" y="235" text-anchor="middle" font-size="15" fill="#94a3b8">⇄</text>
+
+    <!-- Right Pane: Connected Remote Device -->
+    <rect x="684" y="48" width="576" height="244" rx="12" fill="#0f1420" stroke="#334155" stroke-width="1.5"/>
+    <text x="700" y="72" font-family="Inter, sans-serif" font-size="13.5" font-weight="700" fill="#f1f5f9">Remote Device · Workstation</text>
+    <rect x="1162" y="57" width="82" height="20" rx="10" fill="rgba(34,197,94,0.18)"/>
+    <text x="1203" y="71" text-anchor="middle" font-size="10.5" font-weight="700" fill="#22c55e">WRITABLE</text>
+    <text x="700" y="94" font-size="11.5" fill="#94a3b8">C:\  ›  Users  ›  studio  ›  Inbox</text>
+    <rect x="696" y="104" width="552" height="22" rx="4" fill="#182032"/>
+    <text x="706" y="119" font-size="11" fill="#64748b">NAME</text>
+    <text x="1236" y="119" text-anchor="end" font-size="11" fill="#64748b">SIZE</text>
+
+    <text x="706" y="144" font-size="12" fill="#38bdf8">↑  .. (Parent)</text>
+    <text x="1236" y="144" text-anchor="end" font-size="11" fill="#64748b">&lt;UP&gt;</text>
+
+    <text x="706" y="170" font-size="12" font-weight="700" fill="#38bdf8">   📁  Backups/</text>
+    <text x="1236" y="170" text-anchor="end" font-size="11" fill="#64748b">&lt;DIR&gt;</text>
+
+    <text x="706" y="196" font-size="12" fill="#e2e8f0">   📄  render-final.mkv</text>
+    <text x="1236" y="196" text-anchor="end" font-size="11" fill="#64748b">2.8 GB</text>
+
+    <text x="706" y="222" font-size="12" fill="#e2e8f0">   📄  notes.md</text>
+    <text x="1236" y="222" text-anchor="end" font-size="11" fill="#64748b">14.2 KB</text>
+
+    <!-- Streaming progress bar inside right pane -->
+    <rect x="696" y="246" width="552" height="10" rx="5" fill="#182032"/>
+    <rect x="696" y="246" width="380" height="10" rx="5" fill="#38bdf8"/>
+    <text x="700" y="280" font-size="11" fill="#38bdf8">Streaming Local → Remote · 68% · Zero RAM spike</text>
+
+    <!-- Bottom DOS Function-Key Bar -->
+    <rect x="20" y="302" width="1240" height="34" rx="8" fill="#131722" stroke="#1e293b"/>
+    <g transform="translate(32, 308)" font-size="11.5" font-weight="700">
+      <rect x="0" y="0" width="118" height="22" rx="5" fill="#1e293b"/><text x="59" y="15" text-anchor="middle" fill="#e2e8f0">Tab Switch</text>
+      <rect x="128" y="0" width="124" height="22" rx="5" fill="#1e293b"/><text x="190" y="15" text-anchor="middle" fill="#e2e8f0">Space Mark</text>
+      <rect x="262" y="0" width="118" height="22" rx="5" fill="#1e293b"/><text x="321" y="15" text-anchor="middle" fill="#e2e8f0">F2 Rename</text>
+      <rect x="390" y="0" width="144" height="22" rx="5" fill="#6366f1"/><text x="462" y="15" text-anchor="middle" fill="#ffffff">F5 Copy / Send</text>
+      <rect x="544" y="0" width="118" height="22" rx="5" fill="#1e293b"/><text x="603" y="15" text-anchor="middle" fill="#e2e8f0">F7 Mkdir</text>
+      <rect x="672" y="0" width="118" height="22" rx="5" fill="#1e293b"/><text x="731" y="15" text-anchor="middle" fill="#e2e8f0">F8 Delete</text>
+      <rect x="800" y="0" width="132" height="22" rx="5" fill="#1e293b"/><text x="866" y="15" text-anchor="middle" fill="#e2e8f0">Ctrl+A All</text>
+      <rect x="942" y="0" width="138" height="22" rx="5" fill="#1e293b"/><text x="1011" y="15" text-anchor="middle" fill="#e2e8f0">Ctrl+R Refresh</text>
+    </g>
+  </g>
+</svg>

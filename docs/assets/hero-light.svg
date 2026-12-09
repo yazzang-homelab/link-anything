@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" width="1280" height="420" role="img" aria-label="Link Anything Hero Banner">
+  <defs>
+    <radialGradient id="bgL" cx="80%" cy="18%" r="92%">
+      <stop offset="0%" stop-color="#1e40af"/>
+      <stop offset="48%" stop-color="#13294b"/>
+      <stop offset="100%" stop-color="#0b1730"/>
+    </radialGradient>
+    <linearGradient id="logoGradL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1280" height="420" rx="20" fill="url(#bgL)"/>
+  <g fill="none" stroke-linecap="round">
+    <path d="M 620 115 C 820 85, 990 150, 1290 105" stroke="#f8b47e" stroke-width="2.5" opacity="0.45"/>
+    <path d="M 620 190 C 830 160, 1000 225, 1290 180" stroke="#93c5fd" stroke-width="2.5" opacity="0.45"/>
+    <path d="M 620 265 C 825 235, 1005 295, 1290 255" stroke="#cbd5e1" stroke-width="2.5" opacity="0.38"/>
+    <path d="M 620 340 C 840 310, 1015 365, 1290 330" stroke="#5eead4" stroke-width="2.5" opacity="0.45"/>
+    <path d="M 760 112 C 880 114, 980 130, 1080 120" stroke="#f8b47e" stroke-width="4.5" opacity="0.9"/>
+    <path d="M 820 186 C 930 192, 1020 206, 1130 196" stroke="#93c5fd" stroke-width="4.5" opacity="0.9"/>
+    <path d="M 730 262 C 850 260, 960 278, 1060 268" stroke="#e2e8f0" stroke-width="4.5" opacity="0.8"/>
+    <path d="M 850 336 C 960 340, 1060 352, 1160 342" stroke="#5eead4" stroke-width="4.5" opacity="0.9"/>
+  </g>
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700" letter-spacing="0.04em" text-anchor="end">
+    <text x="1236" y="96" fill="#f8b47e">CONTROL ISLAND · 110µs</text>
+    <text x="1236" y="171" fill="#a8c4ff">HW H.264 · 60 FPS</text>
+    <text x="1236" y="246" fill="#cbd5e1">DOS DUAL-PANE FILES</text>
+    <text x="1236" y="321" fill="#7fe0d2">ZERO-LOCK P2P + PWA</text>
+  </g>
+  <g transform="translate(64, 52)">
+    <rect width="44" height="44" rx="12" fill="url(#logoGradL)"/>
+    <path d="M14 22h16M22 14l8 8-8 8" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <text x="58" y="18" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" letter-spacing="0.16em" fill="#9fc2ff">STUDIO EDITION · V0.6.0</text>
+    <text x="58" y="39" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="600" fill="#cbd5e1">Open-Source Cross-Platform Remote Suite</text>
+  </g>
+  <text x="64" y="176" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="56" font-weight="800" letter-spacing="-0.025em" fill="#ffffff">Link Anything</text>
+  <text x="64" y="220" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="24" font-weight="700" fill="#cfe0ff">Remote Desktop · Dual-Pane Files · Cinema Streaming</text>
+  <rect x="64" y="248" width="5" height="52" rx="2.5" fill="#e2701f"/>
+  <text x="84" y="269" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="500" fill="rgba(255,255,255,0.92)">Linux ↔ macOS ↔ Windows ↔ iOS / Android in a single Rust binary + embedded PWA.</text>
+  <text x="84" y="293" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="500" fill="rgba(207,224,255,0.82)">Zero cloud lock-in · Ed25519 zero-trust pairing · Hardware-accelerated H.264.</text>
+  <g transform="translate(64, 330)" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700">
+    <rect x="0" y="0" width="154" height="34" rx="10" fill="rgba(255,255,255,0.10)" stroke="rgba(255,255,255,0.18)"/>
+    <text x="77" y="22" text-anchor="middle" fill="#e6eeff">Single Rust Binary</text>
+    <rect x="166" y="0" width="144" height="34" rx="10" fill="rgba(255,255,255,0.10)" stroke="rgba(127,224,210,0.38)"/>
+    <text x="238" y="22" text-anchor="middle" fill="#7fe0d2">5 Platforms + PWA</text>
+    <rect x="322" y="0" width="166" height="34" rx="10" fill="rgba(255,255,255,0.10)" stroke="rgba(248,180,126,0.38)"/>
+    <text x="405" y="22" text-anchor="middle" fill="#f8b47e">DOS File Commander</text>
+    <rect x="500" y="0" width="146" height="34" rx="10" fill="rgba(255,255,255,0.10)" stroke="rgba(255,255,255,0.18)"/>
+    <text x="573" y="22" text-anchor="middle" fill="#e6eeff">MIT / Apache-2.0</text>
+  </g>
+</svg>

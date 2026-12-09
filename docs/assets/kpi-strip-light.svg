@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 148" width="1280" height="148" role="img" aria-label="Executive KPI Metrics">
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <rect x="0" y="4" width="304" height="140" rx="16" fill="#ffffff" stroke="#dde3ee" stroke-width="1.5"/>
+    <text x="24" y="34" font-size="11" font-weight="700" letter-spacing="0.1em" fill="#1d5fd1">CONTROL ISLAND INPUT</text>
+    <text x="24" y="84" font-size="42" font-weight="800" fill="#13294b">110 <tspan font-size="20" fill="#64748b">µs</tspan></text>
+    <text x="24" y="114" font-size="13" fill="#55657d">Host inject p50 (p99: 542 µs)</text>
+
+    <rect x="325" y="4" width="304" height="140" rx="16" fill="#fff5ec" stroke="#f3c29a" stroke-width="1.5"/>
+    <text x="349" y="34" font-size="11" font-weight="700" letter-spacing="0.1em" fill="#c25a12">DISPOSABLE VIDEO ISOLATION</text>
+    <text x="349" y="84" font-size="42" font-weight="800" fill="#c25a12">0 <tspan font-size="20" fill="#e2701f">Stalls</tspan></text>
+    <text x="349" y="114" font-size="13" fill="#6b4423">Dedicated /ws/control · 15B wire</text>
+
+    <rect x="650" y="4" width="304" height="140" rx="16" fill="#ffffff" stroke="#b9cdf3" stroke-width="1.5"/>
+    <text x="674" y="34" font-size="11" font-weight="700" letter-spacing="0.1em" fill="#1d5fd1">ALL-TO-ALL MATRIX</text>
+    <text x="674" y="84" font-size="42" font-weight="800" fill="#1d5fd1">5 <tspan font-size="20" fill="#64748b">OS</tspan></text>
+    <text x="674" y="114" font-size="13" fill="#55657d">Linux · macOS · Win · iOS · Android</text>
+
+    <rect x="975" y="4" width="305" height="140" rx="16" fill="#f0faf8" stroke="#99e2d8" stroke-width="1.5"/>
+    <text x="999" y="34" font-size="11" font-weight="700" letter-spacing="0.1em" fill="#0f8a7e">ZERO CLOUD LOCK-IN</text>
+    <text x="999" y="84" font-size="42" font-weight="800" fill="#0f8a7e">1 <tspan font-size="20" fill="#14b8a6">Binary</tspan></text>
+    <text x="999" y="114" font-size="13" fill="#3b5f5c">Native GUI + Daemon + Embedded PWA</text>
+  </g>
+</svg>

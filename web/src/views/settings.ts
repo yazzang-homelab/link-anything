@@ -39,6 +39,7 @@ export function mountSettingsView(
           <select id="s-lang">
             <option value="ko" ${lang === 'ko' ? 'selected' : ''}>한국어</option>
             <option value="en" ${lang === 'en' ? 'selected' : ''}>English</option>
+            <option value="zh" ${lang === 'zh' ? 'selected' : ''}>简体中文</option>
           </select>
         </div>
         <div class="field">

@@ -1,61 +1,134 @@
-# Link Anything
+<div align="center">
 
-**All-to-all cross-platform remote desktop, sandboxed file explorer, and cinema video streaming in a single Rust binary + embedded PWA.**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
+  <img alt="Link Anything Studio Edition" src="docs/assets/hero-dark.svg" width="100%">
+</picture>
 
-Connect **Linux ↔ Linux**, **macOS ↔ Linux**, **Windows ↔ macOS**, **Windows ↔ Linux**, **iOS / iPadOS / Android → Any Computer**, all without proprietary cloud lock-in or vendor accounts.
+<br/>
 
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+**English** · [한국어](README.ko.md) · [简体中文](README.zh-CN.md)
 
-> Korean documentation: [README.ko.md](README.ko.md)
+[![Release](https://img.shields.io/github/v/release/yazzang-homelab/link-anything?style=for-the-badge&color=1d5fd1&label=Release)](https://github.com/yazzang-homelab/link-anything/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/yazzang-homelab/link-anything/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/yazzang-homelab/link-anything/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-0f8a7e?style=for-the-badge)](LICENSE-MIT)
+[![Rust](https://img.shields.io/badge/Rust-1.83%2B-e2701f?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
+[![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20PWA-6366f1?style=for-the-badge)](#05--platform-matrix--quickstart)
 
----
+<br/>
 
-## Features
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/kpi-strip-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/kpi-strip-light.svg">
+  <img alt="Link Anything Key Metrics" src="docs/assets/kpi-strip-dark.svg" width="100%">
+</picture>
 
-- **Low-Latency Remote Desktop**
-  - **WebRTC H.264** (`OpenH264` Constrained Baseline `42e01f`) + **automatic WebSocket MJPEG + PCM16 audio fallback** when P2P ICE is blocked.
-  - Multi-monitor enumeration and live switching across Linux (Wayland Portal + PipeWire / X11 RandR), macOS (`CoreGraphics`), and Windows (`EnumDisplayMonitors` + GDI).
-  - Mobile-first touch trackpad (1-finger move, tap click, 2-finger tap right-click, 2-finger scroll, long-press drag, pinch zoom), direct touch, desktop mouse / pointer lock, virtual keyboard, customizable shortcut bar, and explicit **한/영 (Han/Yeong)** IME toggle.
-  - Live system audio loopback on Linux via PipeWire (`pw-record`) / PulseAudio (`parec`).
-  - Bidirectional host/viewer clipboard synchronization.
-
-- **Independent Sandboxed File Explorer**
-  - Browse shared roots without starting a screen stream.
-  - Canonical path sandboxing (rejects `..`, NUL bytes, and symlinks escaping shared roots).
-  - Previews for images, PDFs, and text/code/markdown files.
-  - HTTP `Range` resumable downloads, multipart uploads, folder pinning (favorites), search, sorting, mkdir, rename, and delete (guarded by host write permission).
-
-- **Cinema Video Streaming**
-  - Auto-discovers `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, and `.m4v` files across shared roots.
-  - HTTP `Range` (`206 Partial Content`) seeking + optional on-the-fly `ffmpeg` fragmented-MP4 transmuxing for MKV/AVI.
-  - Sidecar subtitle auto-detection with built-in **SRT & ASS/SSA → WebVTT** conversion.
-  - Picture-in-Picture, playback speed controls, and automatic playback resume bookmarks.
-
-- **Zero-Vendor-Lock Connectivity & Security**
-  - **Native Cross-Platform Desktop GUI** (`link-anything` / `link-anything gui`) powered by `egui`/`eframe`: manage your host, copy 10-digit pairing codes/QR, approve waiting devices, auto-discover **LAN mDNS + Tailscale peers**, control remote desktops natively, browse/download files, and inspect `doctor` diagnostics.
-  - **10-digit one-time pairing codes** (`XXXXX-XXXXX`) with constant-time validation, per-IP rate limiting (5 failures → 60s lockout), and host approval queue (`--auto-approve` optional).
-  - **Ed25519** device identity (`0600`) for passwordless trusted CLI/GUI/peer re-authentication.
-  - **mDNS LAN discovery** (`_link-anything._tcp.local.`) and optional **Tailscale peer detection** (`tailscale status --json`).
-  - Optional self-signed **TLS (`--tls`)** via `rcgen` + `rustls`.
-  - Self-hostable **WebSocket signaling relay** (`link-anything relay`) and optional Cloudflare Worker Durable Object template (`deploy/cloudflare-worker/`).
+</div>
 
 ---
 
-## Platform Matrix
+## 01 · End-to-End Architecture
+
+**Link Anything** unifies **ultra-low-latency remote desktop**, a **DOS-style dual-pane file commander**, and **cinema video streaming** into **one self-contained Rust binary** with an embedded trilingual Progressive Web App (PWA) — with **zero cloud lock-in** and **zero vendor accounts**.
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-e2e-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-e2e-light.svg">
+  <img alt="End-to-End Architecture" src="docs/assets/architecture-e2e-dark.svg" width="100%">
+</picture>
+</div>
+
+| Layer | Design Principle | Implementation |
+| :--- | :--- | :--- |
+| **Control Island** | Input is sacred — never blocked by video | Dedicated `/ws/control` binary channel (`15B` move · `17B` atomic click-with-pos), `TCP_NODELAY`, isolated OS thread (`link-input-island`) |
+| **Disposable Video** | Drop stale frames, never queue latency | `VideoBudgetGovernor`, hardware H.264 (`AMF`, `NVENC`, `QSV`, `VideoToolbox`, `VA-API`, `OpenH264`) with automatic GPU self-recovery |
+| **Dual-Pane Files** | Classic DOS productivity, streaming scale | Left = Local Host, Right = Remote Device, marquee box select, cross-pane drag & drop, recursive multi-GB streaming |
+| **Zero-Trust Auth** | Direct LAN / Tailscale / self-hosted WAN | 10-digit one-time pairing code (`XXXXX-XXXXX`), Ed25519 device identity (`0600`), optional `--tls`, canonical path sandboxing |
+
+---
+
+## 02 · Studio UI Showcase
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/preview-auth.png" alt="Zero-Trust Pairing Gate" width="100%"/>
+      <br/><sub><b>Zero-Trust Pairing Gate</b> · 10-digit OTP · EN / KO / ZH · Dark &amp; Light</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/preview-remote.png" alt="Remote Desktop Studio" width="100%"/>
+      <br/><sub><b>Remote Desktop Studio</b> · Multi-Monitor · Control Island HUD · Live Telemetry</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 03 · DOS Dual-Pane File Commander
+
+Transfer files and entire folder trees bidirectionally between your **Local Host (Left)** and **Connected Remote Device (Right)** with zero RAM spikes, marquee rubber-band selection, cross-pane drag-and-drop, and classic Norton/Midnight Commander shortcuts.
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dos-commander-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/dos-commander-light.svg">
+  <img alt="DOS Dual-Pane File Commander" src="docs/assets/dos-commander-dark.svg" width="100%">
+</picture>
+</div>
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Tab` | Switch active pane (**Local ↔ Remote**) |
+| `↑` / `↓` / `PgUp` / `PgDn` / `Home` / `End` | Navigate cursor (`Shift` extends range selection) |
+| `Space` / `Insert` | Toggle mark on focused item and advance cursor |
+| `Ctrl+A` / `Esc` | Select all items / cancel dialog or clear selection |
+| `Enter` / `Backspace` | Open folder (`..` parent) / go up one directory |
+| `F5` | **Copy / Transfer** selected items to opposite pane (recursive folders supported) |
+| `F2` / `F6` | Inline rename focused item |
+| `F7` | Create new folder in active pane |
+| `F8` / `Delete` | Delete selected items (with confirmation banner) |
+| `Ctrl+R` | Refresh both panes |
+| **Mouse Drag** | Drag inside pane for **marquee box selection** · Drag across panes to **transfer** · Drop OS files/folders to **upload** |
+
+---
+
+## 04 · Key Capabilities & Measured Performance
+
+### Control Island Live Benchmark *(Tailscale DERP WAN)*
+
+| Metric | Measured Result |
+| :--- | :--- |
+| **Host Input Execution (`p50` / `p99`)** | **`110 µs`** / **`542 µs`** |
+| **Input → ACK RTT (`p50` / `p99`)** | **`67 ms`** / **`122 ms`** |
+| **Input Stalls Under Heavy Video Load** | **`0` stalls** |
+| **Binary Control Wire Size** | **`15 B`** mouse move · **`17 B`** click-with-pos · **`14 B`** ACK |
+| **Hardware Capture & Encode** | Windows **DXGI + AMF / NVENC / QSV**, Linux **PipeWire / X11 + VA-API**, macOS **CoreGraphics + VideoToolbox**, **OpenH264** fallback |
+
+### Additional Built-In Modules
+
+- **Cinema Video Streaming**: Auto-discovers `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v` across shared roots with HTTP `Range` (`206 Partial Content`), live `ffmpeg` fMP4 transmuxing, automatic **SRT / ASS → WebVTT** subtitle conversion, PiP, and playback resume.
+- **Multi-Controller Collaboration**: Connect multiple viewers to one host with **Shared Control**, **Single Lock**, or **Host Priority** input arbitration.
+- **Mobile-First PWA**: Touch trackpad (1-finger move, tap click, 2-finger right-click/scroll, long-press drag, pinch zoom), direct touch, virtual keyboard, custom shortcut bar, and **Han/Yeong (IME)** toggle.
+
+---
+
+## 05 · Platform Matrix & Quickstart
 
 | Host \ Viewer | Linux | macOS | Windows | iOS / iPadOS (PWA) | Android (PWA) |
-| --- | :---: | :---: | :---: | :---: | :---: |
+| :--- | :---: | :---: | :---: | :---: | :---: |
 | **Linux** (Wayland Portal/PipeWire, X11, Headless) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **macOS** (CoreGraphics + CGEvent) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **Windows** (GDI + SendInput) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **macOS** (CoreGraphics + CGEvent + VideoToolbox) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Windows** (DXGI + GDI + SendInput + AMF/NVENC/QSV) | ✅ | ✅ | ✅ | ✅ | ✅ |
 
----
+### Option A · Download Prebuilt Binaries (Recommended)
 
-## Quickstart
+Grab the latest release for **Linux (`.tar.gz` / `.deb`)**, **Windows (`.zip`)**, or **macOS (Apple Silicon & Intel)** from [**GitHub Releases**](https://github.com/yazzang-homelab/link-anything/releases/latest).
 
-### 1. Build from Source
+### Option B · Build from Source
 
-Requires Rust (`1.83+`). Node/Bun is **not** required to compile Rust because the built `web/dist` PWA bundle is already embedded!
+Requires Rust `1.83+` (`web/dist` is pre-embedded, so Node/Bun is **not** required):
 
 ```bash
 git clone https://github.com/yazzang-homelab/link-anything.git
@@ -64,79 +137,67 @@ cargo build --release -p link-host
 ./target/release/link-anything doctor
 ```
 
-(For headless servers without GUI support, pass `--no-default-features` to `cargo build`.)
+*(Headless server build without GUI: `cargo build --release -p link-host --no-default-features`)*
 
-### 2. Launch the Native Desktop GUI (Linux / macOS / Windows)
-
-Running `link-anything` with no arguments (or double-clicking `link-anything.exe` on Windows) launches the native desktop GUI:
+### Launch Native Desktop GUI or Headless Host
 
 ```bash
-./target/release/link-anything
-# Or auto-start hosting on launch:
-./target/release/link-anything gui --start-host
-```
+# Launch Native Desktop Studio GUI (Linux / macOS / Windows)
+link-anything
 
-See [`deploy/linux/link-anything.desktop`](deploy/linux/link-anything.desktop) for Linux desktop launcher integration.
+# Launch GUI and auto-start hosting
+link-anything gui --start-host
 
-### 3. Start the Host from CLI (Headless / Daemon)
+# Headless CLI host daemon (prints 10-digit code, URLs & ASCII QR)
+link-anything host --bind 0.0.0.0:8484 --tls
 
-```bash
-./target/release/link-anything host --bind 0.0.0.0:8484
-```
-
-The terminal prints:
-- Your **10-digit pairing code**
-- Local LAN URLs (`http://<lan-ip>:8484`)
-- A scannable **ASCII QR code** for iPhone, iPad, or Android browsers
-
-Optional flags:
-- `--tls`: Enable HTTPS/WSS with an auto-generated self-signed certificate covering `localhost` and LAN IPs.
-- `--auto-approve`: Skip per-device interactive approval after entering the 10-digit code.
-- `--backend auto|portal|x11|headless`: Choose Linux capture backend explicitly.
-- `--share /path/to/dir`: Share specific folders (can be passed multiple times; defaults to home directory).
-- `--relay wss://relay.example.com/ws/relay`: Register with a self-hosted `link-anything relay` for WAN access.
-
-### 3. Connect from Any Device
-
-- **iPhone / iPad / Android / Desktop Browser**: Open the LAN URL (or scan the QR code), enter the 10-digit pairing code, and optionally **Add to Home Screen** to install as a standalone PWA.
-- **CLI Client (Linux / macOS / Windows)**:
-  ```bash
-  link-anything connect http://192.168.1.50:8484 --open
-  # Or via a self-hosted relay:
-  link-anything connect 12345-67890 --relay wss://relay.example.com/ws/relay --open
-  ```
-
-### 4. Run Your Own WAN Signaling Relay (Optional)
-
-```bash
+# Self-hosted WAN signaling relay (optional)
 link-anything relay --bind 0.0.0.0:9443 --stun stun:stun.l.google.com:19302
 ```
 
-See [`deploy/cloudflare-worker/`](deploy/cloudflare-worker/README.md) for a free Cloudflare Workers + Durable Objects option, and [`deploy/systemd/link-anything.service`](deploy/systemd/link-anything.service) for Linux systemd user daemon setup.
-
 ---
 
-## Platform Setup Notes
+## 06 · Platform Setup & Documentation
 
-- **Linux Wayland Input (`/dev/uinput`)**:
-  If `/dev/uinput` is not writable by your user, grant access to the `input` group:
-  ```bash
-  sudo usermod -aG input "$USER"
-  echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' | sudo tee /etc/udev/rules.d/99-link-anything-uinput.rules
-  sudo udevadm control --reload-rules && sudo udevadm trigger
-  ```
-- **Linux Wayland ScreenCast**: Requires `xdg-desktop-portal` and your compositor's portal backend + `libpipewire-0.3.so.0` (loaded dynamically at runtime).
-- **Linux Audio Loopback**: Uses `pw-record` (PipeWire) or `parec` (PulseAudio).
+<details>
+<summary><b>Linux (Wayland / PipeWire / uinput / systemd)</b></summary>
+
+```bash
+# Grant /dev/uinput access for Wayland input injection
+sudo usermod -aG input "$USER"
+echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' | sudo tee /etc/udev/rules.d/99-link-anything-uinput.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# Install desktop launcher icon
+./deploy/linux/install-desktop.sh
+```
+
+- **Wayland ScreenCast**: Requires `xdg-desktop-portal` and `libpipewire-0.3.so.0` at runtime.
+- **Audio Loopback**: Uses `pw-record` (PipeWire) or `parec` (PulseAudio).
+- **Systemd Service**: See [`deploy/systemd/link-anything.service`](deploy/systemd/link-anything.service).
+
+</details>
+
+<details>
+<summary><b>macOS &amp; Windows Setup</b></summary>
+
 - **macOS**: Grant **Screen Recording** and **Accessibility** permissions in *System Settings → Privacy & Security*.
-- **Windows**: Allow `link-anything.exe` through Windows Defender Firewall for Private networks.
+- **Windows**: Allow `link-anything.exe` through Windows Defender Firewall for Private networks. Hardware H.264 (`AMF`, `NVENC`, `QSV`) is auto-detected when `ffmpeg` is available on `PATH`.
 
----
+</details>
 
-## Documentation
+<details>
+<summary><b>Cloudflare Worker WAN Relay</b></summary>
 
-- [Architecture & Backends](docs/ARCHITECTURE.md)
-- [HTTP / WebSocket / WebRTC Protocol](docs/PROTOCOL.md)
+Deploy a free self-hosted WebSocket signaling relay using [`deploy/cloudflare-worker/`](deploy/cloudflare-worker/README.md).
 
-## License
+</details>
+
+### Documentation & Community
+
+- [Architecture & Backends](docs/ARCHITECTURE.md) · [HTTP / WebSocket / WebRTC Protocol](docs/PROTOCOL.md)
+- [Contributing Guide](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
+
+### License
 
 Dual-licensed under either **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)) at your option.

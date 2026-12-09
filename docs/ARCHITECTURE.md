@@ -1,42 +1,36 @@
 # Architecture
 
-`link-anything` is an all-to-all cross-platform remote desktop, sandboxed file explorer, and cinema video streaming suite packaged into a single Rust binary (`link-anything`) with an embedded TypeScript/Vite Progressive Web App (PWA) viewer.
+`link-anything` is an all-to-all cross-platform remote desktop, DOS-style dual-pane file commander, and cinema video streaming suite packaged into a single Rust binary (`link-anything`) with an embedded TypeScript/Vite Progressive Web App (PWA).
 
 ## Workspace Crates
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/link-protocol` | Shared wire messages (`SignalingMessage`, `ControlMessage`, `InputEvent`, file/video DTOs), Ed25519 identity/challenge-response helpers, 10-digit pairing code normalization, and SRT/ASS -> WebVTT subtitle converters. |
-| `crates/link-capture` | Cross-platform screen capture, audio loopback capture, input injection, clipboard abstraction, OpenH264 H.264 Annex-B encoder, adaptive JPEG encoder, and system diagnostic checks (`doctor`). |
+| `crates/link-protocol` | Shared wire messages (`SignalingMessage`, `ControlMessage`, `InputEvent`, binary `/ws/control` wire codecs `0x05`/`0x06`, file/video DTOs), Ed25519 identity/challenge-response helpers, 10-digit pairing code normalization, and SRT/ASS → WebVTT subtitle converters. |
+| `crates/link-capture` | Cross-platform screen capture (Windows DXGI Desktop Duplication + GDI, Linux Wayland Portal/PipeWire + X11 RandR, macOS CoreGraphics, Headless), audio loopback, dedicated OS input injection, hardware H.264 encoders (`h264_amf`, `h264_nvenc`, `h264_qsv`, `h264_videotoolbox`, `h264_vaapi`, `OpenH264`) with automatic HW self-recovery, adaptive Tile/JPEG encoders, and `doctor` diagnostics. |
 | `crates/link-relay` | Self-hostable Axum WebSocket rendezvous & WebRTC signaling relay with 10-digit room routing, per-IP rate limiting, and `/ice-config`. |
-| `crates/link-host` | Main CLI & daemon binary (`link-anything`) hosting the HTTP/HTTPS + WebSocket server, embedded PWA (`rust-embed`), WebRTC session manager, mDNS LAN discovery, sandboxed file server, video Range/transmux server, and CLI client (`connect`, `devices`, `doctor`). |
-| `web/` | Lightweight vanilla TypeScript + Vite PWA embedded directly into `link-anything`. |
+| `crates/link-host` | Main Native GUI (`egui`/`eframe`), headless host daemon, HTTP/HTTPS + WebSocket server, embedded trilingual PWA (`rust-embed`), Control Island `InputExecutor`, WebRTC session manager, mDNS LAN + Tailscale discovery, streaming sandboxed file server, video Range/transmux server, and CLI client. |
+| `web/` | Trilingual (`en` / `ko` / `zh`) TypeScript + Vite PWA embedded directly into `link-anything`. |
 
-## Platform Backends (`link-capture`)
+## Control Island + Disposable Video (`v0.4.0+`)
 
-### Linux
-- **Wayland**: Pure-Rust `zbus` client for `org.freedesktop.portal.ScreenCast` + dynamic `libloading` binding to `libpipewire-0.3.so.0` (zero `-dev` header build dependency).
-- **X11 / Xwayland**: Pure-Rust `x11rb` RandR multi-monitor enumeration, `GetImage` capture, and `XTest` input injection.
-- **Headless**: Synthetic multi-display test-pattern generator for CI and headless servers.
-- **Input**: Tiered `/dev/uinput` virtual keyboard+absolute pointer -> `x11rb` XTest -> `xdotool` fallback, with explicit Han/Yeong (`KEY_HANGEUL` / `XK_Hangul`) support.
-- **Audio**: `pw-record` PipeWire monitor stream (`48 kHz` stereo `s16le`) with `parec` PulseAudio fallback.
-- **Clipboard**: `wl-copy`/`wl-paste` -> `xclip` -> `xsel` -> memory fallback.
+To eliminate input freezes under video congestion or WAN jitter, `link-anything` strictly decouples input control from media transport:
 
-### macOS
-- **Screen**: CoreGraphics `CGDisplay::active_displays()` + `CGDisplay::image()`.
-- **Input**: `CGEvent` mouse, scroll wheel, keyboard, and IME toggle.
-- **Clipboard**: `pbcopy` / `pbpaste`.
+1. **Dedicated `/ws/control` Binary Channel**: Compact binary frames (`15B` mouse move, `17B` atomic click-with-position Motion Barrier, `14B` ACK) over `TCP_NODELAY` sockets.
+2. **Dedicated OS Thread (`link-input-island`)**: Executes OS input injection off the async Tokio runtime, coalescing high-frequency mouse moves while preserving exact click/key ordering (`110 µs` p50 / `542 µs` p99 host execution).
+3. **Video Budget Governor**: Drops stale frames on backpressure rather than queueing latency; video never blocks control.
+4. **Hardware Encoder Auto-Recovery**: Detects transient GPU encoder stalls and recovers hardware acceleration automatically with exponential backoff.
 
-### Windows
-- **Screen**: Win32 `EnumDisplayMonitors` + GDI `BitBlt` / `GetDIBits` top-down BGRA capture.
-- **Input**: Win32 `SendInput` (`MOUSEEVENTF_VIRTUALDESK`, `KEYEVENTF_UNICODE`, `VK_HANGUL`).
-- **Clipboard**: Win32 `CF_UNICODETEXT` clipboard APIs.
+## DOS Dual-Pane File Commander (`v0.5.0+`)
+
+- **Left Pane**: Direct local OS filesystem browsing (drives/roots, breadcrumbs, `..`, search, sort, mkdir/rename/delete).
+- **Right Pane**: Connected remote device browsing via `/api/files/*` with server-enforced `allow_file_write` guard.
+- **Streaming Transfers**: Multi-GB uploads and downloads stream directly to/from disk (`DefaultBodyLimit::disable()` on authenticated `/api/files/upload`, `ReaderStream` multipart upload, chunked download) with recursive directory support and cross-OS canonical path handling.
 
 ## Security & Trust Model
 
-1. **Pairing**: Hosts generate a random 10-digit pairing code (`XXXXX-XXXXX`) at startup. Failed attempts are rate-limited (5 failures -> 60-second IP lockout) and validated with constant-time comparison.
-2. **Host Approval**: New pairing requests queue for host owner approval unless `--auto-approve` is explicitly configured.
-3. **Trusted Device Auth**: CLI and native clients pair an Ed25519 keypair (`0600` on Unix) and authenticate future sessions via challenge-response signatures. Browser viewers receive random 256-bit bearer tokens.
-4. **TLS**: Passing `--tls` generates a self-signed certificate via `rcgen` with SANs for `localhost`, `127.0.0.1`, and detected LAN IPs.
-5. **File Sandboxing**: Every file/video endpoint canonicalizes requested paths and rejects traversal (`..`), NUL bytes, and symlinks pointing outside configured `shared_roots`.
-6. **Granular Host Permissions**: `allow_remote`, `allow_files`, `allow_file_write`, `allow_clipboard`, and `allow_audio` are enforced server-side.
+1. **Pairing**: Random 10-digit pairing code (`XXXXX-XXXXX`) with constant-time validation and per-IP rate limiting (5 failures → 60s lockout).
+2. **Host Approval**: New pairing requests queue for host approval unless `--auto-approve` is enabled.
+3. **Trusted Device Auth**: Ed25519 keypairs (`0600` on Unix) for passwordless challenge-response re-authentication; 256-bit bearer tokens for browser sessions.
+4. **TLS**: `--tls` auto-generates a self-signed certificate via `rcgen` with SANs for `localhost`, `127.0.0.1`, and detected LAN/Tailscale IPs.
+5. **File Sandboxing**: Every file/video endpoint canonicalizes requested paths and rejects `..`, NUL bytes, and symlinks escaping `shared_roots`.

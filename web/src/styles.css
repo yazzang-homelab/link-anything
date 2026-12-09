@@ -1617,3 +1617,109 @@ input[type='range'] {
     left: 10px;
   }
 }
+
+
+/* ===== Studio v0.6 Executive Visual Revision ===== */
+.auth-backdrop {
+  position: relative;
+  overflow: hidden;
+  background: radial-gradient(1100px 620px at 78% 14%, rgba(29, 63, 120, 0.48) 0%, rgba(17, 38, 74, 0.24) 48%, var(--bg) 100%);
+}
+
+[data-theme='light'] .auth-backdrop {
+  background: radial-gradient(1100px 620px at 78% 14%, rgba(29, 95, 209, 0.10) 0%, rgba(15, 138, 126, 0.05) 52%, var(--bg) 100%);
+}
+
+.auth-bg-net {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  opacity: 0.32;
+}
+
+.auth-bg-net .net-ln {
+  fill: none;
+  stroke-width: 2.2;
+}
+
+.auth-wrap {
+  position: relative;
+  z-index: 1;
+}
+
+.auth-tagline-bar {
+  margin: 4px 0 0;
+  padding-left: 12px;
+  border-left: 3px solid #e2701f;
+  color: var(--muted);
+  font-size: 13.5px;
+  max-width: 440px;
+  line-height: 1.5;
+  text-align: left;
+}
+
+.auth-trust-strip {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.trust-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(99, 102, 241, 0.14);
+  border: 1px solid rgba(99, 102, 241, 0.28);
+  color: var(--text);
+}
+
+.trust-pill.cyan {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.32);
+  color: var(--accent-2);
+}
+
+.files-selection-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: rgba(99, 102, 241, 0.14);
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  font-size: 12.5px;
+}
+
+.file-row.selected td {
+  background: rgba(99, 102, 241, 0.16);
+}
+
+.file-row.focused td {
+  box-shadow: inset 0 1px 0 rgba(56, 189, 248, 0.55), inset 0 -1px 0 rgba(56, 189, 248, 0.55);
+}
+
+.files-shortcut-bar {
+  margin-top: 12px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: var(--elevated);
+  border: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}

@@ -1,4 +1,4 @@
-export type Lang = 'ko' | 'en';
+export type Lang = 'ko' | 'en' | 'zh';
 
 export interface Translations {
   appName: string;
@@ -182,6 +182,17 @@ export interface Translations {
   viewerKicked: string;
   folderPinned: string;
   studioBadge: string;
+  selectAll: string;
+  selectedCount: string;
+  batchDownload: string;
+  batchDelete: string;
+  writableBadge: string;
+  readOnlyBadge: string;
+  shortcutHint: string;
+  trustZeroCloud: string;
+  trustControlIsland: string;
+  trustHwCodec: string;
+  trustEd25519: string;
 }
 
 const ko: Translations = {
@@ -365,7 +376,18 @@ const ko: Translations = {
   roleUpdated: '뷰어 권한이 변경되었습니다',
   viewerKicked: '뷰어 연결이 해제되었습니다',
   folderPinned: '즐겨찾기에 추가되었습니다',
-  studioBadge: 'Studio Edition',
+  studioBadge: 'Studio v0.6',
+  selectAll: '전체 선택',
+  selectedCount: '선택됨',
+  batchDownload: '선택 내려받기',
+  batchDelete: '선택 삭제',
+  writableBadge: '쓰기 허용',
+  readOnlyBadge: '읽기 전용',
+  shortcutHint: '↑↓ 이동 · Space 선택 · Ctrl+A 전체 · Enter 열기 · Backspace 상위 · F2 이름변경 · F7 새폴더 · Del 삭제',
+  trustZeroCloud: '클라우드 종속 제로',
+  trustControlIsland: '110µs Control Island',
+  trustHwCodec: 'HW H.264 가속',
+  trustEd25519: 'Ed25519 제로트러스트',
 };
 
 const en: Translations = {
@@ -549,13 +571,222 @@ const en: Translations = {
   roleUpdated: 'Viewer role updated',
   viewerKicked: 'Viewer disconnected',
   folderPinned: 'Pinned to favorites',
-  studioBadge: 'Studio Edition',
+  studioBadge: 'Studio v0.6',
+  selectAll: 'Select All',
+  selectedCount: 'selected',
+  batchDownload: 'Download Selected',
+  batchDelete: 'Delete Selected',
+  writableBadge: 'Writable',
+  readOnlyBadge: 'Read-Only',
+  shortcutHint: '↑↓ Move · Space Mark · Ctrl+A All · Enter Open · Backspace Up · F2 Rename · F7 Mkdir · Del Delete',
+  trustZeroCloud: 'Zero Cloud Lock-in',
+  trustControlIsland: '110µs Control Island',
+  trustHwCodec: 'HW H.264 Accel',
+  trustEd25519: 'Ed25519 Zero-Trust',
+};
+
+const zh: Translations = {
+  appName: 'Link Anything',
+  tagline: '开源跨平台远程桌面 · 双栏文件传输 · 影院级视频流媒体',
+  pairTitle: '连接到主机',
+  pairSubtitle: '请输入主机界面或终端上显示的 10 位一次性配对码。',
+  pairingCode: '10 位配对码',
+  pairingPlaceholder: '12345-67890',
+  deviceName: '本机名称',
+  deviceNamePlaceholder: '例如：我的 iPhone / 笔记本',
+  connectBtn: '立即连接',
+  waitingApproval: '正在等待主机批准连接请求…',
+  relayConnectTitle: '通过自建中继连接 (WAN)',
+  relayUrl: '中继服务器地址',
+  relayCode: '10 位房间码',
+  connectRelayBtn: '通过中继连接',
+  tabRemote: '远程桌面',
+  tabFiles: '文件传输',
+  tabVideo: '视频影院',
+  tabDevices: '设备管理',
+  tabSettings: '系统设置',
+  disconnect: '断开连接',
+  connectedTo: '已连接至',
+  statusConnecting: '正在连接…',
+  statusConnected: '已连接 (WebRTC)',
+  statusFallback: '已连接 (WS)',
+  statusDisconnected: '已断开',
+  reconnect: '重新连接',
+  displayLabel: '显示器',
+  refreshDisplays: '刷新',
+  transportAuto: '自动 (最佳)',
+  transportWebrtc: 'WebRTC P2P',
+  transportWsH264: 'WS H.264',
+  transportWsH264SecureNote: 'WS H.264 需要 HTTPS 或 localhost 环境，正在自动切换至 WS Tile。',
+  transportWsTile: 'WS Tile',
+  transportWsMjpeg: 'WS MJPEG',
+  qualityAuto: '自动画质',
+  qualityCrisp: '超清 60fps',
+  qualityBalanced: '均衡 30fps',
+  qualityLow: '省流 18fps',
+  modeTrackpad: '触控板',
+  modeDirect: '直接触控',
+  modeMouse: '鼠标锁定',
+  imeToggle: '输入法切换',
+  keyboardBtn: '虚拟键盘',
+  clipboardBtn: '剪贴板',
+  audioOn: '音频开',
+  audioOff: '音频关',
+  fullscreen: '全屏',
+  exitFullscreen: '退出全屏',
+  pinHud: '固定悬浮栏',
+  unpinHud: '取消固定',
+  controlsBtn: '控制面板',
+  diagnosticsTitle: '实时链路诊断',
+  diagTransport: '传输通道',
+  diagCodec: '视频编解码',
+  diagEncoder: '编码器',
+  diagCapture: '采集后端',
+  diagResolution: '分辨率',
+  diagBitrate: '码率',
+  diagRtt: '往返延迟',
+  diagDropped: '丢帧数',
+  diagEncodeMs: '编码耗时',
+  roleController: '控制者',
+  roleViewOnly: '仅观看',
+  inputLockYou: '当前由你控制',
+  inputLockOther: '其他用户控制中',
+  inputHostPriority: '主机优先',
+  requestControl: '请求控制权',
+  releaseControl: '释放控制权',
+  remoteDisabled: '主机已禁用远程桌面权限。',
+  trackpadHint: '单指移动 · 轻点左键 · 双指轻点右键 · 双指滚动 · 长按拖拽 · 双指缩放',
+  clipboardTitle: '双向剪贴板同步',
+  clipboardFetch: '从主机获取',
+  clipboardSend: '发送到主机',
+  clipboardPlaceholder: '输入要发送到远程主机的文本…',
+  shortcutAdd: '+ 添加快捷键',
+  shortcutModalTitle: '添加自定义快捷键',
+  shortcutCustomPrompt: '请输入组合键（例如 Ctrl+Shift+T、Alt+F4）',
+  shortcutPlaceholder: 'Ctrl+Shift+T',
+  filesTitle: '文件资源管理器',
+  filesDisabled: '主机已禁用文件浏览权限。',
+  searchFiles: '搜索当前目录…',
+  sortName: '按名称',
+  sortSize: '按大小',
+  sortTime: '按修改时间',
+  favorites: '收藏夹',
+  pinFolder: '固定当前目录',
+  uploadBtn: '上传文件',
+  newFolderBtn: '新建文件夹',
+  newFolderTitle: '新建文件夹',
+  newFolderPrompt: '请输入文件夹名称',
+  renameTitle: '重命名',
+  renamePrompt: '请输入新名称',
+  deleteTitle: '确认删除',
+  deleteConfirm: '确定要永久删除所选项目吗？',
+  download: '下载',
+  preview: '预览',
+  rename: '重命名',
+  delete: '删除',
+  close: '关闭',
+  confirm: '确认',
+  cancel: '取消',
+  emptyFolder: '当前文件夹为空。',
+  videoTitle: '影院视频库',
+  videoEmpty: '共享目录中未发现视频文件。',
+  videoSubtitles: '字幕',
+  videoNoSubtitles: '无字幕',
+  videoPip: '画中画 (PiP)',
+  videoResumePrompt: '上次观看进度：',
+  videoResumeBtn: '继续播放',
+  videoRestartBtn: '从头播放',
+  videoTransmuxNote: '若浏览器无法原生解码该封装格式，可尝试实时 ffmpeg 转封装或直接下载。',
+  videoTransmuxTry: '尝试实时转封装',
+  devicesTitle: '设备与连接管理',
+  hostCapabilities: '主机硬件能力',
+  hwEncoders: '硬件编码器',
+  noHwEncoders: '软件编码 (OpenH264)',
+  liveViewers: '在线控制端',
+  noLiveViewers: '当前无在线远程控制端。',
+  arbitrationPolicy: '输入仲裁策略',
+  policyShared: '多人共享控制',
+  policySingleLock: '单人独占锁',
+  policyHostPriority: '主机本地优先',
+  grantLock: '授予控制锁',
+  makeController: '设为控制者',
+  makeViewOnly: '设为仅观看',
+  kickViewer: '断开',
+  kickViewerConfirm: '确定断开该远程会话吗？',
+  lanHosts: '局域网发现的主机',
+  scanLan: '刷新',
+  noLanHosts: '局域网中未发现其他主机。',
+  pendingApprovals: '待审批连接',
+  approve: '批准',
+  deny: '拒绝',
+  trustedDevices: '受信任设备',
+  revoke: '吊销',
+  rotateCode: '刷新 10 位配对码',
+  currentCode: '当前配对码',
+  settingsTitle: '系统设置',
+  language: '界面语言',
+  theme: '外观主题',
+  themeAuto: '跟随系统',
+  themeDark: '深邃暗黑',
+  themeLight: '纯净浅色',
+  trackpadSpeed: '触控板灵敏度',
+  defaultQuality: '默认画质',
+  hanYeongKey: '输入法切换键',
+  hostPermissions: '主机安全权限',
+  permRemote: '允许远程桌面与输入控制',
+  permFiles: '允许文件浏览与流媒体',
+  permWrite: '允许文件上传、重命名与删除',
+  permClipboard: '允许双向剪贴板同步',
+  permAudio: '允许系统音频实时回传',
+  saved: '已保存',
+  copyCode: '复制配对码',
+  copied: '已复制到剪贴板',
+  codeRotated: '已生成新的 10 位配对码',
+  themeAutoDesc: '自动跟随操作系统深浅色外观',
+  themeDarkDesc: '曜石暗黑 Studio 专业工作区',
+  themeLightDesc: '通透浅色 Studio 专业工作区',
+  permRemoteDesc: '远程屏幕流传输与鼠标键盘控制',
+  permFilesDesc: '浏览共享目录、在线预览与下载',
+  permWriteDesc: '上传文件、新建文件夹、重命名及删除',
+  permClipboardDesc: '主机与控制端双向文本剪贴板同步',
+  permAudioDesc: '实时回传主机系统音频流',
+  dropFilesHere: '拖拽文件到此处即可立即上传',
+  monitorMap: '多显示器拓扑',
+  fpsHistory: '帧率历史 (FPS)',
+  rttHistory: '网络延迟 (ms)',
+  displaySwitched: '已切换显示器',
+  clipboardSynced: '剪贴板已同步',
+  reconnecting: '正在重新连接视频流…',
+  fileRenamed: '已重命名',
+  fileDeleted: '已删除',
+  folderCreated: '文件夹已创建',
+  uploadComplete: '上传完成',
+  uploadFailed: '上传失败',
+  policyUpdated: '仲裁策略已更新',
+  roleUpdated: '会话角色已更新',
+  viewerKicked: '已断开该控制端',
+  folderPinned: '已添加到收藏夹',
+  studioBadge: 'Studio v0.6',
+  selectAll: '全选',
+  selectedCount: '项已选',
+  batchDownload: '批量下载',
+  batchDelete: '批量删除',
+  writableBadge: '允许写入',
+  readOnlyBadge: '只读模式',
+  shortcutHint: '↑↓ 移动 · Space 选中 · Ctrl+A 全选 · Enter 打开 · Backspace 上级 · F2 重命名 · F7 新建 · Del 删除',
+  trustZeroCloud: '零云端锁定',
+  trustControlIsland: '110µs 控制岛',
+  trustHwCodec: '硬件 H.264 加速',
+  trustEd25519: 'Ed25519 零信任',
 };
 
 export function detectLang(): Lang {
   const saved = localStorage.getItem('link_lang');
-  if (saved === 'ko' || saved === 'en') return saved;
-  return navigator.language.toLowerCase().startsWith('ko') ? 'ko' : 'en';
+  if (saved === 'ko' || saved === 'en' || saved === 'zh') return saved;
+  const nav = navigator.language.toLowerCase();
+  if (nav.startsWith('ko')) return 'ko';
+  if (nav.startsWith('zh')) return 'zh';
+  return 'en';
 }
 
 export function setLang(lang: Lang): void {
@@ -563,5 +794,7 @@ export function setLang(lang: Lang): void {
 }
 
 export function t(lang: Lang): Translations {
-  return lang === 'ko' ? ko : en;
+  if (lang === 'ko') return ko;
+  if (lang === 'zh') return zh;
+  return en;
 }

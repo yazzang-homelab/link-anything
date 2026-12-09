@@ -99,17 +99,30 @@ function renderAuthGate(errorMsg = '') {
         <select id="gate-lang" style="width:auto;padding:5px 10px;font-size:12px" aria-label="${escapeHtml(tr.language)}">
           <option value="ko" ${lang === 'ko' ? 'selected' : ''}>한국어</option>
           <option value="en" ${lang === 'en' ? 'selected' : ''}>English</option>
+          <option value="zh" ${lang === 'zh' ? 'selected' : ''}>简体中文</option>
         </select>
       </div>
     </header>
     <main class="auth-backdrop">
+      <svg class="auth-bg-net" viewBox="0 0 1440 820" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+        <path class="net-ln" stroke="#f8b47e" d="M-60 220 C 320 150, 740 290, 1500 180"/>
+        <path class="net-ln" stroke="#60a5fa" d="M-60 360 C 380 280, 780 430, 1500 320"/>
+        <path class="net-ln" stroke="#cbd5e1" d="M-60 510 C 340 440, 820 570, 1500 470"/>
+        <path class="net-ln" stroke="#2dd4bf" d="M-60 660 C 400 590, 840 710, 1500 610"/>
+      </svg>
       <div class="auth-wrap">
         <div class="auth-hero">
           <div class="auth-logo-glow">
             <img src="./icon.svg" alt="">
           </div>
-          <h1 style="margin:0;font-size:24px;letter-spacing:-0.02em">${escapeHtml(tr.pairTitle)}</h1>
-          <p style="margin:0;color:var(--muted);font-size:13.5px;max-width:380px;line-height:1.5">${escapeHtml(tr.tagline)}</p>
+          <h1 style="margin:0;font-size:26px;letter-spacing:-0.02em">${escapeHtml(tr.pairTitle)}</h1>
+          <p class="auth-tagline-bar">${escapeHtml(tr.tagline)}</p>
+          <div class="auth-trust-strip">
+            <span class="trust-pill">${icon('shield', 12)} ${escapeHtml(tr.trustEd25519)}</span>
+            <span class="trust-pill cyan">${icon('sliders', 12)} ${escapeHtml(tr.trustControlIsland)}</span>
+            <span class="trust-pill">${icon('monitor', 12)} ${escapeHtml(tr.trustHwCodec)}</span>
+            <span class="trust-pill">${icon('globe', 12)} ${escapeHtml(tr.trustZeroCloud)}</span>
+          </div>
         </div>
         <div class="auth-card">
           <p style="margin:0 0 16px;color:var(--muted);font-size:13px;text-align:center">${escapeHtml(tr.pairSubtitle)}</p>

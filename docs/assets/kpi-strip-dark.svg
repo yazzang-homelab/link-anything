@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 148" width="1280" height="148" role="img" aria-label="Executive KPI Metrics">
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <!-- Card 1 -->
+    <rect x="0" y="4" width="304" height="140" rx="16" fill="#0f172a" stroke="#1e3a5f" stroke-width="1.5"/>
+    <text x="24" y="34" font-size="11" font-weight="700" letter-spacing="0.1em" fill="#38bdf8">CONTROL ISLAND INPUT</text>
+    <text x="24" y="84" font-size="42" font-weight="800" fill="#ffffff">110 <tspan font-size="20" fill="#94a3b8">µs</tspan></text>
+    <text x="24" y="114" font-size="13" fill="#94a3b8">Host inject p50 (p99: 542 µs)</text>
+
+    <!-- Card 2 -->
+    <rect x="325" y="4" width="304" height="140" rx="16" fill="#1c140e" stroke="#9a4a16" stroke-width="1.5"/>
+    <text x="349" y="34" font-size="11" font-weight="700" letter-spacing="0.1em" fill="#f8b47e">DISPOSABLE VIDEO ISOLATION</text>
+    <text x="349" y="84" font-size="42" font-weight="800" fill="#fb923c">0 <tspan font-size="20" fill="#fdba74">Stalls</tspan></text>
+    <text x="349" y="114" font-size="13" fill="#cbd5e1">Dedicated /ws/control · 15B wire</text>
+
+    <!-- Card 3 -->
+    <rect x="650" y="4" width="304" height="140" rx="16" fill="#0f172a" stroke="#1d4ed8" stroke-width="1.5"/>
+    <text x="674" y="34" font-size="11" font-weight="700" letter-spacing="0.1em" fill="#60a5fa">ALL-TO-ALL MATRIX</text>
+    <text x="674" y="84" font-size="42" font-weight="800" fill="#ffffff">5 <tspan font-size="20" fill="#94a3b8">OS</tspan></text>
+    <text x="674" y="114" font-size="13" fill="#94a3b8">Linux · macOS · Win · iOS · Android</text>
+
+    <!-- Card 4 -->
+    <rect x="975" y="4" width="305" height="140" rx="16" fill="#0d1d1c" stroke="#0f8a7e" stroke-width="1.5"/>
+    <text x="999" y="34" font-size="11" font-weight="700" letter-spacing="0.1em" fill="#5eead4">ZERO CLOUD LOCK-IN</text>
+    <text x="999" y="84" font-size="42" font-weight="800" fill="#2dd4bf">1 <tspan font-size="20" fill="#99f6e4">Binary</tspan></text>
+    <text x="999" y="114" font-size="13" fill="#cbd5e1">Native GUI + Daemon + Embedded PWA</text>
+  </g>
+</svg>
