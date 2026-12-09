@@ -295,7 +295,6 @@ pub struct FfmpegHwEncoder {
     cached_sps: Option<Vec<u8>>,
     cached_pps: Option<Vec<u8>>,
     force_next_idr: bool,
-    needs_pipeline_prime: bool,
     frames_since_idr: u64,
     last_idr_at: Instant,
 }
@@ -343,7 +342,6 @@ impl FfmpegHwEncoder {
             cached_sps: None,
             cached_pps: None,
             force_next_idr: true,
-            needs_pipeline_prime: false,
             frames_since_idr: 0,
             last_idr_at: Instant::now(),
         }
@@ -568,7 +566,7 @@ fn build_ffmpeg_hw_args(
                 "-rate_control".into(),
                 "cbr".into(),
                 "-scenario".into(),
-                "low_latency".into(),
+                "live_streaming".into(),
                 "-b:v".into(),
                 kbps_str,
                 "-pix_fmt".into(),
@@ -687,51 +685,47 @@ impl VideoEncoder for FfmpegHwEncoder {
             self.spawn_process(frame.width, frame.height)?;
         }
 
-        let already_primed = self.needs_pipeline_prime;
         let frames_since_idr = self.frames_since_idr;
-        let mut mark_primed = false;
 
         let proc_ref = self.process.as_mut().expect("ffmpeg process spawned");
         let Some(stdin) = proc_ref.stdin.as_mut() else {
             return Err(CaptureError::Encoder("ffmpeg stdin closed".into()));
         };
 
-        if let Err(e) = write_raw_frame_to_writer(stdin, frame) {
-            let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
-            self.process = None;
-            return Err(CaptureError::Encoder(format!(
-                "ffmpeg stdin write failed ({}): {e} [{err_msg}]",
-                self.encoder_name
-            )));
-        }
-
-        let recv_res = if need_spawn && already_primed {
+        let recv_res = if need_spawn {
+            // Stepped startup prime: wait 450ms after frame 1 so cold D3D11/AMF/QSV init (~300ms)
+            // completes cleanly without racing FFmpeg's async filter/encoder queues, then write up
+            // to 2 prime frames if the hardware pipeline buffers initial frames before flushing AU #1.
+            let prime_waits_ms = [450u64, 450u64, 1500u64];
+            let mut last_res = Err(RecvTimeoutError::Timeout);
+            for (idx, wait_ms) in prime_waits_ms.iter().enumerate() {
+                if let Err(e) = write_raw_frame_to_writer(stdin, frame) {
+                    let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
+                    self.process = None;
+                    return Err(CaptureError::Encoder(format!(
+                        "ffmpeg stdin write failed on prime {} ({}): {e} [{err_msg}]",
+                        idx + 1,
+                        self.encoder_name
+                    )));
+                }
+                match proc_ref.au_rx.recv_timeout(Duration::from_millis(*wait_ms)) {
+                    Err(RecvTimeoutError::Timeout) if idx + 1 < prime_waits_ms.len() => continue,
+                    other => {
+                        last_res = other;
+                        break;
+                    }
+                }
+            }
+            last_res
+        } else {
             if let Err(e) = write_raw_frame_to_writer(stdin, frame) {
                 let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
                 self.process = None;
                 return Err(CaptureError::Encoder(format!(
-                    "ffmpeg prime write failed ({}): {e} [{err_msg}]",
+                    "ffmpeg stdin write failed ({}): {e} [{err_msg}]",
                     self.encoder_name
                 )));
             }
-            proc_ref.au_rx.recv_timeout(Duration::from_millis(2000))
-        } else if need_spawn {
-            match proc_ref.au_rx.recv_timeout(Duration::from_millis(150)) {
-                Err(RecvTimeoutError::Timeout) => {
-                    mark_primed = true;
-                    if let Err(e) = write_raw_frame_to_writer(stdin, frame) {
-                        let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
-                        self.process = None;
-                        return Err(CaptureError::Encoder(format!(
-                            "ffmpeg prime write failed ({}): {e} [{err_msg}]",
-                            self.encoder_name
-                        )));
-                    }
-                    proc_ref.au_rx.recv_timeout(Duration::from_millis(2000))
-                }
-                other => other,
-            }
-        } else {
             let timeout = if frames_since_idr == 0 {
                 Duration::from_millis(2000)
             } else {
@@ -739,10 +733,6 @@ impl VideoEncoder for FfmpegHwEncoder {
             };
             proc_ref.au_rx.recv_timeout(timeout)
         };
-
-        if mark_primed {
-            self.needs_pipeline_prime = true;
-        }
 
         match recv_res {
             Ok((au_bytes, _has_idr)) => {
@@ -2064,17 +2054,36 @@ pub fn probe_working_hw_encoder() -> Option<String> {
                     continue;
                 }
                 let mut enc = FfmpegHwEncoder::new(candidate, 1500, 30, 256);
-                let Ok(pkt) = enc.encode_h264(&test_frame) else {
-                    continue;
+                let pkt = match enc.encode_h264(&test_frame) {
+                    Ok(pkt) => pkt,
+                    Err(e) => {
+                        tracing::debug!(encoder = %candidate, error = %e, "HW H.264 probe candidate failed");
+                        continue;
+                    }
                 };
                 if pkt.data.is_empty() {
+                    tracing::debug!(encoder = %candidate, "HW H.264 probe produced empty bitstream");
                     continue;
                 }
                 if let Ok(mut dec) = openh264::decoder::Decoder::new() {
-                    if let Ok(Some(yuv)) = dec.decode(&pkt.data) {
-                        if yuv.dimensions() == (256, 256) {
+                    match dec.decode(&pkt.data) {
+                        Ok(Some(yuv)) if yuv.dimensions() == (256, 256) => {
                             tracing::info!(encoder = %candidate, "Hardware H.264 encoder active");
                             return Some(candidate.to_string());
+                        }
+                        Ok(other) => {
+                            tracing::debug!(
+                                encoder = %candidate,
+                                decoded = ?other.map(|y| y.dimensions()),
+                                "HW H.264 probe output did not yield 256x256 frame"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                encoder = %candidate,
+                                error = %e,
+                                "HW H.264 probe output failed OpenH264 decode check"
+                            );
                         }
                     }
                 }
@@ -2428,6 +2437,7 @@ mod tests {
 
         let mf = build_ffmpeg_hw_args("h264_mf", 1920, 1080, 1920, 1080, 6000, 60, false);
         assert!(!mf.iter().any(|a| a == "-profile:v"));
+        assert!(mf.windows(2).any(|w| w == ["-scenario", "live_streaming"]));
         assert!(!mf.iter().any(|a| a == "-bsf:v"));
     }
 
