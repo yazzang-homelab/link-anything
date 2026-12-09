@@ -133,11 +133,14 @@ jobs:
         run: ./gradlew --no-daemon :app:bundleRelease :app:assembleRelease -PversionCode="$VERSION_CODE"
 
       - name: Verify signatures
+        shell: bash
         run: |
+          set -euo pipefail
           build_tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
           "${build_tools}apksigner" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk \
-            | grep -E 'Verified using|Signer #1 certificate (DN|SHA-256)'
-          jarsigner -verify app/build/outputs/bundle/release/app-release.aab | tail -1
+            | grep -E 'Verified using v2|certificate (DN|SHA-256)'
+          jarsigner -verify app/build/outputs/bundle/release/app-release.aab | grep -F 'jar verified.'
+          keytool -printcert -jarfile app/build/outputs/bundle/release/app-release.aab | grep -E 'Owner:|SHA256:'
 
       - name: Remove keystore
         if: always()
