@@ -58,13 +58,17 @@ impl AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let upload_route = Router::new()
+        .route("/api/files/upload", post(files::upload_files))
+        .layer(axum::extract::DefaultBodyLimit::disable());
+
     let protected = Router::new()
         .route("/api/host", get(get_host_info))
         .route("/api/files/roots", get(files::get_roots))
         .route("/api/files/list", get(files::list_dir))
         .route("/api/files/download", get(files::download_file))
         .route("/api/files/thumbnail", get(files::thumbnail))
-        .route("/api/files/upload", post(files::upload_files))
+        .merge(upload_route)
         .route("/api/files/mkdir", post(files::mkdir))
         .route("/api/files/rename", post(files::rename_item))
         .route("/api/files/item", delete(files::delete_item))

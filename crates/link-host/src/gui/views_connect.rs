@@ -13,7 +13,7 @@ use super::icons::{draw_icon, os_icon, Icon};
 use super::peers::PeerSource;
 use super::theme::{self, semibold_family, ThemePalette};
 use super::viewer::{
-    egui_key_to_web_code, modifiers_from_egui, resolve_default_display_id, ViewerPhase,
+    modifiers_from_egui, resolve_default_display_id, resolve_egui_key_code, ViewerPhase,
 };
 use super::widgets::{
     icon_button, monitor_topology_map, pill_badge, primary_cta_button, pulsing_dot,
@@ -966,6 +966,29 @@ impl LinkAnythingApp {
 
         let wants_kb = ui.ctx().wants_keyboard_input() || palette_open;
         let suppress_mods = self.hotkey_tracker.should_suppress_modifiers(cur_mods);
+        let kb_active = self.capture_keyboard && self.viewer_focused && !wants_kb;
+        let has_non_ascii_text = kb_active
+            && events
+                .iter()
+                .any(|ev| matches!(ev, egui::Event::Text(t) if !t.is_empty() && !t.is_ascii()));
+        let dispatched_key_down = kb_active
+            && events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key {
+                        key,
+                        physical_key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if resolve_egui_key_code(*key, *physical_key).is_some()
+                        && !(has_non_ascii_text
+                            && !modifiers.ctrl
+                            && !modifiers.alt
+                            && !modifiers.mac_cmd)
+                )
+            });
+        let has_ctrl_alt_cmd = cur_mods.ctrl || cur_mods.alt || cur_mods.mac_cmd;
 
         for ev in events {
             match ev {
@@ -1024,16 +1047,24 @@ impl LinkAnythingApp {
                 }
                 egui::Event::Key {
                     key,
+                    physical_key,
                     pressed,
-                    repeat,
                     modifiers,
                     ..
                 } => {
-                    if self.capture_keyboard && self.viewer_focused && !repeat && !wants_kb {
+                    if kb_active {
+                        if pressed
+                            && has_non_ascii_text
+                            && !modifiers.ctrl
+                            && !modifiers.alt
+                            && !modifiers.mac_cmd
+                        {
+                            continue;
+                        }
                         if !suppress_mods {
                             sync_modifier_diff_tx(&ctrl_tx, &mut self.prev_modifiers, modifiers);
                         }
-                        if let Some(code) = egui_key_to_web_code(key) {
+                        if let Some(code) = resolve_egui_key_code(key, physical_key) {
                             let key_name = format!("{key:?}");
                             if pressed {
                                 self.held_remote_keys.insert(key, (code, key_name.clone()));
@@ -1051,16 +1082,55 @@ impl LinkAnythingApp {
                         }
                     }
                 }
-                egui::Event::Text(text) | egui::Event::Paste(text)
-                    if self.capture_keyboard
-                        && self.viewer_focused
-                        && !wants_kb
-                        && !text.is_empty()
-                        && (!text.is_ascii()
-                            || !text.chars().all(|c| c.is_ascii_alphanumeric())) =>
+                egui::Event::Text(text)
+                    if kb_active
+                        && should_forward_text_event(
+                            &text,
+                            false,
+                            dispatched_key_down,
+                            has_ctrl_alt_cmd,
+                        ) =>
                 {
                     if let Some(s) = self.session.as_ref() {
                         s.send_text(text);
+                    }
+                }
+                egui::Event::Paste(text)
+                    if kb_active
+                        && should_forward_text_event(
+                            &text,
+                            true,
+                            dispatched_key_down,
+                            has_ctrl_alt_cmd,
+                        ) =>
+                {
+                    if let Some(s) = self.session.as_ref() {
+                        s.send_text(text);
+                    }
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(text)) if kb_active && !text.is_empty() => {
+                    if let Some(s) = self.session.as_ref() {
+                        s.send_text(text);
+                    }
+                }
+                egui::Event::Copy if kb_active => {
+                    if let Some(s) = self.session.as_ref() {
+                        let mod_code = if cfg!(target_os = "macos") {
+                            "MetaLeft"
+                        } else {
+                            "ControlLeft"
+                        };
+                        send_key_combo(s, &[mod_code, "KeyC"]);
+                    }
+                }
+                egui::Event::Cut if kb_active => {
+                    if let Some(s) = self.session.as_ref() {
+                        let mod_code = if cfg!(target_os = "macos") {
+                            "MetaLeft"
+                        } else {
+                            "ControlLeft"
+                        };
+                        send_key_combo(s, &[mod_code, "KeyX"]);
                     }
                 }
                 _ => {}
@@ -1070,5 +1140,65 @@ impl LinkAnythingApp {
         if self.capture_keyboard && self.viewer_focused && !wants_kb && !suppress_mods {
             sync_modifier_diff_tx(&ctrl_tx, &mut self.prev_modifiers, cur_mods);
         }
+    }
+}
+
+pub(crate) fn should_forward_text_event(
+    text: &str,
+    is_paste: bool,
+    dispatched_key_down: bool,
+    has_ctrl_alt_cmd: bool,
+) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    if !text.is_ascii() {
+        return true;
+    }
+    if is_paste {
+        return !dispatched_key_down;
+    }
+    if has_ctrl_alt_cmd && dispatched_key_down {
+        return false;
+    }
+    !dispatched_key_down
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_forward_text_event;
+    use crate::gui::viewer::resolve_egui_key_code;
+
+    #[test]
+    fn suppresses_duplicate_ascii_punctuation_and_space_when_key_dispatched() {
+        for ch in [".", ",", "/", "-", ";", "'", "[", "]", "\\", " ", "!", "@"] {
+            assert!(
+                !should_forward_text_event(ch, false, true, false),
+                "expected {ch:?} not to double-fire when Key was dispatched"
+            );
+        }
+    }
+
+    #[test]
+    fn forwards_unmapped_ascii_unicode_ime_and_paste_cleanly() {
+        assert!(should_forward_text_event(".", false, false, false));
+        assert!(should_forward_text_event("한", false, true, false));
+        assert!(should_forward_text_event("한글", false, false, false));
+        assert!(should_forward_text_event("hello", true, false, true));
+        assert!(!should_forward_text_event("hello", true, true, true));
+        assert!(!should_forward_text_event("", false, false, false));
+    }
+
+    #[test]
+    fn resolves_key_code_with_physical_key_fallback() {
+        assert_eq!(
+            resolve_egui_key_code(egui::Key::Period, Some(egui::Key::Period)),
+            Some("Period")
+        );
+        assert_eq!(
+            resolve_egui_key_code(egui::Key::F24, Some(egui::Key::Num1)),
+            Some("Digit1")
+        );
+        assert_eq!(resolve_egui_key_code(egui::Key::F24, None), None);
     }
 }

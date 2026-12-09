@@ -1525,8 +1525,30 @@ pub async fn download_remote_file(
     remote_path: String,
     filename: String,
 ) -> Result<PathBuf> {
-    let client = build_http_client(300)?;
-    let resp = client
+    let download_dir = default_home_dir().join("Downloads").join("link-anything");
+    download_remote_file_to_dir(
+        base_url,
+        token,
+        remote_path,
+        filename,
+        download_dir,
+        false,
+        |_| {},
+    )
+    .await
+}
+
+pub async fn download_remote_file_to_dir(
+    base_url: String,
+    token: String,
+    remote_path: String,
+    filename: String,
+    dest_dir: PathBuf,
+    overwrite: bool,
+    mut on_chunk: impl FnMut(u64),
+) -> Result<PathBuf> {
+    let client = build_http_client(3600)?;
+    let mut resp = client
         .get(format!("{base_url}/api/files/download"))
         .bearer_auth(&token)
         .query(&[("path", remote_path)])
@@ -1537,13 +1559,34 @@ pub async fn download_remote_file(
         let body = resp.text().await.unwrap_or_default();
         bail!("Download failed ({status}): {body}");
     }
-    let bytes = resp.bytes().await?;
 
-    let download_dir = default_home_dir().join("Downloads").join("link-anything");
-    tokio::fs::create_dir_all(&download_dir).await?;
+    tokio::fs::create_dir_all(&dest_dir).await?;
     let safe_name = sanitize_download_name(&filename);
-    let target = unique_destination(&download_dir, &safe_name);
-    tokio::fs::write(&target, &bytes).await?;
+    let target = if overwrite {
+        dest_dir.join(&safe_name)
+    } else {
+        unique_destination(&dest_dir, &safe_name)
+    };
+
+    let mut file = tokio::fs::File::create(&target).await?;
+    use tokio::io::AsyncWriteExt;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if let Err(e) = file.write_all(&chunk).await {
+                    let _ = tokio::fs::remove_file(&target).await;
+                    return Err(e.into());
+                }
+                on_chunk(chunk.len() as u64);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&target).await;
+                return Err(e.into());
+            }
+        }
+    }
+    file.flush().await?;
     Ok(target)
 }
 
@@ -1556,7 +1599,7 @@ pub async fn upload_remote_files(
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    let client = build_http_client(300)?;
+    let client = build_http_client(3600)?;
     let mut form = reqwest::multipart::Form::new();
     for (name, data) in files {
         let part = reqwest::multipart::Part::bytes(data).file_name(name);
@@ -1581,21 +1624,396 @@ pub async fn upload_remote_files(
     Ok(uploaded)
 }
 
+pub async fn upload_local_file_streaming(
+    base_url: String,
+    token: String,
+    remote_dir: String,
+    local_path: PathBuf,
+) -> Result<(String, u64)> {
+    let filename = local_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "upload.bin".to_string());
+    let file = tokio::fs::File::open(&local_path).await?;
+    let len = file.metadata().await?.len();
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let body = reqwest::Body::wrap_stream(stream);
+    let part = reqwest::multipart::Part::stream_with_length(body, len).file_name(filename.clone());
+    let form = reqwest::multipart::Form::new().part("file", part);
+
+    let client = build_http_client(3600)?;
+    let resp = client
+        .post(format!("{base_url}/api/files/upload"))
+        .bearer_auth(&token)
+        .query(&[("dir", remote_dir)])
+        .multipart(form)
+        .send()
+        .await?;
+    let _: serde_json::Value = parse_api_json(resp).await?;
+    Ok((filename, len))
+}
+
+pub async fn create_remote_folder_opts(
+    base_url: String,
+    token: String,
+    dir: String,
+    name: String,
+    exist_ok: bool,
+) -> Result<String> {
+    let client = build_http_client(15)?;
+    let resp = client
+        .post(format!("{base_url}/api/files/mkdir"))
+        .bearer_auth(&token)
+        .json(&json!({ "dir": dir, "name": name, "exist_ok": exist_ok }))
+        .send()
+        .await?;
+    let val: serde_json::Value = parse_api_json(resp).await?;
+    Ok(val["created"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_default())
+}
+
 pub async fn create_remote_folder(
     base_url: String,
     token: String,
     dir: String,
     name: String,
 ) -> Result<()> {
-    let client = build_http_client(15)?;
-    let resp = client
-        .post(format!("{base_url}/api/files/mkdir"))
-        .bearer_auth(&token)
-        .json(&json!({ "dir": dir, "name": name }))
-        .send()
-        .await?;
-    let _: serde_json::Value = parse_api_json(resp).await?;
-    Ok(())
+    create_remote_folder_opts(base_url, token, dir, name, false)
+        .await
+        .map(|_| ())
+}
+
+pub async fn transfer_local_to_remote(
+    base_url: String,
+    token: String,
+    items: Vec<super::file_commander::TransferSourceItem>,
+    remote_dest_dir: String,
+    progress_cb: impl Fn(super::file_commander::TransferProgress) + Send + Sync,
+) -> super::file_commander::TransferSummary {
+    use super::file_commander::{TransferDirection, TransferProgress, TransferSummary};
+    use std::collections::HashMap;
+
+    struct LocalFileTask {
+        local_path: PathBuf,
+        rel_dir: Vec<String>,
+        name: String,
+        size: u64,
+    }
+
+    let mut dirs_to_create: Vec<Vec<String>> = Vec::new();
+    let mut files_to_upload: Vec<LocalFileTask> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    fn walk_local(
+        path: &Path,
+        rel_dir: &[String],
+        depth: usize,
+        dirs_out: &mut Vec<Vec<String>>,
+        files_out: &mut Vec<LocalFileTask>,
+        total_bytes: &mut u64,
+        errors: &mut Vec<String>,
+    ) {
+        if depth > 32 {
+            errors.push(format!("최대 폴더 깊이 초과: {}", path.display()));
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            errors.push(format!("읽기 실패: {}", path.display()));
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.is_empty() {
+            return;
+        }
+        if meta.is_dir() {
+            let mut next_rel = rel_dir.to_vec();
+            next_rel.push(name);
+            dirs_out.push(next_rel.clone());
+            match std::fs::read_dir(path) {
+                Ok(rd) => {
+                    for entry in rd.flatten() {
+                        walk_local(
+                            &entry.path(),
+                            &next_rel,
+                            depth + 1,
+                            dirs_out,
+                            files_out,
+                            total_bytes,
+                            errors,
+                        );
+                    }
+                }
+                Err(e) => errors.push(format!("폴더 열기 실패 ({}): {e}", path.display())),
+            }
+        } else if meta.is_file() {
+            let sz = meta.len();
+            *total_bytes = total_bytes.saturating_add(sz);
+            files_out.push(LocalFileTask {
+                local_path: path.to_path_buf(),
+                rel_dir: rel_dir.to_vec(),
+                name,
+                size: sz,
+            });
+        }
+    }
+
+    for item in &items {
+        walk_local(
+            Path::new(&item.path),
+            &[],
+            0,
+            &mut dirs_to_create,
+            &mut files_to_upload,
+            &mut total_bytes,
+            &mut errors,
+        );
+    }
+
+    let total_files = files_to_upload.len();
+    let mut remote_dir_map: HashMap<Vec<String>, String> = HashMap::new();
+    remote_dir_map.insert(Vec::new(), remote_dest_dir.clone());
+
+    let mut dirs_ok = 0usize;
+    let mut aborted_forbidden = false;
+
+    for rel in &dirs_to_create {
+        let Some((name, parent_rel)) = rel.split_last() else {
+            continue;
+        };
+        let Some(parent_remote) = remote_dir_map.get(parent_rel).cloned() else {
+            continue;
+        };
+        progress_cb(TransferProgress {
+            direction: TransferDirection::LocalToRemote,
+            total_files: total_files.max(1),
+            completed_files: 0,
+            bytes_done: 0,
+            bytes_total: total_bytes,
+            current_item: format!("폴더 생성: {name}"),
+        });
+        match create_remote_folder_opts(
+            base_url.clone(),
+            token.clone(),
+            parent_remote,
+            name.clone(),
+            true,
+        )
+        .await
+        {
+            Ok(created_path) if !created_path.is_empty() => {
+                remote_dir_map.insert(rel.clone(), created_path);
+                dirs_ok += 1;
+            }
+            Ok(_) => {
+                dirs_ok += 1;
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let is_forbidden =
+                    msg.contains("File modification disabled by host") || msg.contains("403");
+                errors.push(msg);
+                if is_forbidden {
+                    aborted_forbidden = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut files_ok = 0usize;
+    let mut bytes_done = 0u64;
+
+    if !aborted_forbidden {
+        for task in files_to_upload {
+            let Some(target_remote_dir) = remote_dir_map.get(&task.rel_dir).cloned() else {
+                continue;
+            };
+            progress_cb(TransferProgress {
+                direction: TransferDirection::LocalToRemote,
+                total_files: total_files.max(1),
+                completed_files: files_ok,
+                bytes_done,
+                bytes_total: total_bytes,
+                current_item: task.name.clone(),
+            });
+            match upload_local_file_streaming(
+                base_url.clone(),
+                token.clone(),
+                target_remote_dir,
+                task.local_path,
+            )
+            .await
+            {
+                Ok((_, sent)) => {
+                    files_ok += 1;
+                    bytes_done = bytes_done.saturating_add(sent.max(task.size));
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let is_forbidden =
+                        msg.contains("File modification disabled by host") || msg.contains("403");
+                    errors.push(format!("{}: {msg}", task.name));
+                    if is_forbidden {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    TransferSummary {
+        direction: TransferDirection::LocalToRemote,
+        files_ok,
+        dirs_ok,
+        bytes: bytes_done,
+        errors,
+        dest_dir: remote_dest_dir,
+    }
+}
+
+pub async fn transfer_remote_to_local(
+    base_url: String,
+    token: String,
+    items: Vec<super::file_commander::TransferSourceItem>,
+    local_dest_dir: PathBuf,
+    progress_cb: impl Fn(super::file_commander::TransferProgress) + Send + Sync,
+) -> super::file_commander::TransferSummary {
+    use super::file_commander::{TransferDirection, TransferProgress, TransferSummary};
+
+    struct RemoteFileTask {
+        remote_path: String,
+        filename: String,
+        target_dir: PathBuf,
+    }
+
+    let mut local_dirs: Vec<PathBuf> = Vec::new();
+    let mut files_to_download: Vec<RemoteFileTask> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    // BFS traversal of selected remote items (max depth 32)
+    let mut queue: Vec<(String, PathBuf, usize)> = Vec::new();
+    for item in items {
+        if item.is_dir {
+            let safe = sanitize_download_name(&item.name);
+            let sub = local_dest_dir.join(safe);
+            local_dirs.push(sub.clone());
+            queue.push((item.path, sub, 0));
+        } else {
+            files_to_download.push(RemoteFileTask {
+                remote_path: item.path,
+                filename: item.name,
+                target_dir: local_dest_dir.clone(),
+            });
+        }
+    }
+
+    while let Some((remote_dir, local_dir, depth)) = queue.pop() {
+        if depth > 32 {
+            errors.push(format!("최대 폴더 깊이 초과: {remote_dir}"));
+            continue;
+        }
+        match fetch_remote_dir(
+            base_url.clone(),
+            token.clone(),
+            Some(remote_dir.clone()),
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(list) => {
+                for entry in list.entries {
+                    if entry.is_dir {
+                        let safe = sanitize_download_name(&entry.name);
+                        let sub = local_dir.join(safe);
+                        local_dirs.push(sub.clone());
+                        queue.push((entry.path, sub, depth + 1));
+                    } else {
+                        total_bytes = total_bytes.saturating_add(entry.size);
+                        files_to_download.push(RemoteFileTask {
+                            remote_path: entry.path,
+                            filename: entry.name,
+                            target_dir: local_dir.clone(),
+                        });
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("원격 폴더 조회 실패 ({remote_dir}): {e}")),
+        }
+    }
+
+    let mut dirs_ok = 0usize;
+    for d in &local_dirs {
+        match tokio::fs::create_dir_all(d).await {
+            Ok(()) => dirs_ok += 1,
+            Err(e) => errors.push(format!("로컬 폴더 생성 실패 ({}): {e}", d.display())),
+        }
+    }
+
+    let total_files = files_to_download.len();
+    let mut files_ok = 0usize;
+    let mut bytes_done = 0u64;
+
+    for task in files_to_download {
+        let cur_name = task.filename.clone();
+        progress_cb(TransferProgress {
+            direction: TransferDirection::RemoteToLocal,
+            total_files: total_files.max(1),
+            completed_files: files_ok,
+            bytes_done,
+            bytes_total: total_bytes,
+            current_item: cur_name.clone(),
+        });
+
+        let base_bytes = bytes_done;
+        let mut file_bytes = 0u64;
+        match download_remote_file_to_dir(
+            base_url.clone(),
+            token.clone(),
+            task.remote_path,
+            task.filename,
+            task.target_dir,
+            false,
+            |chunk_len| {
+                file_bytes = file_bytes.saturating_add(chunk_len);
+                progress_cb(TransferProgress {
+                    direction: TransferDirection::RemoteToLocal,
+                    total_files: total_files.max(1),
+                    completed_files: files_ok,
+                    bytes_done: base_bytes.saturating_add(file_bytes),
+                    bytes_total: total_bytes.max(base_bytes.saturating_add(file_bytes)),
+                    current_item: cur_name.clone(),
+                });
+            },
+        )
+        .await
+        {
+            Ok(_) => {
+                files_ok += 1;
+                bytes_done = base_bytes.saturating_add(file_bytes);
+            }
+            Err(e) => errors.push(format!("{cur_name}: {e}")),
+        }
+    }
+
+    TransferSummary {
+        direction: TransferDirection::RemoteToLocal,
+        files_ok,
+        dirs_ok,
+        bytes: bytes_done,
+        errors,
+        dest_dir: local_dest_dir.to_string_lossy().into_owned(),
+    }
 }
 
 pub async fn rename_remote_item(
@@ -1748,6 +2166,13 @@ pub fn egui_key_to_web_code(key: egui::Key) -> Option<&'static str> {
         Key::Backtick => "Backquote",
         _ => return None,
     })
+}
+
+pub fn resolve_egui_key_code(
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+) -> Option<&'static str> {
+    egui_key_to_web_code(key).or_else(|| physical_key.and_then(egui_key_to_web_code))
 }
 
 #[cfg(test)]

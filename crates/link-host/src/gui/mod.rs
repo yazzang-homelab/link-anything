@@ -1,4 +1,5 @@
 pub mod command_palette;
+pub(crate) mod file_commander;
 pub mod gl_video;
 pub mod hud;
 pub mod icon;
@@ -37,15 +38,21 @@ use crate::server::{build_router, collect_host_urls, is_tailscale_ipv4, AppState
 use crate::tls::load_or_create_tls_config;
 
 use self::command_palette::{render_command_palette, CommandPaletteState, PaletteAction};
+use self::file_commander::{
+    format_friendly_file_error, list_local_dir, local_delete, local_mkdir, local_rename,
+    local_roots, CommanderState, TransferDirection, TransferProgress, TransferSourceItem,
+    TransferSummary,
+};
 use self::gl_video::GlVideoRenderer;
 use self::hud::{render_fullscreen_hud, FullscreenHudState};
 use self::icons::{draw_icon, Icon};
 use self::peers::{discover_all_peers, DiscoveredPeer};
 use self::theme::{semibold_family, ThemeMode, ThemePalette};
 use self::viewer::{
-    connect_remote_session, create_remote_folder, delete_remote_item, download_remote_file,
-    fetch_remote_dir, fetch_remote_displays, fetch_remote_roots, normalize_target_url,
-    rename_remote_item, upload_remote_files, RemoteSessionHandle, ViewerPhase,
+    connect_remote_session, create_remote_folder, delete_remote_item, fetch_remote_dir,
+    fetch_remote_displays, fetch_remote_roots, normalize_target_url, rename_remote_item,
+    transfer_local_to_remote, transfer_remote_to_local, upload_remote_files, RemoteSessionHandle,
+    ViewerPhase,
 };
 use self::widgets::{
     icon_button, pill_badge, pulsing_dot, render_toasts, TelemetryHistory, ToastKind, ToastStack,
@@ -114,13 +121,24 @@ impl FileSortMode {
 enum AsyncEvent {
     PeersDiscovered(Vec<DiscoveredPeer>),
     DisplaysRefreshed(Result<Vec<DisplayInfo>>),
+    LocalDirLoaded(Result<FileListResponse>),
+    LocalOpFinished {
+        op: &'static str,
+        res: Result<String>,
+        reload_dir: String,
+    },
     RootsLoaded(Result<Vec<String>>),
     DirLoaded(Result<FileListResponse>),
-    FileDownloaded(Result<PathBuf>),
     FilesUploaded(Result<Vec<String>>, String),
     FolderCreated(Result<()>, String),
     ItemRenamed(Result<()>, String),
-    ItemDeleted(Result<()>, String),
+    RemoteBatchDeleted {
+        ok: usize,
+        errs: Vec<String>,
+        reload_dir: String,
+    },
+    TransferProgress(TransferProgress),
+    TransferFinished(TransferSummary),
 }
 
 pub(crate) struct RunningHost {
@@ -355,17 +373,8 @@ pub(crate) struct LinkAnythingApp {
     pub(crate) frame_events: Vec<egui::Event>,
     pub(crate) hud: FullscreenHudState,
 
-    // Remote files tab state
-    pub(crate) file_roots: Vec<String>,
-    pub(crate) file_list: Option<FileListResponse>,
-    pub(crate) files_loading: bool,
-    pub(crate) files_error: Option<String>,
-    pub(crate) new_folder_name: String,
-    pub(crate) files_search: String,
-    pub(crate) files_sort: FileSortMode,
-    pub(crate) renaming_path: Option<String>,
-    pub(crate) rename_draft: String,
-    pub(crate) confirm_delete_path: Option<(String, String)>,
+    // Dual-pane DOS file commander state
+    pub(crate) commander: CommanderState,
 
     // Doctor report cache
     pub(crate) doctor: DoctorReport,
@@ -453,18 +462,12 @@ impl LinkAnythingApp {
             hotkey_tracker: FullscreenHotkeyTracker::new(),
             frame_events: Vec::new(),
             hud: FullscreenHudState::new(Instant::now()),
-            file_roots: Vec::new(),
-            file_list: None,
-            files_loading: false,
-            files_error: None,
-            new_folder_name: String::new(),
-            files_search: String::new(),
-            files_sort: FileSortMode::Name,
-            renaming_path: None,
-            rename_draft: String::new(),
-            confirm_delete_path: None,
+            commander: CommanderState::default(),
             doctor,
         };
+
+        app.commander.left.roots = local_roots();
+        app.trigger_load_local_dir(None);
 
         if opts.start_host {
             app.start_host();
@@ -723,9 +726,7 @@ impl LinkAnythingApp {
         self.gl_video.reset();
         self.last_frame_seq = 0;
         self.last_session_active_display = None;
-        self.file_roots.clear();
-        self.file_list = None;
-        self.files_error = None;
+        self.commander.right.reset_remote();
     }
 
     pub(crate) fn select_remote_display(&mut self, display_id: String) {
@@ -771,6 +772,84 @@ impl LinkAnythingApp {
         sync_modifier_diff(sess, &mut self.prev_modifiers, egui::Modifiers::NONE);
     }
 
+    pub(crate) fn trigger_load_local_dir(&mut self, path: Option<String>) {
+        let target = path
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                if !self.commander.left.current_dir.is_empty() {
+                    Some(PathBuf::from(&self.commander.left.current_dir))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(crate::config::default_home_dir);
+        let sort = self.commander.left.sort;
+        let tx = self.async_tx.clone();
+        let ctx = self.ctx.clone();
+        self.commander.left.loading = true;
+        self.commander.left.error = None;
+
+        self.rt.spawn_blocking(move || {
+            let res = list_local_dir(&target, sort);
+            let _ = tx.send(AsyncEvent::LocalDirLoaded(res));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn trigger_local_mkdir(&mut self, dir: String, name: String) {
+        let tx = self.async_tx.clone();
+        let ctx = self.ctx.clone();
+        let reload_dir = dir.clone();
+        self.rt.spawn_blocking(move || {
+            let res = local_mkdir(PathBuf::from(&dir).as_path(), &name)
+                .map(|_| format!("새 폴더 '{name}'을(를) 생성했습니다."));
+            let _ = tx.send(AsyncEvent::LocalOpFinished {
+                op: "폴더 생성",
+                res,
+                reload_dir,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn trigger_local_rename(
+        &mut self,
+        path: String,
+        new_name: String,
+        reload_dir: String,
+    ) {
+        let tx = self.async_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let res = local_rename(PathBuf::from(&path).as_path(), &new_name)
+                .map(|_| format!("이름을 '{new_name}'(으)로 변경했습니다."));
+            let _ = tx.send(AsyncEvent::LocalOpFinished {
+                op: "이름 변경",
+                res,
+                reload_dir,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn trigger_local_delete(&mut self, paths: Vec<String>, reload_dir: String) {
+        if paths.is_empty() {
+            return;
+        }
+        let tx = self.async_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let res = local_delete(&paths).map(|n| format!("로컬 항목 {n}개를 삭제했습니다."));
+            let _ = tx.send(AsyncEvent::LocalOpFinished {
+                op: "삭제",
+                res,
+                reload_dir,
+            });
+            ctx.request_repaint();
+        });
+    }
+
     pub(crate) fn trigger_load_files(&mut self, path: Option<String>) {
         let Some(sess) = &self.session else {
             return;
@@ -781,39 +860,21 @@ impl LinkAnythingApp {
         let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
-        let sort_str = self.files_sort.as_api_str().to_string();
-        self.files_loading = true;
-        self.files_error = None;
+        let sort_str = self.commander.right.sort.as_api_str().to_string();
+        self.commander.right.loading = true;
+        self.commander.right.error = None;
 
         self.rt.spawn(async move {
             let roots_res = fetch_remote_roots(base_url.clone(), token.clone()).await;
             let first_root = roots_res.as_ref().ok().and_then(|r| r.first().cloned());
             let _ = tx.send(AsyncEvent::RootsLoaded(roots_res));
 
-            let target_path = path.or(first_root);
+            let target_path = path.filter(|s| !s.is_empty()).or(first_root);
             if let Some(p) = target_path {
                 let dir_res =
                     fetch_remote_dir(base_url, token, Some(p), Some(sort_str), None).await;
                 let _ = tx.send(AsyncEvent::DirLoaded(dir_res));
             }
-            ctx.request_repaint();
-        });
-    }
-
-    pub(crate) fn trigger_download_file(&mut self, remote_path: String, filename: String) {
-        let Some(sess) = &self.session else {
-            return;
-        };
-        let Some(token) = sess.current_token() else {
-            return;
-        };
-        let base_url = sess.current_base_url();
-        let tx = self.async_tx.clone();
-        let ctx = self.ctx.clone();
-        self.push_toast(ToastKind::Info, format!("'{filename}' 다운로드 중…"));
-        self.rt.spawn(async move {
-            let res = download_remote_file(base_url, token, remote_path, filename).await;
-            let _ = tx.send(AsyncEvent::FileDownloaded(res));
             ctx.request_repaint();
         });
     }
@@ -835,6 +896,96 @@ impl LinkAnythingApp {
         self.rt.spawn(async move {
             let res = upload_remote_files(base_url, token, dir.clone(), files).await;
             let _ = tx.send(AsyncEvent::FilesUploaded(res, dir));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn trigger_transfer_local_to_remote(
+        &mut self,
+        items: Vec<TransferSourceItem>,
+        remote_dest_dir: String,
+    ) {
+        if items.is_empty() || remote_dest_dir.is_empty() {
+            return;
+        }
+        if self.commander.transfer.is_some() {
+            self.push_toast(ToastKind::Warning, "이미 파일 전송이 진행 중입니다.");
+            return;
+        }
+        let Some(sess) = &self.session else {
+            self.push_toast(ToastKind::Warning, "원격 호스트에 먼저 연결하세요.");
+            return;
+        };
+        let Some(token) = sess.current_token() else {
+            return;
+        };
+        let base_url = sess.current_base_url();
+        let tx = self.async_tx.clone();
+        let ctx = self.ctx.clone();
+        self.commander.transfer = Some(TransferProgress {
+            direction: TransferDirection::LocalToRemote,
+            total_files: items.len().max(1),
+            completed_files: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            current_item: "전송 준비 중…".to_string(),
+        });
+
+        self.rt.spawn(async move {
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx.clone();
+            let summary =
+                transfer_local_to_remote(base_url, token, items, remote_dest_dir, move |prog| {
+                    let _ = tx_prog.send(AsyncEvent::TransferProgress(prog));
+                    ctx_prog.request_repaint();
+                })
+                .await;
+            let _ = tx.send(AsyncEvent::TransferFinished(summary));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn trigger_transfer_remote_to_local(
+        &mut self,
+        items: Vec<TransferSourceItem>,
+        local_dest_dir: PathBuf,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if self.commander.transfer.is_some() {
+            self.push_toast(ToastKind::Warning, "이미 파일 전송이 진행 중입니다.");
+            return;
+        }
+        let Some(sess) = &self.session else {
+            self.push_toast(ToastKind::Warning, "원격 호스트에 먼저 연결하세요.");
+            return;
+        };
+        let Some(token) = sess.current_token() else {
+            return;
+        };
+        let base_url = sess.current_base_url();
+        let tx = self.async_tx.clone();
+        let ctx = self.ctx.clone();
+        self.commander.transfer = Some(TransferProgress {
+            direction: TransferDirection::RemoteToLocal,
+            total_files: items.len().max(1),
+            completed_files: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            current_item: "전송 준비 중…".to_string(),
+        });
+
+        self.rt.spawn(async move {
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx.clone();
+            let summary =
+                transfer_remote_to_local(base_url, token, items, local_dest_dir, move |prog| {
+                    let _ = tx_prog.send(AsyncEvent::TransferProgress(prog));
+                    ctx_prog.request_repaint();
+                })
+                .await;
+            let _ = tx.send(AsyncEvent::TransferFinished(summary));
             ctx.request_repaint();
         });
     }
@@ -878,7 +1029,10 @@ impl LinkAnythingApp {
         });
     }
 
-    pub(crate) fn trigger_delete_item(&mut self, path: String, current_dir: String) {
+    pub(crate) fn trigger_remote_delete_batch(&mut self, paths: Vec<String>, current_dir: String) {
+        if paths.is_empty() {
+            return;
+        }
         let Some(sess) = &self.session else {
             return;
         };
@@ -889,8 +1043,19 @@ impl LinkAnythingApp {
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
-            let res = delete_remote_item(base_url, token, path).await;
-            let _ = tx.send(AsyncEvent::ItemDeleted(res, current_dir));
+            let mut ok = 0usize;
+            let mut errs = Vec::new();
+            for p in paths {
+                match delete_remote_item(base_url.clone(), token.clone(), p).await {
+                    Ok(()) => ok += 1,
+                    Err(e) => errs.push(e.to_string()),
+                }
+            }
+            let _ = tx.send(AsyncEvent::RemoteBatchDeleted {
+                ok,
+                errs,
+                reload_dir: current_dir,
+            });
             ctx.request_repaint();
         });
     }
@@ -934,28 +1099,37 @@ impl LinkAnythingApp {
                         self.push_toast(ToastKind::Error, format!("모니터 목록 갱신 실패: {e}"))
                     }
                 },
-                AsyncEvent::RootsLoaded(res) => match res {
-                    Ok(roots) => self.file_roots = roots,
+                AsyncEvent::LocalDirLoaded(res) => match res {
+                    Ok(list) => self.commander.left.apply_dir_listing(list),
                     Err(e) => {
-                        self.files_loading = false;
-                        self.files_error = Some(e.to_string());
+                        self.commander.left.loading = false;
+                        self.commander.left.error = Some(e.to_string());
                     }
                 },
-                AsyncEvent::DirLoaded(res) => {
-                    self.files_loading = false;
-                    match res {
-                        Ok(list) => self.file_list = Some(list),
-                        Err(e) => self.files_error = Some(e.to_string()),
+                AsyncEvent::LocalOpFinished {
+                    op,
+                    res,
+                    reload_dir,
+                } => match res {
+                    Ok(msg) => {
+                        self.push_toast(ToastKind::Success, msg);
+                        self.trigger_load_local_dir(Some(reload_dir));
                     }
-                }
-                AsyncEvent::FileDownloaded(res) => match res {
-                    Ok(path) => {
-                        self.push_toast(
-                            ToastKind::Success,
-                            format!("다운로드 완료: {}", path.display()),
-                        );
+                    Err(e) => self.push_toast(ToastKind::Error, format!("로컬 {op} 실패: {e}")),
+                },
+                AsyncEvent::RootsLoaded(res) => match res {
+                    Ok(roots) => self.commander.right.roots = roots,
+                    Err(e) => {
+                        self.commander.right.loading = false;
+                        self.commander.right.error = Some(e.to_string());
                     }
-                    Err(e) => self.push_toast(ToastKind::Error, format!("다운로드 실패: {e}")),
+                },
+                AsyncEvent::DirLoaded(res) => match res {
+                    Ok(list) => self.commander.right.apply_dir_listing(list),
+                    Err(e) => {
+                        self.commander.right.loading = false;
+                        self.commander.right.error = Some(e.to_string());
+                    }
                 },
                 AsyncEvent::FilesUploaded(res, dir) => match res {
                     Ok(names) => {
@@ -965,29 +1139,106 @@ impl LinkAnythingApp {
                         );
                         self.trigger_load_files(Some(dir));
                     }
-                    Err(e) => self.push_toast(ToastKind::Error, format!("업로드 실패: {e}")),
+                    Err(e) => self.push_toast(
+                        ToastKind::Error,
+                        format!(
+                            "업로드 실패: {}",
+                            format_friendly_file_error(&e.to_string())
+                        ),
+                    ),
                 },
                 AsyncEvent::FolderCreated(res, dir) => match res {
                     Ok(()) => {
-                        self.push_toast(ToastKind::Success, "새 폴더를 생성했습니다.");
+                        self.push_toast(ToastKind::Success, "원격 폴더를 생성했습니다.");
                         self.trigger_load_files(Some(dir));
                     }
-                    Err(e) => self.push_toast(ToastKind::Error, format!("폴더 생성 실패: {e}")),
+                    Err(e) => self.push_toast(
+                        ToastKind::Error,
+                        format!(
+                            "폴더 생성 실패: {}",
+                            format_friendly_file_error(&e.to_string())
+                        ),
+                    ),
                 },
                 AsyncEvent::ItemRenamed(res, dir) => match res {
                     Ok(()) => {
-                        self.push_toast(ToastKind::Success, "이름을 변경했습니다.");
+                        self.push_toast(ToastKind::Success, "원격 항목 이름을 변경했습니다.");
                         self.trigger_load_files(Some(dir));
                     }
-                    Err(e) => self.push_toast(ToastKind::Error, format!("이름 변경 실패: {e}")),
+                    Err(e) => self.push_toast(
+                        ToastKind::Error,
+                        format!(
+                            "이름 변경 실패: {}",
+                            format_friendly_file_error(&e.to_string())
+                        ),
+                    ),
                 },
-                AsyncEvent::ItemDeleted(res, dir) => match res {
-                    Ok(()) => {
-                        self.push_toast(ToastKind::Info, "항목을 삭제했습니다.");
-                        self.trigger_load_files(Some(dir));
+                AsyncEvent::RemoteBatchDeleted {
+                    ok,
+                    errs,
+                    reload_dir,
+                } => {
+                    if errs.is_empty() {
+                        self.push_toast(
+                            ToastKind::Info,
+                            format!("원격 항목 {ok}개를 삭제했습니다."),
+                        );
+                    } else {
+                        let first = format_friendly_file_error(&errs[0]);
+                        self.push_toast(
+                            ToastKind::Error,
+                            format!(
+                                "원격 삭제 오류 ({ok}개 성공 / {}개 실패): {first}",
+                                errs.len()
+                            ),
+                        );
                     }
-                    Err(e) => self.push_toast(ToastKind::Error, format!("삭제 실패: {e}")),
-                },
+                    self.trigger_load_files(Some(reload_dir));
+                }
+                AsyncEvent::TransferProgress(prog) => {
+                    self.commander.transfer = Some(prog);
+                }
+                AsyncEvent::TransferFinished(summary) => {
+                    self.commander.transfer = None;
+                    let dir_label = summary.direction.label();
+                    if summary.errors.is_empty() {
+                        self.push_toast(
+                            ToastKind::Success,
+                            format!(
+                                "{dir_label} 완료: 파일 {}개{} ({})",
+                                summary.files_ok,
+                                if summary.dirs_ok > 0 {
+                                    format!(", 폴더 {}개", summary.dirs_ok)
+                                } else {
+                                    String::new()
+                                },
+                                format_bytes(summary.bytes)
+                            ),
+                        );
+                    } else {
+                        let first = format_friendly_file_error(&summary.errors[0]);
+                        self.push_toast(
+                            ToastKind::Error,
+                            format!(
+                                "{dir_label} 중 오류 ({}개 성공 / {}개 실패): {first}",
+                                summary.files_ok,
+                                summary.errors.len()
+                            ),
+                        );
+                    }
+                    match summary.direction {
+                        TransferDirection::LocalToRemote => {
+                            if !summary.dest_dir.is_empty() {
+                                self.trigger_load_files(Some(summary.dest_dir));
+                            }
+                        }
+                        TransferDirection::RemoteToLocal => {
+                            if !summary.dest_dir.is_empty() {
+                                self.trigger_load_local_dir(Some(summary.dest_dir));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1140,7 +1391,7 @@ impl LinkAnythingApp {
                             None
                         },
                     ),
-                    (ActiveTab::Files, Icon::Folder, "원격 파일", None),
+                    (ActiveTab::Files, Icon::Folder, "파일 전송", None),
                     (ActiveTab::Doctor, Icon::Activity, "시스템 진단", None),
                 ];
 
@@ -1213,7 +1464,7 @@ impl LinkAnythingApp {
                         self.tab = tab;
                         if tab == ActiveTab::Files
                             && self.is_viewer_connected()
-                            && self.file_list.is_none()
+                            && self.commander.right.current_dir.is_empty()
                         {
                             self.trigger_load_files(None);
                         }
@@ -1280,7 +1531,10 @@ impl LinkAnythingApp {
         match action {
             PaletteAction::SwitchTab(t) => {
                 self.tab = t;
-                if t == ActiveTab::Files && self.is_viewer_connected() && self.file_list.is_none() {
+                if t == ActiveTab::Files
+                    && self.is_viewer_connected()
+                    && self.commander.right.current_dir.is_empty()
+                {
                     self.trigger_load_files(None);
                 }
             }

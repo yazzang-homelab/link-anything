@@ -345,7 +345,7 @@ pub async fn upload_files(
     let roots = state.store.shared_roots();
     let mut saved = Vec::new();
 
-    while let Some(field) = multipart
+    while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?
@@ -359,13 +359,30 @@ pub async fn upload_files(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "upload.bin".to_string());
         let dst = resolve_safe_new_child(&roots, &query.dir, &safe_name)?;
-        let data = field
-            .bytes()
-            .await
-            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-        tokio::fs::write(&dst, &data)
+        let mut file = tokio::fs::File::create(&dst)
             .await
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        use tokio::io::AsyncWriteExt;
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(e) = file.write_all(&chunk).await {
+                        let _ = tokio::fs::remove_file(&dst).await;
+                        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&dst).await;
+                    return Err(err(StatusCode::BAD_REQUEST, e.to_string()));
+                }
+            }
+        }
+        if let Err(e) = file.flush().await {
+            let _ = tokio::fs::remove_file(&dst).await;
+            return Err(err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        }
         saved.push(dst.to_string_lossy().into_owned());
     }
 
@@ -376,6 +393,8 @@ pub async fn upload_files(
 pub struct MkdirBody {
     pub dir: String,
     pub name: String,
+    #[serde(default)]
+    pub exist_ok: bool,
 }
 
 pub async fn mkdir(
@@ -384,10 +403,19 @@ pub async fn mkdir(
 ) -> Result<Json<serde_json::Value>, ApiErr> {
     ensure_write_allowed(&state)?;
     let dst = resolve_safe_new_child(&state.store.shared_roots(), &body.dir, &body.name)?;
+    if body.exist_ok && dst.is_dir() {
+        return Ok(Json(json!({
+            "created": dst.to_string_lossy(),
+            "existed": true
+        })));
+    }
     tokio::fs::create_dir(&dst)
         .await
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(json!({ "created": dst.to_string_lossy() })))
+    Ok(Json(json!({
+        "created": dst.to_string_lossy(),
+        "existed": false
+    })))
 }
 
 #[derive(Debug, Deserialize)]

@@ -36,7 +36,7 @@ openh264 = { workspace = true, optional = true }
 qrcode.workspace = true
 rand.workspace = true
 rcgen.workspace = true
-reqwest = { workspace = true, features = ["multipart"] }
+reqwest = { workspace = true, features = ["multipart", "stream"] }
 rust-embed.workspace = true
 rustls.workspace = true
 serde.workspace = true
