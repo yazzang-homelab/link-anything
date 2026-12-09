@@ -1,0 +1,29 @@
+# Gradle / Android Studio
+.gradle/
+build/
+app/build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+*.iml
+.idea/
+
+# Build outputs (never commit store binaries)
+*.apk
+*.aab
+*.apks
+*.idsig
+output-metadata.json
+
+# Signing material and store credentials stay OUTSIDE the repository
+*.jks
+*.keystore
+*.p12
+*.pk8
+*.pem
+key.properties
+keystore.properties
+signing.env
+*service-account*.json
+play-*.json

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Link Anything hosts run on LAN / Tailscale addresses and serve plain HTTP by default
+  (`link-anything host`), or HTTPS with a self-signed certificate (tls option).
+  Cleartext is therefore required. Only system CAs are trusted; self-signed hosts are
+  accepted per host after an explicit user decision (SHA-256 pinning, see TrustedCertStore).
+-->
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
+    <base-config
+        cleartextTrafficPermitted="true"
+        tools:ignore="InsecureBaseConfiguration">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

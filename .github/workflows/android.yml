@@ -1,0 +1,183 @@
+name: android
+
+# Pushes / PRs touching the Android app: unit tests + lint + debug APK (no secrets involved).
+# Manual runs (workflow_dispatch) additionally build the signed release AAB + APK with the upload key
+# and can upload the AAB to a Google Play track. Secrets are only ever read by the manual-only job.
+#
+# Repository secrets used by the `release` job:
+#   ANDROID_KEYSTORE_BASE64   base64 of the PKCS12 upload keystore
+#   ANDROID_KEYSTORE_PASSWORD keystore password
+#   ANDROID_KEY_ALIAS         key alias inside the keystore
+#   ANDROID_KEY_PASSWORD      key password (PKCS12: same as the keystore password)
+#   PLAY_SERVICE_ACCOUNT_JSON Google Play Android Publisher service-account JSON
+# Optional repository variable: ANDROID_APPLICATION_ID (defaults to mobile/android/gradle.properties).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mobile/android/**"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "mobile/android/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+    inputs:
+      play_track:
+        description: Upload the signed AAB to this Google Play track (none = build only)
+        type: choice
+        options: [none, internal, alpha, beta, production]
+        default: none
+      play_status:
+        description: draft keeps the release in Play Console; completed rolls it out / sends it to review
+        type: choice
+        options: [draft, completed]
+        default: draft
+      notes_en:
+        description: Release notes (en-US, max 500 chars)
+        required: false
+        default: ""
+      notes_ko:
+        description: Release notes (ko-KR, max 500 chars)
+        required: false
+        default: ""
+      notes_zh:
+        description: Release notes (zh-CN, max 500 chars)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  check:
+    name: Unit tests, lint, debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: mobile/android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Test, lint, assemble
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintRelease :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-reports
+          path: |
+            mobile/android/app/build/reports/
+            mobile/android/app/build/test-results/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: link-anything-debug-apk
+          path: mobile/android/app/build/outputs/apk/debug/*.apk
+
+  release:
+    name: Signed release (AAB + APK)
+    if: github.event_name == 'workflow_dispatch'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: mobile/android
+    env:
+      # Store builds use run_number * 1000 so they always outrank local/sideloaded builds.
+      VERSION_CODE: ${{ github.run_number }}000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Resolve application ID
+        id: app
+        env:
+          APP_ID_VAR: ${{ vars.ANDROID_APPLICATION_ID }}
+        run: |
+          app_id="${APP_ID_VAR:-$(sed -n 's/^linkAnything.applicationId=//p' gradle.properties)}"
+          [ -n "$app_id" ] || { echo "application ID not found"; exit 1; }
+          echo "id=$app_id" >> "$GITHUB_OUTPUT"
+          echo "applicationId $app_id, versionCode $VERSION_CODE"
+
+      - name: Restore upload keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          [ -n "$ANDROID_KEYSTORE_BASE64" ] || { echo "ANDROID_KEYSTORE_BASE64 secret is not set"; exit 1; }
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.p12"
+
+      - name: Build signed AAB + APK
+        env:
+          LINK_ANYTHING_APP_ID: ${{ steps.app.outputs.id }}
+          LINK_ANYTHING_UPLOAD_KEYSTORE: ${{ runner.temp }}/upload.p12
+          LINK_ANYTHING_UPLOAD_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          LINK_ANYTHING_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          LINK_ANYTHING_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon :app:bundleRelease :app:assembleRelease -PversionCode="$VERSION_CODE"
+
+      - name: Verify signatures
+        run: |
+          build_tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          "${build_tools}apksigner" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk \
+            | grep -E 'Verified using|Signer #1 certificate (DN|SHA-256)'
+          jarsigner -verify app/build/outputs/bundle/release/app-release.aab | tail -1
+
+      - name: Remove keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload.p12"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: link-anything-release
+          retention-days: 3
+          path: |
+            mobile/android/app/build/outputs/bundle/release/app-release.aab
+            mobile/android/app/build/outputs/apk/release/app-release.apk
+            mobile/android/app/build/outputs/mapping/release/mapping.txt
+
+      - uses: actions/setup-python@v5
+        if: inputs.play_track != 'none'
+        with:
+          python-version: "3.12"
+
+      - name: Upload to Google Play
+        if: inputs.play_track != 'none'
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          APP_ID: ${{ steps.app.outputs.id }}
+          TRACK: ${{ inputs.play_track }}
+          STATUS: ${{ inputs.play_status }}
+          NOTES_EN: ${{ inputs.notes_en }}
+          NOTES_KO: ${{ inputs.notes_ko }}
+          NOTES_ZH: ${{ inputs.notes_zh }}
+        run: |
+          [ -n "$PLAY_SERVICE_ACCOUNT_JSON" ] || { echo "PLAY_SERVICE_ACCOUNT_JSON secret is not set"; exit 1; }
+          pip install --quiet cryptography
+          umask 077
+          printf '%s' "$PLAY_SERVICE_ACCOUNT_JSON" > "$RUNNER_TEMP/play.json"
+          trap 'rm -f "$RUNNER_TEMP/play.json"' EXIT
+          version_name=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../../Cargo.toml | head -1)
+          notes=()
+          [ -n "$NOTES_EN" ] && notes+=(--notes "en-US=$NOTES_EN")
+          [ -n "$NOTES_KO" ] && notes+=(--notes "ko-KR=$NOTES_KO")
+          [ -n "$NOTES_ZH" ] && notes+=(--notes "zh-CN=$NOTES_ZH")
+          python3 tools/play_upload.py --key-file "$RUNNER_TEMP/play.json" --package "$APP_ID" \
+            --aab app/build/outputs/bundle/release/app-release.aab --version-code "$VERSION_CODE" \
+            --track "$TRACK" --status "$STATUS" --release-name "$VERSION_CODE ($version_name)" \
+            "${notes[@]}" --submit

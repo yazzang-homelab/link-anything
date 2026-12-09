@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Obsidian Dark palette, mirrored from web/src/styles.css -->
+    <color name="la_bg">#FF090B10</color>
+    <color name="la_surface">#FF131722</color>
+    <color name="la_elevated">#FF1A2030</color>
+    <color name="la_border">#24FFFFFF</color>
+    <color name="la_border_strong">#33FFFFFF</color>
+    <color name="la_text">#FFF1F5F9</color>
+    <color name="la_muted">#FF94A3B8</color>
+    <color name="la_accent">#FF6366F1</color>
+    <color name="la_accent_2">#FF38BDF8</color>
+    <color name="la_accent_3">#FFA855F7</color>
+    <color name="la_ok">#FF22C55E</color>
+    <color name="la_warn">#FFF59E0B</color>
+    <color name="la_danger">#FFEF4444</color>
+    <color name="la_icon_bg">#FF0F172A</color>
+</resources>

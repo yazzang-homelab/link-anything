@@ -1,0 +1,25 @@
+Link Anything turns your phone or tablet into a fast, private viewer for the computers you own — remote desktop, a dual-pane file explorer and cinema video streaming in one app. It connects directly to the open-source Link Anything host running on your Linux, macOS or Windows PC. No accounts, no cloud relay, no tracking.
+
+FIND YOUR HOSTS IN SECONDS
+• Automatic discovery of hosts on your Wi-Fi (mDNS)
+• Type an IP, host name or Tailscale address
+• Scan the QR code shown by the host
+• One-tap reconnect to recent hosts
+
+ULTRA-LOW-LATENCY REMOTE DESKTOP
+• WebRTC H.264 with adaptive WebSocket fallback
+• Dedicated low-latency input channel — input is never blocked by video
+• Touch trackpad, direct touch, pinch zoom, shortcut bar, Korean IME toggle
+• Full hardware keyboard and mouse support (Tab, Esc, arrows, Ctrl/Alt shortcuts go to your PC)
+• Immersive full screen, multi-monitor switching, audio and clipboard sync
+
+FILES & VIDEO
+• Browse, preview, upload and download files on your PC
+• Stream your video library with subtitles (SRT/ASS) and resume playback
+
+SECURE BY DESIGN
+• One-time 10-digit pairing code approved on the host
+• Optional TLS: self-signed host certificates are pinned by SHA-256 after you approve them, and you are warned if they ever change
+• Your data goes only between your device and your own host
+
+Requires the free Link Anything host on your computer: https://github.com/yazzang-homelab/link-anything

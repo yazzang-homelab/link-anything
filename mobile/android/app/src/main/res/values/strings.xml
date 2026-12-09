@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Link Anything</string>
+    <string name="tagline">Remote desktop, files and video for every device you own. No cloud, no accounts.</string>
+
+    <string name="connect_title">Connect to a host</string>
+    <string name="connect_hint">IP, host name or URL — e.g. 192.168.0.10:8484</string>
+    <string name="connect_button">Connect</string>
+    <string name="scan_qr">Scan QR code</string>
+    <string name="connect_help">After connecting, pair with the 10-digit code shown on the host.</string>
+
+    <string name="section_lan">On this network</string>
+    <string name="section_recent">Recent hosts</string>
+    <string name="lan_scanning">Searching for Link Anything hosts…</string>
+    <string name="lan_empty">No hosts found yet. Start the host on the same Wi-Fi, or enter its address (LAN or Tailscale IP) above.</string>
+    <string name="recent_empty">Hosts you connect to will appear here.</string>
+    <string name="tls_badge">TLS</string>
+    <string name="privacy_policy">Privacy policy</string>
+    <string name="version_label">Version %1$s</string>
+
+    <string name="invalid_address">Enter a valid host address, e.g. 192.168.0.10:8484</string>
+    <string name="pairing_code_entered">That looks like a pairing code. Enter the host address first — you will type the code after connecting.</string>
+    <string name="qr_prompt">Point the camera at the QR code shown by the Link Anything host</string>
+    <string name="qr_invalid">This QR code does not contain a Link Anything host address.</string>
+
+    <string name="recent_remove">Remove from recent hosts</string>
+    <string name="recent_forget_cert">Forget trusted certificate</string>
+    <string name="recent_removed">Removed %1$s</string>
+    <string name="cert_forgotten">Certificate for %1$s forgotten</string>
+
+    <string name="viewer_connecting">Connecting to %1$s…</string>
+    <string name="viewer_error_title">Can\'t reach the host</string>
+    <string name="viewer_error_body">%1$s\n\nMake sure Link Anything is running on the host and that this device can reach it (same Wi-Fi, Tailscale or VPN).</string>
+    <string name="viewer_cert_rejected">The host\'s certificate was not trusted.</string>
+    <string name="retry">Retry</string>
+    <string name="back_to_hosts">Back to hosts</string>
+    <string name="leave_title">Disconnect?</string>
+    <string name="leave_body">Return to the host list? The remote session will be closed.</string>
+    <string name="leave_confirm">Disconnect</string>
+    <string name="cancel">Cancel</string>
+
+    <string name="tls_title">Untrusted certificate</string>
+    <string name="tls_body">%1$s presented a certificate that Android does not trust — typically the self-signed certificate of a host started with TLS enabled.\n\nOnly continue if this is your own host on a network you trust.\n\nSHA-256 fingerprint:\n%2$s</string>
+    <string name="tls_trust">Trust this host</string>
+    <string name="tls_changed_title">Certificate changed</string>
+    <string name="tls_changed_body">The certificate of %1$s no longer matches the one you trusted before. The host may have regenerated it — or someone may be intercepting the connection.\n\nNew SHA-256 fingerprint:\n%2$s</string>
+    <string name="tls_trust_new">Trust new certificate</string>
+
+    <string name="file_chooser_title">Choose files to upload</string>
+    <string name="download_started">Downloading %1$s…</string>
+    <string name="download_done">Saved to Downloads: %1$s</string>
+    <string name="download_failed">Download failed: %1$s</string>
+    <string name="download_unsupported">This kind of download is not supported.</string>
+    <string name="no_app_to_open">No app found to open this link.</string>
+</resources>

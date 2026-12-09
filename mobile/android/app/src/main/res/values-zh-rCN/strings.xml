@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Link Anything</string>
+    <string name="tagline">适用于您所有设备的远程桌面、文件与视频。无需云端，无需账号。</string>
+
+    <string name="connect_title">连接到主机</string>
+    <string name="connect_hint">IP、主机名或 URL — 例如 192.168.0.10:8484</string>
+    <string name="connect_button">连接</string>
+    <string name="scan_qr">扫描二维码</string>
+    <string name="connect_help">连接后，使用主机上显示的 10 位配对码完成配对。</string>
+
+    <string name="section_lan">当前网络</string>
+    <string name="section_recent">最近的主机</string>
+    <string name="lan_scanning">正在搜索 Link Anything 主机…</string>
+    <string name="lan_empty">尚未找到主机。请在同一 Wi-Fi 中启动主机，或在上方输入其地址（局域网或 Tailscale IP）。</string>
+    <string name="recent_empty">您连接过的主机会显示在这里。</string>
+    <string name="tls_badge">TLS</string>
+    <string name="privacy_policy">隐私政策</string>
+    <string name="version_label">版本 %1$s</string>
+
+    <string name="invalid_address">请输入有效的主机地址，例如 192.168.0.10:8484</string>
+    <string name="pairing_code_entered">这看起来是配对码。请先输入主机地址，连接后再输入配对码。</string>
+    <string name="qr_prompt">请将摄像头对准 Link Anything 主机显示的二维码</string>
+    <string name="qr_invalid">此二维码不包含 Link Anything 主机地址。</string>
+
+    <string name="recent_remove">从最近的主机中移除</string>
+    <string name="recent_forget_cert">忘记已信任的证书</string>
+    <string name="recent_removed">已移除 %1$s</string>
+    <string name="cert_forgotten">已取消信任 %1$s 的证书</string>
+
+    <string name="viewer_connecting">正在连接 %1$s…</string>
+    <string name="viewer_error_title">无法连接到主机</string>
+    <string name="viewer_error_body">%1$s\n\n请确认主机上正在运行 Link Anything，并且本设备可以访问它（同一 Wi-Fi、Tailscale 或 VPN）。</string>
+    <string name="viewer_cert_rejected">未信任主机的证书。</string>
+    <string name="retry">重试</string>
+    <string name="back_to_hosts">返回主机列表</string>
+    <string name="leave_title">断开连接？</string>
+    <string name="leave_body">返回主机列表？远程会话将被关闭。</string>
+    <string name="leave_confirm">断开连接</string>
+    <string name="cancel">取消</string>
+
+    <string name="tls_title">不受信任的证书</string>
+    <string name="tls_body">%1$s 提供了 Android 不信任的证书，通常是启用 TLS 启动的主机的自签名证书。\n\n仅当这是您自己在可信网络中的主机时才继续。\n\nSHA-256 指纹：\n%2$s</string>
+    <string name="tls_trust">信任此主机</string>
+    <string name="tls_changed_title">证书已变更</string>
+    <string name="tls_changed_body">%1$s 的证书与您之前信任的证书不一致。主机可能重新生成了证书，也可能有人正在拦截连接。\n\n新的 SHA-256 指纹：\n%2$s</string>
+    <string name="tls_trust_new">信任新证书</string>
+
+    <string name="file_chooser_title">选择要上传的文件</string>
+    <string name="download_started">正在下载 %1$s…</string>
+    <string name="download_done">已保存到“下载”：%1$s</string>
+    <string name="download_failed">下载失败：%1$s</string>
+    <string name="download_unsupported">不支持此类下载。</string>
+    <string name="no_app_to_open">没有可打开此链接的应用。</string>
+</resources>

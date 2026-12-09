@@ -1,0 +1,1 @@
+Remote desktop, files & video for your own PCs — LAN, Tailscale, no cloud.
