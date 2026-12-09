@@ -179,6 +179,15 @@ impl ClientInputQueue {
         }
         None
     }
+
+    #[cfg(test)]
+    pub fn drain_for_test(&self) -> Vec<BinaryInputPayload> {
+        let mut out = Vec::new();
+        while let Some(payload) = self.take_next_payload() {
+            out.push(payload);
+        }
+        out
+    }
 }
 
 pub struct RemoteSessionHandle {
@@ -240,6 +249,44 @@ impl RemoteSessionHandle {
     pub fn send_text(&self, text: String) {
         self.input_queue
             .push_reliable(ClientReliableInput::Text { text });
+    }
+
+    pub fn remote_os(&self) -> Option<OsKind> {
+        self.phase.lock().ok().and_then(|g| match &*g {
+            ViewerPhase::Connected(info) => Some(info.os),
+            _ => None,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn dummy_connected_with_ctrl_rx_for_test(
+        info: HostInfo,
+    ) -> (Self, mpsc::UnboundedReceiver<ControlMessage>) {
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let handle = Self {
+            phase: Arc::new(Mutex::new(ViewerPhase::Connected(info))),
+            latest_frame: Arc::new(Mutex::new(None)),
+            stats: Arc::new(Mutex::new(None)),
+            session_state: Arc::new(Mutex::new(None)),
+            viewers_summary: Arc::new(Mutex::new(None)),
+            displays: Arc::new(Mutex::new(Vec::new())),
+            active_display: Arc::new(Mutex::new(None)),
+            clipboard_from_host: Arc::new(Mutex::new(None)),
+            control_telemetry: Arc::new(Mutex::new(ControlTelemetry::default())),
+            input_queue: Arc::new(ClientInputQueue::new()),
+            control_tx,
+            base_url: "http://127.0.0.1:9999".to_string(),
+            resolved_base_url: Arc::new(Mutex::new("http://127.0.0.1:9999".to_string())),
+            token: Arc::new(Mutex::new(Some("test-token".to_string()))),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            notify_stop: Arc::new(Notify::new()),
+        };
+        (handle, control_rx)
+    }
+
+    #[cfg(test)]
+    pub fn dummy_connected_for_test(info: HostInfo) -> Self {
+        Self::dummy_connected_with_ctrl_rx_for_test(info).0
     }
 
     pub fn send_ime_toggle(&self) {
@@ -2164,6 +2211,7 @@ pub fn egui_key_to_web_code(key: egui::Key) -> Option<&'static str> {
         Key::Period => "Period",
         Key::Slash | Key::Questionmark => "Slash",
         Key::Backtick => "Backquote",
+        Key::Exclamationmark => "Digit1",
         _ => return None,
     })
 }

@@ -374,7 +374,7 @@ pub fn render_fullscreen_hud(
                         .on_hover_text("원격 한/영 전환")
                         .clicked()
                     {
-                        sess.send_control(ControlMessage::ToggleIme);
+                        sess.send_ime_toggle();
                     }
 
                     if icon_button(

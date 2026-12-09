@@ -33,6 +33,9 @@ pub enum Icon {
     ChevronRight,
     ChevronLeft,
     ArrowUp,
+    ArrowRight,
+    ArrowLeft,
+    SwapHorizontal,
     Fullscreen,
     ExitFullscreen,
     Pin,
@@ -91,6 +94,9 @@ impl Icon {
         Icon::ChevronRight,
         Icon::ChevronLeft,
         Icon::ArrowUp,
+        Icon::ArrowRight,
+        Icon::ArrowLeft,
+        Icon::SwapHorizontal,
         Icon::Fullscreen,
         Icon::ExitFullscreen,
         Icon::Pin,
@@ -489,6 +495,46 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 pt(rect, 0.74, 0.44),
             ];
             painter.add(egui::Shape::line(head, stroke));
+        }
+        Icon::ArrowRight => {
+            painter.line_segment([pt(rect, 0.18, 0.50), pt(rect, 0.80, 0.50)], stroke);
+            let head = vec![
+                pt(rect, 0.56, 0.26),
+                pt(rect, 0.80, 0.50),
+                pt(rect, 0.56, 0.74),
+            ];
+            painter.add(egui::Shape::line(head, stroke));
+        }
+        Icon::ArrowLeft => {
+            painter.line_segment([pt(rect, 0.82, 0.50), pt(rect, 0.20, 0.50)], stroke);
+            let head = vec![
+                pt(rect, 0.44, 0.26),
+                pt(rect, 0.20, 0.50),
+                pt(rect, 0.44, 0.74),
+            ];
+            painter.add(egui::Shape::line(head, stroke));
+        }
+        Icon::SwapHorizontal => {
+            // Top arrow pointing right
+            painter.line_segment([pt(rect, 0.18, 0.34), pt(rect, 0.80, 0.34)], stroke);
+            painter.add(egui::Shape::line(
+                vec![
+                    pt(rect, 0.62, 0.18),
+                    pt(rect, 0.80, 0.34),
+                    pt(rect, 0.62, 0.50),
+                ],
+                stroke,
+            ));
+            // Bottom arrow pointing left
+            painter.line_segment([pt(rect, 0.82, 0.66), pt(rect, 0.20, 0.66)], stroke);
+            painter.add(egui::Shape::line(
+                vec![
+                    pt(rect, 0.38, 0.50),
+                    pt(rect, 0.20, 0.66),
+                    pt(rect, 0.38, 0.82),
+                ],
+                stroke,
+            ));
         }
         Icon::Fullscreen => {
             painter.add(egui::Shape::line(

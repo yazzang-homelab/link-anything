@@ -482,7 +482,9 @@ pub fn web_key_to_x11_keysym(code: &str, key: &str) -> Option<u32> {
         "Tab" => return Some(0xff09),
         "Escape" => return Some(0xff1b),
         "Space" => return Some(0x0020),
+        "Insert" => return Some(0xff63),
         "Delete" => return Some(0xffff),
+        "CapsLock" => return Some(0xffe5),
         "Home" => return Some(0xff50),
         "ArrowLeft" => return Some(0xff51),
         "ArrowUp" => return Some(0xff52),
@@ -511,7 +513,34 @@ pub fn web_key_to_x11_keysym(code: &str, key: &str) -> Option<u32> {
         "F10" => return Some(0xffc7),
         "F11" => return Some(0xffc8),
         "F12" => return Some(0xffc9),
+        "Minus" => return Some(u32::from(b'-')),
+        "Equal" => return Some(u32::from(b'=')),
+        "BracketLeft" => return Some(u32::from(b'[')),
+        "BracketRight" => return Some(u32::from(b']')),
+        "Backslash" => return Some(u32::from(b'\\')),
+        "Semicolon" => return Some(u32::from(b';')),
+        "Quote" => return Some(u32::from(b'\'')),
+        "Comma" => return Some(u32::from(b',')),
+        "Period" => return Some(u32::from(b'.')),
+        "Slash" => return Some(u32::from(b'/')),
+        "Backquote" => return Some(u32::from(b'`')),
         _ => {}
+    }
+    if let Some(letter) = code.strip_prefix("Key") {
+        let mut chars = letter.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if ch.is_ascii_alphabetic() {
+                return Some(u32::from(ch.to_ascii_lowercase() as u8));
+            }
+        }
+    }
+    if let Some(digit) = code.strip_prefix("Digit") {
+        let mut chars = digit.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if ch.is_ascii_digit() {
+                return Some(u32::from(ch as u8));
+            }
+        }
     }
     let mut chars = key.chars();
     if let (Some(ch), None) = (chars.next(), chars.next()) {
@@ -520,4 +549,31 @@ pub fn web_key_to_x11_keysym(code: &str, key: &str) -> Option<u32> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{web_code_to_evdev, web_key_to_x11_keysym};
+
+    #[test]
+    fn x11_keysym_resolves_binary_control_wire_key_codes() {
+        assert_eq!(
+            web_key_to_x11_keysym("ControlLeft", "ControlLeft"),
+            Some(0xffe3)
+        );
+        assert_eq!(web_key_to_x11_keysym("KeyC", "KeyC"), Some(u32::from(b'c')));
+        assert_eq!(web_key_to_x11_keysym("KeyV", "KeyV"), Some(u32::from(b'v')));
+        assert_eq!(web_key_to_x11_keysym("KeyA", "KeyA"), Some(u32::from(b'a')));
+        assert_eq!(
+            web_key_to_x11_keysym("Digit0", "Digit0"),
+            Some(u32::from(b'0'))
+        );
+        assert_eq!(
+            web_key_to_x11_keysym("Period", "Period"),
+            Some(u32::from(b'.'))
+        );
+        assert_eq!(web_code_to_evdev("ControlLeft"), Some(29));
+        assert_eq!(web_code_to_evdev("KeyC"), Some(46));
+        assert_eq!(web_code_to_evdev("KeyV"), Some(47));
+    }
 }
