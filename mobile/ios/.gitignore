@@ -1,0 +1,28 @@
+# Xcode / Swift build outputs
+build/
+DerivedData/
+*.xcarchive
+*.ipa
+*.dSYM
+*.dSYM.zip
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+
+# Signing credentials, provisioning profiles, and App Store Connect API keys
+*.p8
+*.p12
+*.cer
+*.pem
+*.key
+*.mobileprovision
+ExportOptions.local.plist
+AuthKey_*.p8
+fastlane/report.xml
+fastlane/Preview.html
+fastlane/screenshots
+fastlane/test_output
+.env
+.env.*
+__pycache__/
+*.pyc

@@ -1,0 +1,101 @@
+name: iOS CI
+
+# Secret-free CI for the iOS/iPadOS app: verifies App Store compliance metadata,
+# generates the Xcode project with XcodeGen, builds, and runs XCTest unit tests on iOS Simulator.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mobile/ios/**"
+      - ".github/workflows/ios-ci.yml"
+  pull_request:
+    paths:
+      - "mobile/ios/**"
+      - ".github/workflows/ios-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select latest stable Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app | grep -v beta | sort -V | tail -1)
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+
+      - name: Validate Info.plist, PrivacyInfo, and AppIcon
+        working-directory: mobile/ios
+        run: |
+          plutil -lint LinkAnything/Resources/Info.plist
+          plutil -lint LinkAnything/Resources/PrivacyInfo.xcprivacy
+          python3 - <<'PY'
+          import plistlib, subprocess, sys
+
+          with open("LinkAnything/Resources/Info.plist", "rb") as f:
+              info = plistlib.load(f)
+
+          for key in ("NSLocalNetworkUsageDescription", "NSCameraUsageDescription"):
+              assert isinstance(info.get(key), str) and len(info[key].strip()) >= 10, f"Missing {key}"
+          assert "_link-anything._tcp" in info.get("NSBonjourServices", []), "Missing _link-anything._tcp"
+          assert info.get("ITSAppUsesNonExemptEncryption") is False, "ITSAppUsesNonExemptEncryption must be false"
+
+          sips_out = subprocess.check_output(
+              ["sips", "-g", "pixelWidth", "-g", "pixelHeight", "-g", "hasAlpha",
+               "LinkAnything/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png"],
+              text=True,
+          )
+          print(sips_out)
+          assert "pixelWidth: 1024" in sips_out and "pixelHeight: 1024" in sips_out, "AppIcon must be 1024x1024"
+          assert "hasAlpha: no" in sips_out, "AppIcon must be opaque (no alpha channel)"
+          print("Compliance checks passed.")
+          PY
+
+      - name: Generate Xcode project
+        working-directory: mobile/ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build and run unit tests on iOS Simulator
+        working-directory: mobile/ios
+        run: |
+          set -o pipefail
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devs in sorted(data["devices"].items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "Using iOS Simulator UDID: $SIM_ID"
+          xcodebuild test \
+            -project LinkAnything.xcodeproj \
+            -scheme LinkAnything \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$RUNNER_TEMP/ios-test.log"
+
+      - name: Upload test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ci-test-log
+          path: ${{ runner.temp }}/ios-test.log
+          retention-days: 7

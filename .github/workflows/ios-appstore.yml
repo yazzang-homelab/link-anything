@@ -1,0 +1,156 @@
+name: iOS App Store / TestFlight
+
+# Cloud-signed App Store Connect / TestFlight pipeline using Xcode automatic signing with an
+# App Store Connect API key (no .p12 or provisioning profile files are committed to this repo).
+# Security: triggered ONLY via workflow_dispatch (never pull_request / pull_request_target).
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload to App Store Connect / TestFlight (false = signed IPA export only)
+        type: boolean
+        default: false
+      bundle_id:
+        description: Override Bundle ID (defaults to repo var IOS_BUNDLE_ID or project.yml default)
+        type: string
+        default: ""
+      marketing_version:
+        description: Override MARKETING_VERSION (leave empty to use project.yml version)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-appstore
+  cancel-in-progress: false
+
+jobs:
+  archive-and-release:
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      BUILD_NUMBER: ${{ github.run_number }}000
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify required signing configuration
+        env:
+          HAS_KEY: ${{ secrets.ASC_API_KEY_BASE64 != '' }}
+          HAS_KEY_ID: ${{ secrets.ASC_KEY_ID != '' }}
+          HAS_ISSUER: ${{ secrets.ASC_ISSUER_ID != '' }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID }}
+        run: |
+          if [ "$HAS_KEY" != "true" ] || [ "$HAS_KEY_ID" != "true" ] || [ "$HAS_ISSUER" != "true" ] || [ -z "$TEAM_ID" ]; then
+            echo "::error::Missing required Apple signing secrets/vars (ASC_API_KEY_BASE64, ASC_KEY_ID, ASC_ISSUER_ID, APPLE_TEAM_ID)."
+            exit 1
+          fi
+
+      - name: Select latest stable Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app | grep -v beta | sort -V | tail -1)
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+
+      - name: Materialize App Store Connect API key in runner temp
+        env:
+          ASC_API_KEY_BASE64: ${{ secrets.ASC_API_KEY_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/asc"
+          chmod 700 "$RUNNER_TEMP/asc"
+          printf '%s' "$ASC_API_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8"
+          chmod 600 "$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8"
+
+      - name: Generate Xcode project
+        working-directory: mobile/ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Archive Release build
+        working-directory: mobile/ios
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID }}
+          BUNDLE_ID: ${{ inputs.bundle_id || vars.IOS_BUNDLE_ID || 'com.sayahlee.linkanything' }}
+          MARKETING_VERSION_OVERRIDE: ${{ inputs.marketing_version }}
+        run: |
+          set -o pipefail
+          EXTRA_ARGS=()
+          if [ -n "$MARKETING_VERSION_OVERRIDE" ]; then
+            EXTRA_ARGS+=(MARKETING_VERSION="$MARKETING_VERSION_OVERRIDE")
+          fi
+          xcodebuild \
+            -project LinkAnything.xcodeproj \
+            -scheme LinkAnything \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/LinkAnything.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            IOS_BUNDLE_ID="$BUNDLE_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            "${EXTRA_ARGS[@]}" \
+            archive | tee "$RUNNER_TEMP/archive.log" | grep -E 'error:|ARCHIVE (SUCCEEDED|FAILED)' || true
+          grep -q 'ARCHIVE SUCCEEDED' "$RUNNER_TEMP/archive.log"
+
+      - name: Export IPA or Upload to App Store Connect / TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID }}
+          DESTINATION: ${{ inputs.upload && 'upload' || 'export' }}
+        run: |
+          set -o pipefail
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>${DESTINATION}</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          PLIST
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/LinkAnything.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            | tee "$RUNNER_TEMP/export.log" | grep -E 'error:|EXPORT (SUCCEEDED|FAILED)|Upload' || true
+          grep -q 'EXPORT SUCCEEDED' "$RUNNER_TEMP/export.log"
+
+      - name: Clean up temporary API key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/asc" "$RUNNER_TEMP/ExportOptions.plist"
+
+      - name: Upload signed IPA artifact (export-only runs)
+        if: ${{ !inputs.upload }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: link-anything-ios-appstore
+          path: ${{ runner.temp }}/export/
+          retention-days: 14
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: link-anything-ios-logs
+          path: ${{ runner.temp }}/*.log
+          retention-days: 7
