@@ -55,11 +55,11 @@
   <tr>
     <td width="50%" align="center">
       <img src="docs/assets/preview-auth.png" alt="零信任配对入口" width="100%"/>
-      <br/><sub><b>零信任配对入口</b> · 10 位 OTP · 中 / 英 / 韩三语 · 深浅主题</sub>
+      <br/><sub><b>零信任配对入口</b> · 10 位 OTP · 中 / 英 / 韩三语 · Obsidian Dark</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/preview-remote.png" alt="远程桌面 Studio" width="100%"/>
-      <br/><sub><b>远程桌面 Studio</b> · 多显示器切换 · Control Island 悬浮栏 · 实时遥测</sub>
+      <img src="docs/assets/preview-files.png" alt="多选文件资源管理器" width="100%"/>
+      <br/><sub><b>多选文件资源管理器</b> · 批量下载/删除 · 写入权限徽章 · 快捷键栏</sub>
     </td>
   </tr>
 </table>

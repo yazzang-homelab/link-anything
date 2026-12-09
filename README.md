@@ -55,11 +55,11 @@
   <tr>
     <td width="50%" align="center">
       <img src="docs/assets/preview-auth.png" alt="Zero-Trust Pairing Gate" width="100%"/>
-      <br/><sub><b>Zero-Trust Pairing Gate</b> · 10-digit OTP · EN / KO / ZH · Dark &amp; Light</sub>
+      <br/><sub><b>Zero-Trust Pairing Gate</b> · 10-digit OTP · EN / KO / ZH · Obsidian Dark</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/preview-remote.png" alt="Remote Desktop Studio" width="100%"/>
-      <br/><sub><b>Remote Desktop Studio</b> · Multi-Monitor · Control Island HUD · Live Telemetry</sub>
+      <img src="docs/assets/preview-files.png" alt="Multi-Select File Explorer" width="100%"/>
+      <br/><sub><b>Multi-Select File Explorer</b> · Batch Download/Delete · Writable Guard · Shortcuts</sub>
     </td>
   </tr>
 </table>

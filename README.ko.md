@@ -55,11 +55,11 @@
   <tr>
     <td width="50%" align="center">
       <img src="docs/assets/preview-auth.png" alt="제로트러스트 페어링 화면" width="100%"/>
-      <br/><sub><b>제로트러스트 페어링 게이트</b> · 10자리 OTP · 한국어 / EN / 中文 · 다크/라이트</sub>
+      <br/><sub><b>제로트러스트 페어링 게이트</b> · 10자리 OTP · 한국어 / EN / 中文 · Obsidian Dark</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/preview-remote.png" alt="원격 데스크톱 Studio" width="100%"/>
-      <br/><sub><b>원격 데스크톱 Studio</b> · 멀티 모니터 · Control Island HUD · 실시간 텔레메트리</sub>
+      <img src="docs/assets/preview-files.png" alt="멀티선택 파일 탐색기" width="100%"/>
+      <br/><sub><b>멀티선택 파일 탐색기</b> · 일괄 내려받기/삭제 · 쓰기 권한 배지 · 단축키 바</sub>
     </td>
   </tr>
 </table>
