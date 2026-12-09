@@ -241,7 +241,10 @@ fn main() -> Result<()> {
 
                 if use_tls {
                     let tls_cfg = load_or_create_tls_config(&store.config_dir).await?;
-                    axum_server::bind_rustls(addr, tls_cfg)
+                    let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls_cfg)
+                        .acceptor(axum_server::accept::NoDelayAcceptor::new());
+                    axum_server::bind(addr)
+                        .acceptor(acceptor)
                         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
                         .await?;
                 } else {
@@ -250,6 +253,7 @@ fn main() -> Result<()> {
                         listener,
                         app.into_make_service_with_connect_info::<SocketAddr>(),
                     )
+                    .tcp_nodelay(true)
                     .await?;
                 }
                 Ok::<(), anyhow::Error>(())

@@ -5,7 +5,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Extension, Path, State, WebSocketUpgrade};
+use axum::extract::{Extension, Path, Query, State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -23,9 +23,11 @@ use link_capture::{
     ClipboardProvider, DirtyRect, InputInjector, RawFrame, ScreenCapturer,
 };
 use link_protocol::{
-    ArbitrationPolicy, ControlMessage, DisplayInfo, HostCapabilities, HostSessionSummary,
+    decode_binary_input, encode_binary_input_ack, ArbitrationPolicy, BinaryInputAck,
+    BinaryInputPayload, ControlMessage, DisplayInfo, HostCapabilities, HostSessionSummary,
     InputEvent, InputRole, KeyModifiers, MouseBtn, OsKind, QualityPreset, SignalingMessage,
-    StreamStats, TransportMode, ViewerSessionInfo,
+    StreamStats, TransportMode, ViewerSessionInfo, INPUT_ACK_DENIED, INPUT_ACK_FAILED,
+    INPUT_WIRE_MAGIC,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -52,11 +54,13 @@ use webrtc::track::track_local::TrackLocal;
 use crate::auth::AuthContext;
 use crate::config::HostStore;
 use crate::files::{err, ApiErr};
+use crate::input_executor::{ExecutorPayload, InputExecutor};
 use crate::server::AppState;
+use crate::video_budget::{BudgetAction, VideoBudgetGovernor};
 
 const WORKER_IDLE_TEARDOWN: Duration = Duration::from_secs(2);
 const VIEWER_BROADCAST_CAP: usize = 4;
-const WS_VIDEO_QUEUE_CAP: usize = 4;
+const WS_VIDEO_QUEUE_CAP: usize = 2;
 const HOST_PRIORITY_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
@@ -260,7 +264,9 @@ struct CoordinatorState {
 struct CoordinatorCore {
     backend: CaptureBackend,
     capturer: Mutex<Option<Box<dyn ScreenCapturer>>>,
-    injector: Mutex<Box<dyn InputInjector>>,
+    input_executor: InputExecutor,
+    control_epoch: Arc<AtomicU64>,
+    input_backend_name: &'static str,
     cached_displays: Mutex<Vec<DisplayInfo>>,
     state: Mutex<CoordinatorState>,
     capture_condvar: Condvar,
@@ -409,9 +415,7 @@ impl CoordinatorCore {
             if let Ok(mut cached) = self.cached_displays.lock() {
                 *cached = displays.clone();
             }
-            if let Ok(mut inj) = self.injector.lock() {
-                inj.update_displays(&displays);
-            }
+            self.input_executor.update_displays(displays.clone());
         }
         displays
     }
@@ -870,9 +874,7 @@ fn capture_for_display(
             if let Ok(mut cached) = coord.cached_displays.lock() {
                 *cached = displays.clone();
             }
-            if let Ok(mut inj) = coord.injector.lock() {
-                inj.update_displays(&displays);
-            }
+            coord.input_executor.update_displays(displays.clone());
             if select_display(&displays, Some(&effective_id)).is_none() {
                 if let Some(fallback) = select_display(&displays, None).cloned() {
                     effective_id = fallback.id.clone();
@@ -896,9 +898,7 @@ fn capture_for_display(
                 if let Ok(mut cached) = coord.cached_displays.lock() {
                     *cached = displays.clone();
                 }
-                if let Ok(mut inj) = coord.injector.lock() {
-                    inj.update_displays(&displays);
-                }
+                coord.input_executor.update_displays(displays.clone());
                 if let Some(fallback) = select_display(&displays, None).cloned() {
                     let next_id = fallback.id.clone();
                     migrate_display_subscriptions(coord, &effective_id, displays, fallback);
@@ -1124,11 +1124,16 @@ impl RemoteHub {
             .unwrap_or_default();
         let (hub_events_tx, _) = broadcast::channel(64);
         let sessions = Arc::new(Mutex::new(HashMap::new()));
+        let control_epoch = Arc::new(AtomicU64::new(1));
+        let input_backend_name = injector.backend_name();
+        let input_executor = InputExecutor::new(injector, Arc::clone(&control_epoch));
 
         let coord = Arc::new(CoordinatorCore {
             backend,
             capturer: Mutex::new(initial_cap),
-            injector: Mutex::new(injector),
+            input_executor,
+            control_epoch,
+            input_backend_name,
             cached_displays: Mutex::new(initial_displays),
             state: Mutex::new(CoordinatorState {
                 demands: HashMap::new(),
@@ -1177,12 +1182,7 @@ impl RemoteHub {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "auto".into());
-        let inp_name = self
-            .coord
-            .injector
-            .lock()
-            .map(|i| i.backend_name())
-            .unwrap_or("disabled");
+        let inp_name = self.coord.input_backend_name;
         detect_capabilities(&cap_name, inp_name, self.audio.is_some(), true)
     }
 
@@ -1212,9 +1212,82 @@ impl RemoteHub {
         self.coord
             .injected_input_count
             .fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut inj) = self.coord.injector.lock() {
-            let _ = inj.inject(ev);
+        self.coord.input_executor.submit_sync_event(ev);
+    }
+
+    pub fn bump_control_epoch(&self) -> u64 {
+        self.coord
+            .control_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub fn control_epoch(&self) -> u64 {
+        self.coord.control_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn has_session(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .map(|g| g.contains_key(session_id))
+            .unwrap_or(false)
+    }
+
+    pub fn authorize_and_record_binary_input(
+        &self,
+        session_id: &str,
+        payload: &BinaryInputPayload,
+    ) -> Option<u64> {
+        if !self.store.permissions().allow_remote {
+            return None;
         }
+        let mut sessions = self.sessions.lock().expect("sessions lock");
+        let ps = self.policy_state.lock().expect("policy lock");
+        if ps.policy == ArbitrationPolicy::HostPriority {
+            if let Some(until) = ps.host_priority_until {
+                if Instant::now() < until {
+                    return None;
+                }
+            }
+        }
+        let sess = sessions.get_mut(session_id)?;
+        if sess.info.role == InputRole::ViewOnly {
+            return None;
+        }
+        if ps.policy == ArbitrationPolicy::SingleLock
+            && ps.lock_holder.as_deref() != Some(session_id)
+        {
+            return None;
+        }
+        sess.info.last_input_at = Some(Utc::now().timestamp());
+        match payload {
+            BinaryInputPayload::Key {
+                code,
+                down,
+                modifiers,
+            } => {
+                if *down {
+                    sess.held_keys
+                        .insert(code.clone(), (code.clone(), *modifiers));
+                } else {
+                    sess.held_keys.remove(code);
+                }
+            }
+            BinaryInputPayload::MouseButtonWithPos { button, down, .. } => {
+                if *down {
+                    if !sess.held_buttons.contains(button) {
+                        sess.held_buttons.push(*button);
+                    }
+                } else {
+                    sess.held_buttons.retain(|b| b != button);
+                }
+            }
+            _ => {}
+        }
+        self.coord
+            .injected_input_count
+            .fetch_add(1, Ordering::Relaxed);
+        Some(self.coord.control_epoch.load(Ordering::Acquire))
     }
 
     pub fn notify_host_activity(&self) {
@@ -1241,6 +1314,7 @@ impl RemoteHub {
     }
 
     pub fn set_policy(&self, policy: ArbitrationPolicy) -> HostSessionSummary {
+        self.bump_control_epoch();
         let mut to_release = Vec::new();
         let mut state_updates: Vec<(mpsc::UnboundedSender<ControlMessage>, ControlMessage)> =
             Vec::new();
@@ -1503,9 +1577,7 @@ impl RemoteHub {
         self.coord
             .injected_input_count
             .fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut inj) = self.coord.injector.lock() {
-            let _ = inj.inject(ev);
-        }
+        self.coord.input_executor.submit_sync_event(ev);
         true
     }
 
@@ -1614,6 +1686,7 @@ impl RemoteHub {
     }
 
     fn unregister_session(&self, session_id: &str) {
+        self.bump_control_epoch();
         let mut to_release = Vec::new();
         let mut state_updates = Vec::new();
         let was_present;
@@ -1644,6 +1717,7 @@ impl RemoteHub {
     }
 
     fn request_input_lock(&self, session_id: &str) -> bool {
+        self.bump_control_epoch();
         let mut to_release = Vec::new();
         let granted = {
             let mut sessions = self.sessions.lock().expect("sessions lock");
@@ -1685,6 +1759,7 @@ impl RemoteHub {
     }
 
     fn release_input_lock(&self, session_id: &str) {
+        self.bump_control_epoch();
         let mut to_release = Vec::new();
         let mut changed = false;
         {
@@ -1879,16 +1954,15 @@ impl RemoteHub {
     }
 
     fn inject_release_events(&self, events: &[InputEvent]) {
+        self.bump_control_epoch();
         if events.is_empty() || !self.store.permissions().allow_remote {
             return;
         }
         self.coord
             .injected_input_count
             .fetch_add(events.len() as u64, Ordering::Relaxed);
-        if let Ok(mut inj) = self.coord.injector.lock() {
-            for ev in events {
-                let _ = inj.inject(ev);
-            }
+        for ev in events {
+            self.coord.input_executor.submit_sync_event(ev);
         }
     }
 
@@ -2518,6 +2592,264 @@ pub async fn handle_webrtc_offer_with_auth(
     Ok(local.sdp)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ControlWsQuery {
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// Dedicated ultra-low-latency control WebSocket (`/ws/control`), physically decoupled from
+/// bulk video streams on `/ws/remote`. Accepts compact `0x05` binary input frames (returning
+/// `0x06` binary ACKs with `host_exec_us`) as well as JSON `ControlMessage` text frames.
+pub async fn ws_control_handler(
+    ws: WebSocketUpgrade,
+    Query(query): Query<ControlWsQuery>,
+    State(state): State<AppState>,
+    auth_ctx: Option<Extension<AuthContext>>,
+) -> impl IntoResponse {
+    let ctx = auth_ctx.map(|e| e.0);
+    ws.on_upgrade(move |socket| handle_ws_control(socket, state, ctx, query.session_id))
+}
+
+async fn handle_ws_control(
+    socket: WebSocket,
+    state: AppState,
+    auth_ctx: Option<AuthContext>,
+    requested_session_id: Option<String>,
+) {
+    if !state.store.permissions().allow_remote {
+        return;
+    }
+
+    let hub = Arc::clone(&state.remote);
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (ack_tx, mut ack_rx) = mpsc::channel::<BinaryInputAck>(256);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                maybe_ack = ack_rx.recv() => {
+                    match maybe_ack {
+                        Some(ack) => {
+                            let bytes = encode_binary_input_ack(&ack);
+                            if ws_tx.send(Message::Binary(bytes.to_vec())).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                maybe_ctrl = ctrl_rx.recv() => {
+                    match maybe_ctrl {
+                        Some(msg) => {
+                            if let Ok(txt) = serde_json::to_string(&msg) {
+                                if ws_tx.send(Message::Text(txt)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        let _ = ws_tx.close().await;
+    });
+
+    // Bind to an existing video session_id if present; otherwise register a lightweight
+    // control-only session that cleans up held inputs on disconnect.
+    let (session_id, owns_session) = match requested_session_id {
+        Some(sid) if !sid.is_empty() && hub.has_session(&sid) => (sid, false),
+        _ => {
+            let sid = Uuid::new_v4().to_string();
+            let device_id = auth_ctx
+                .as_ref()
+                .map(|c| c.device_id.clone())
+                .unwrap_or_else(|| format!("ctrl-{}", &sid[..8]));
+            let device_name = auth_ctx
+                .as_ref()
+                .map(|c| c.device_name.clone())
+                .unwrap_or_else(|| "Control Viewer".into());
+            let initial_display = select_display(&hub.displays(), None)
+                .map(|d| d.id.clone())
+                .unwrap_or_else(|| "default".into());
+            hub.register_session(RegisterSessionParams {
+                session_id: sid.clone(),
+                device_id,
+                device_name,
+                os: OsKind::Web,
+                transport: "ws-control".into(),
+                display_id: initial_display,
+                ctrl_tx: Some(ctrl_tx.clone()),
+                abort_notify: Arc::new(Notify::new()),
+                stopped: Arc::new(AtomicBool::new(false)),
+                negotiated: true,
+            });
+            (sid, true)
+        }
+    };
+
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            Message::Binary(bin) if bin.first() == Some(&INPUT_WIRE_MAGIC) => {
+                let Some(frame) = decode_binary_input(&bin) else {
+                    continue;
+                };
+                let Some(epoch) =
+                    hub.authorize_and_record_binary_input(&session_id, &frame.payload)
+                else {
+                    let _ = ack_tx.try_send(BinaryInputAck {
+                        status: INPUT_ACK_DENIED,
+                        seq: frame.seq,
+                        client_ts_ms: frame.client_ts_ms,
+                        host_exec_us: 0,
+                    });
+                    continue;
+                };
+
+                match frame.payload {
+                    BinaryInputPayload::MouseMoveAbs { x, y, display_id } => {
+                        hub.coord.input_executor.submit_move(
+                            epoch,
+                            frame.seq,
+                            frame.client_ts_ms,
+                            x,
+                            y,
+                            display_id,
+                            Some(ack_tx.clone()),
+                        );
+                    }
+                    BinaryInputPayload::MouseButtonWithPos {
+                        button,
+                        down,
+                        pos,
+                        display_id,
+                    } => {
+                        let ok = hub.coord.input_executor.submit_reliable(
+                            epoch,
+                            frame.seq,
+                            frame.client_ts_ms,
+                            ExecutorPayload::MouseButtonWithPos {
+                                button,
+                                down,
+                                pos,
+                                display_id,
+                            },
+                            Some(ack_tx.clone()),
+                        );
+                        if !ok {
+                            let _ = ack_tx.try_send(BinaryInputAck {
+                                status: INPUT_ACK_FAILED,
+                                seq: frame.seq,
+                                client_ts_ms: frame.client_ts_ms,
+                                host_exec_us: 0,
+                            });
+                        }
+                    }
+                    BinaryInputPayload::MouseMoveRel { dx, dy } => {
+                        let _ = hub.coord.input_executor.submit_reliable(
+                            epoch,
+                            frame.seq,
+                            frame.client_ts_ms,
+                            ExecutorPayload::MouseMoveRel { dx, dy },
+                            Some(ack_tx.clone()),
+                        );
+                    }
+                    BinaryInputPayload::MouseScroll { dx, dy } => {
+                        let _ = hub.coord.input_executor.submit_reliable(
+                            epoch,
+                            frame.seq,
+                            frame.client_ts_ms,
+                            ExecutorPayload::MouseScroll { dx, dy },
+                            Some(ack_tx.clone()),
+                        );
+                    }
+                    BinaryInputPayload::Key {
+                        code,
+                        down,
+                        modifiers,
+                    } => {
+                        let _ = hub.coord.input_executor.submit_reliable(
+                            epoch,
+                            frame.seq,
+                            frame.client_ts_ms,
+                            ExecutorPayload::Key {
+                                key: code.clone(),
+                                code,
+                                down,
+                                modifiers,
+                            },
+                            Some(ack_tx.clone()),
+                        );
+                    }
+                    BinaryInputPayload::ImeToggle => {
+                        let _ = hub.coord.input_executor.submit_reliable(
+                            epoch,
+                            frame.seq,
+                            frame.client_ts_ms,
+                            ExecutorPayload::ImeToggle,
+                            Some(ack_tx.clone()),
+                        );
+                    }
+                    BinaryInputPayload::Text { text } => {
+                        let _ = hub.coord.input_executor.submit_reliable(
+                            epoch,
+                            frame.seq,
+                            frame.client_ts_ms,
+                            ExecutorPayload::Text { text },
+                            Some(ack_tx.clone()),
+                        );
+                    }
+                }
+            }
+            Message::Text(txt) => {
+                let Ok(ctrl) = serde_json::from_str::<ControlMessage>(&txt) else {
+                    continue;
+                };
+                match ctrl {
+                    ControlMessage::Ping { ts } => {
+                        let _ = ctrl_tx.send(ControlMessage::Pong { ts });
+                    }
+                    ControlMessage::Input(ev) => {
+                        hub.inject_input_for(&session_id, &ev);
+                    }
+                    ControlMessage::ToggleIme => {
+                        hub.inject_input_for(&session_id, &InputEvent::ImeToggle);
+                    }
+                    ControlMessage::RequestInputControl => {
+                        hub.request_input_lock(&session_id);
+                    }
+                    ControlMessage::ReleaseInputControl => {
+                        hub.release_input_lock(&session_id);
+                    }
+                    _ => {}
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    if owns_session {
+        hub.unregister_session(&session_id);
+    } else {
+        // Release any held keys/buttons for this session when its dedicated control link drops.
+        let release = {
+            let mut sessions = hub.sessions.lock().expect("sessions lock");
+            sessions
+                .get_mut(&session_id)
+                .map(drain_session_held_inputs)
+                .unwrap_or_default()
+        };
+        hub.inject_release_events(&release);
+    }
+    drop(ack_tx);
+    drop(ctrl_tx);
+    let _ = tokio::time::timeout(Duration::from_millis(150), writer).await;
+}
+
 pub async fn ws_remote_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -2671,6 +3003,7 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
     let mut last_encode_ms = 0.0f32;
     let mut last_backend = String::from("jpeg");
     let mut ping_seq = 1u64;
+    let mut budget_gov = VideoBudgetGovernor::new(StreamQualitySettings::default().fps);
 
     loop {
         if stopped.load(Ordering::Relaxed) {
@@ -2678,196 +3011,8 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
         }
 
         tokio::select! {
+            biased;
             _ = abort_notify.notified() => break,
-            _ = &mut legacy_fallback, if legacy_armed => {
-                legacy_armed = false;
-                if !negotiated && video_enabled && video_sub.is_none() {
-                    let d = selected_display.lock().expect("disp lock").clone();
-                    let b = quality.lock().expect("qual lock").bucket_for(active_codec);
-                    let sub = hub.coord.subscribe(d, active_codec, b);
-                    sub.request_keyframe();
-                    last_kf_req = Instant::now();
-                    video_sub = Some(sub);
-                }
-            }
-            ev_res = hub_events.recv() => {
-                if let Ok(HostHubEvent::DisplaysMigrated { displays, fallback }) = ev_res {
-                    if !audio_only_conn {
-                        let need_migrate = {
-                            let mut d = selected_display.lock().expect("disp lock");
-                            if select_display(&displays, Some(&d)).is_none() {
-                                *d = fallback.id.clone();
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if negotiated {
-                            let _ = ctrl_tx.send(ControlMessage::DisplaysUpdated { displays });
-                        }
-                        if need_migrate && video_enabled {
-                            let b = quality.lock().expect("qual lock").bucket_for(active_codec);
-                            video_sub = Some(hub.coord.subscribe(fallback.id.clone(), active_codec, b));
-                            resync_keyframe = true;
-                            last_tile_seq = None;
-                            if negotiated {
-                                let _ = ctrl_tx.send(ControlMessage::DisplaySelected {
-                                    id: fallback.id,
-                                    width: fallback.width,
-                                    height: fallback.height,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            maybe_pkt = recv_optional_pkt(&mut video_sub) => {
-                match maybe_pkt {
-                    Some(Ok(pkt)) => {
-                        if resync_keyframe {
-                            if !pkt.is_keyframe {
-                                if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
-                                    if let Some(sub) = &video_sub {
-                                        sub.request_keyframe();
-                                    }
-                                    last_kf_req = Instant::now();
-                                }
-                                continue;
-                            }
-                            resync_keyframe = false;
-                        }
-
-                        let binary_msg = match &pkt.payload {
-                            EncodedPayload::H264 { ws_packet, .. } => {
-                                Some((ws_packet.to_vec(), None))
-                            }
-                            EncodedPayload::Tile {
-                                packet,
-                                seq,
-                                base_seq,
-                                full_frame_reset,
-                            } => {
-                                if !*full_frame_reset && last_tile_seq != Some(*base_seq) {
-                                    resync_keyframe = true;
-                                    dropped_frames = dropped_frames.saturating_add(1);
-                                    if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
-                                        if let Some(sub) = &video_sub {
-                                            sub.request_keyframe();
-                                        }
-                                        last_kf_req = Instant::now();
-                                    }
-                                    None
-                                } else {
-                                    Some((packet.to_vec(), Some(*seq)))
-                                }
-                            }
-                            EncodedPayload::Jpeg { ws_packet } => {
-                                Some((ws_packet.to_vec(), None))
-                            }
-                        };
-
-                        if let Some((payload, next_tile_seq)) = binary_msg {
-                            let len = payload.len() as u64;
-                            match video_tx.try_send(Message::Binary(payload)) {
-                                Ok(()) => {
-                                    first_frame_sent = true;
-                                    bytes_sent += len;
-                                    frames += 1;
-                                    last_w = pkt.width;
-                                    last_h = pkt.height;
-                                    last_encode_ms = pkt.encode_ms;
-                                    last_backend = pkt.backend.clone();
-                                    if let Some(tsq) = next_tile_seq {
-                                        last_tile_seq = Some(tsq);
-                                    }
-                                }
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    dropped_frames = dropped_frames.saturating_add(1);
-                                    resync_keyframe = true;
-                                    if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
-                                        if let Some(sub) = &video_sub {
-                                            sub.request_keyframe();
-                                        }
-                                        last_kf_req = Instant::now();
-                                    }
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => break,
-                            }
-                        }
-                    }
-                    Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
-                        dropped_frames = dropped_frames.saturating_add(skipped);
-                        resync_keyframe = true;
-                        if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
-                            if let Some(sub) = &video_sub {
-                                sub.request_keyframe();
-                            }
-                            last_kf_req = Instant::now();
-                        }
-                    }
-                    Some(Err(broadcast::error::RecvError::Closed)) => {
-                        video_sub = None;
-                    }
-                    None => {}
-                }
-            }
-            maybe_aud = recv_optional_audio(&mut audio_rx) => {
-                match maybe_aud {
-                    Some(Ok(pcm)) => {
-                        if audio_enabled {
-                            let mut pkt = Vec::with_capacity(5 + pcm.len());
-                            pkt.push(0x02);
-                            pkt.extend_from_slice(&audio_rate.to_be_bytes());
-                            pkt.push(audio_ch as u8);
-                            pkt.extend_from_slice(&pcm);
-                            let _ = audio_pkt_tx.try_send(Message::Binary(pkt));
-                        }
-                    }
-                    Some(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                    Some(Err(broadcast::error::RecvError::Closed)) => audio_rx = None,
-                    None => {}
-                }
-            }
-            _ = stats_interval.tick() => {
-                if !audio_only_conn && first_frame_sent {
-                    let secs = last_stats.elapsed().as_secs_f32().max(0.1);
-                    let fps = frames as f32 / secs;
-                    let bitrate_kbps = ((bytes_sent * 8) as f32 / (secs * 1000.0)) as u32;
-                    hub.update_session_telemetry(&session_id, fps, bitrate_kbps, dropped_frames);
-                    if frames > 0 {
-                        let (transport_str, codec_str) = match (video_enabled, active_codec) {
-                            (false, _) => ("webrtc", "h264"),
-                            (true, CodecKind::H264) => ("ws-h264", "h264"),
-                            (true, CodecKind::TileDelta) => ("ws-tile", "tile"),
-                            (true, CodecKind::Jpeg) => ("ws-mjpeg", "mjpeg"),
-                        };
-                        let _ = ctrl_tx.send(ControlMessage::Stats(StreamStats {
-                            transport: transport_str.into(),
-                            fps,
-                            bitrate_kbps,
-                            width: last_w,
-                            height: last_h,
-                            rtt_ms: hub.get_session_rtt(&session_id),
-                            dropped_frames,
-                            codec: Some(codec_str.into()),
-                            encoder_backend: Some(last_backend.clone()),
-                            encode_ms: Some(last_encode_ms),
-                        }));
-                    }
-                }
-                last_stats = Instant::now();
-                frames = 0;
-                bytes_sent = 0;
-            }
-            _ = ping_interval.tick() => {
-                if !audio_only_conn && (negotiated || first_frame_sent) {
-                    ping_seq = ping_seq.wrapping_add(1);
-                    if let Ok(mut g) = pending_ping.lock() {
-                        *g = Some((ping_seq, Instant::now()));
-                    }
-                    let _ = ctrl_tx.send(ControlMessage::Ping { ts: ping_seq });
-                }
-            }
             maybe_msg = ws_rx.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(txt))) => {
@@ -2989,6 +3134,7 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                 }
                             }
                             other => {
+                                let is_pong = matches!(other, ControlMessage::Pong { .. });
                                 let mut ctx = ControlCtx {
                                     hub: &hub,
                                     session_id: &session_id,
@@ -3001,9 +3147,37 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                 for reply in outcome.replies {
                                     let _ = ctrl_tx.send(reply);
                                 }
+                                if is_pong {
+                                    if let Some(rtt_ms) = hub.get_session_rtt(&session_id) {
+                                        let is_auto = quality
+                                            .lock()
+                                            .map(|q| q.preset == QualityPreset::Auto)
+                                            .unwrap_or(false);
+                                        if is_auto
+                                            && budget_gov.on_rtt_sample(rtt_ms, Instant::now())
+                                                == BudgetAction::BucketChanged
+                                            && video_enabled
+                                        {
+                                            let d =
+                                                selected_display.lock().expect("disp lock").clone();
+                                            let base_b = quality
+                                                .lock()
+                                                .expect("qual lock")
+                                                .bucket_for(active_codec);
+                                            let eff_b = budget_gov.effective_bucket(base_b);
+                                            video_sub =
+                                                Some(hub.coord.subscribe(d, active_codec, eff_b));
+                                            resync_keyframe = true;
+                                            last_tile_seq = None;
+                                        }
+                                    }
+                                }
                                 if outcome.resubscribe && video_enabled {
                                     let d = selected_display.lock().expect("disp lock").clone();
-                                    let b = quality.lock().expect("qual lock").bucket_for(active_codec);
+                                    let q_guard = quality.lock().expect("qual lock");
+                                    budget_gov.set_base_fps(q_guard.fps);
+                                    let b = q_guard.bucket_for(active_codec);
+                                    drop(q_guard);
                                     video_sub = Some(hub.coord.subscribe(d, active_codec, b));
                                     resync_keyframe = true;
                                     last_tile_seq = None;
@@ -3017,6 +3191,218 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     _ => {}
+                }
+            }
+            _ = &mut legacy_fallback, if legacy_armed => {
+                legacy_armed = false;
+                if !negotiated && video_enabled && video_sub.is_none() {
+                    let d = selected_display.lock().expect("disp lock").clone();
+                    let b = quality.lock().expect("qual lock").bucket_for(active_codec);
+                    let sub = hub.coord.subscribe(d, active_codec, b);
+                    sub.request_keyframe();
+                    last_kf_req = Instant::now();
+                    video_sub = Some(sub);
+                }
+            }
+            ev_res = hub_events.recv() => {
+                if let Ok(HostHubEvent::DisplaysMigrated { displays, fallback }) = ev_res {
+                    if !audio_only_conn {
+                        let need_migrate = {
+                            let mut d = selected_display.lock().expect("disp lock");
+                            if select_display(&displays, Some(&d)).is_none() {
+                                *d = fallback.id.clone();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if negotiated {
+                            let _ = ctrl_tx.send(ControlMessage::DisplaysUpdated { displays });
+                        }
+                        if need_migrate && video_enabled {
+                            let b = quality.lock().expect("qual lock").bucket_for(active_codec);
+                            video_sub = Some(hub.coord.subscribe(fallback.id.clone(), active_codec, b));
+                            resync_keyframe = true;
+                            last_tile_seq = None;
+                            if negotiated {
+                                let _ = ctrl_tx.send(ControlMessage::DisplaySelected {
+                                    id: fallback.id,
+                                    width: fallback.width,
+                                    height: fallback.height,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            maybe_pkt = recv_optional_pkt(&mut video_sub) => {
+                match maybe_pkt {
+                    Some(Ok(pkt)) => {
+                        if resync_keyframe {
+                            if !pkt.is_keyframe {
+                                if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
+                                    if let Some(sub) = &video_sub {
+                                        sub.request_keyframe();
+                                    }
+                                    last_kf_req = Instant::now();
+                                }
+                                continue;
+                            }
+                            resync_keyframe = false;
+                        }
+
+                        let binary_msg = match &pkt.payload {
+                            EncodedPayload::H264 { ws_packet, .. } => {
+                                Some((ws_packet.to_vec(), None))
+                            }
+                            EncodedPayload::Tile {
+                                packet,
+                                seq,
+                                base_seq,
+                                full_frame_reset,
+                            } => {
+                                if !*full_frame_reset && last_tile_seq != Some(*base_seq) {
+                                    resync_keyframe = true;
+                                    dropped_frames = dropped_frames.saturating_add(1);
+                                    if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
+                                        if let Some(sub) = &video_sub {
+                                            sub.request_keyframe();
+                                        }
+                                        last_kf_req = Instant::now();
+                                    }
+                                    None
+                                } else {
+                                    Some((packet.to_vec(), Some(*seq)))
+                                }
+                            }
+                            EncodedPayload::Jpeg { ws_packet } => {
+                                Some((ws_packet.to_vec(), None))
+                            }
+                        };
+
+                        let is_auto_preset = quality
+                            .lock()
+                            .map(|q| q.preset == QualityPreset::Auto)
+                            .unwrap_or(false);
+                        if is_auto_preset
+                            && !budget_gov.should_send_frame(Instant::now(), pkt.is_keyframe)
+                        {
+                            continue;
+                        }
+
+                        if let Some((payload, next_tile_seq)) = binary_msg {
+                            let len = payload.len() as u64;
+                            match video_tx.try_send(Message::Binary(payload)) {
+                                Ok(()) => {
+                                    first_frame_sent = true;
+                                    bytes_sent += len;
+                                    frames += 1;
+                                    last_w = pkt.width;
+                                    last_h = pkt.height;
+                                    last_encode_ms = pkt.encode_ms;
+                                    last_backend = pkt.backend.clone();
+                                    if let Some(tsq) = next_tile_seq {
+                                        last_tile_seq = Some(tsq);
+                                    }
+                                }
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    dropped_frames = dropped_frames.saturating_add(1);
+                                    resync_keyframe = true;
+                                    if is_auto_preset
+                                        && budget_gov.on_video_drop(Instant::now())
+                                            == BudgetAction::BucketChanged
+                                    {
+                                        let d = selected_display.lock().expect("disp lock").clone();
+                                        let base_b = quality
+                                            .lock()
+                                            .expect("qual lock")
+                                            .bucket_for(active_codec);
+                                        let eff_b = budget_gov.effective_bucket(base_b);
+                                        video_sub =
+                                            Some(hub.coord.subscribe(d, active_codec, eff_b));
+                                        last_tile_seq = None;
+                                    } else if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
+                                        if let Some(sub) = &video_sub {
+                                            sub.request_keyframe();
+                                        }
+                                        last_kf_req = Instant::now();
+                                    }
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
+                        }
+                    }
+                    Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                        dropped_frames = dropped_frames.saturating_add(skipped);
+                        resync_keyframe = true;
+                        if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
+                            if let Some(sub) = &video_sub {
+                                sub.request_keyframe();
+                            }
+                            last_kf_req = Instant::now();
+                        }
+                    }
+                    Some(Err(broadcast::error::RecvError::Closed)) => {
+                        video_sub = None;
+                    }
+                    None => {}
+                }
+            }
+            maybe_aud = recv_optional_audio(&mut audio_rx) => {
+                match maybe_aud {
+                    Some(Ok(pcm)) => {
+                        if audio_enabled {
+                            let mut pkt = Vec::with_capacity(5 + pcm.len());
+                            pkt.push(0x02);
+                            pkt.extend_from_slice(&audio_rate.to_be_bytes());
+                            pkt.push(audio_ch as u8);
+                            pkt.extend_from_slice(&pcm);
+                            let _ = audio_pkt_tx.try_send(Message::Binary(pkt));
+                        }
+                    }
+                    Some(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    Some(Err(broadcast::error::RecvError::Closed)) => audio_rx = None,
+                    None => {}
+                }
+            }
+            _ = stats_interval.tick() => {
+                if !audio_only_conn && first_frame_sent {
+                    let secs = last_stats.elapsed().as_secs_f32().max(0.1);
+                    let fps = frames as f32 / secs;
+                    let bitrate_kbps = ((bytes_sent * 8) as f32 / (secs * 1000.0)) as u32;
+                    hub.update_session_telemetry(&session_id, fps, bitrate_kbps, dropped_frames);
+                    if frames > 0 {
+                        let (transport_str, codec_str) = match (video_enabled, active_codec) {
+                            (false, _) => ("webrtc", "h264"),
+                            (true, CodecKind::H264) => ("ws-h264", "h264"),
+                            (true, CodecKind::TileDelta) => ("ws-tile", "tile"),
+                            (true, CodecKind::Jpeg) => ("ws-mjpeg", "mjpeg"),
+                        };
+                        let _ = ctrl_tx.send(ControlMessage::Stats(StreamStats {
+                            transport: transport_str.into(),
+                            fps,
+                            bitrate_kbps,
+                            width: last_w,
+                            height: last_h,
+                            rtt_ms: hub.get_session_rtt(&session_id),
+                            dropped_frames,
+                            codec: Some(codec_str.into()),
+                            encoder_backend: Some(last_backend.clone()),
+                            encode_ms: Some(last_encode_ms),
+                        }));
+                    }
+                }
+                last_stats = Instant::now();
+                frames = 0;
+                bytes_sent = 0;
+            }
+            _ = ping_interval.tick() => {
+                if !audio_only_conn && (negotiated || first_frame_sent) {
+                    ping_seq = ping_seq.wrapping_add(1);
+                    if let Ok(mut g) = pending_ping.lock() {
+                        *g = Some((ping_seq, Instant::now()));
+                    }
+                    let _ = ctrl_tx.send(ControlMessage::Ping { ts: ping_seq });
                 }
             }
         }

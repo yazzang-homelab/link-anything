@@ -1,8 +1,9 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Order, Pos2, RichText, Stroke};
 use link_protocol::{
-    ArbitrationPolicy, ControlMessage, InputEvent, InputRole, MouseBtn, QualityPreset, StreamStats,
+    ArbitrationPolicy, ControlMessage, InputRole, MouseBtn, QualityPreset, StreamStats,
     TransportMode,
 };
 
@@ -758,11 +759,16 @@ impl LinkAnythingApp {
                                 }
                             });
                             ui.add_space(6.0);
+                            let ctrl_tele = self
+                                .session
+                                .as_ref()
+                                .and_then(|s| s.control_telemetry.lock().ok().map(|g| g.clone()));
                             render_diagnostics_details(
                                 ui,
                                 pal,
                                 stats.as_ref(),
                                 session_state.as_ref(),
+                                ctrl_tele.as_ref(),
                                 self.last_codec,
                                 self.last_hw_encoded,
                                 self.last_decode_ms,
@@ -908,15 +914,7 @@ impl LinkAnythingApp {
             let over_pop = popover_rect
                 .map(|r| r.expand(4.0).contains(pos))
                 .unwrap_or(false);
-            palette_open
-                || over_pop
-                || over_hud
-                || ui.ctx().memory(|m| m.any_popup_open())
-                || ui
-                    .ctx()
-                    .layer_id_at(pos)
-                    .map(|l| l.order != Order::Background)
-                    .unwrap_or(false)
+            palette_open || over_pop || over_hud || ui.ctx().memory(|m| m.any_popup_open())
         };
 
         // Click on canvas dismisses open studio popover without leaking click to remote host
@@ -952,18 +950,16 @@ impl LinkAnythingApp {
                 && (response.hovered() || response.dragged())
         });
 
-        let Some(ctrl_tx) = self.session.as_ref().map(|s| s.control_tx.clone()) else {
+        let Some(sess_ref) = self.session.as_ref() else {
             return;
         };
+        let ctrl_tx = sess_ref.control_tx.clone();
+        let input_queue = Arc::clone(&sess_ref.input_queue);
 
         if let Some(pos) = hovered {
-            if self.last_mouse_sent.elapsed() >= Duration::from_millis(16) {
+            if self.last_mouse_sent.elapsed() >= Duration::from_millis(8) {
                 let (nx, ny) = normalize_pos_in_rect(pos, img_rect);
-                let _ = ctrl_tx.send(ControlMessage::Input(InputEvent::MouseMoveAbs {
-                    x: nx,
-                    y: ny,
-                    display_id: self.selected_display.clone(),
-                }));
+                input_queue.push_move(nx, ny, self.selected_display.clone());
                 self.last_mouse_sent = Instant::now();
             }
         }
@@ -988,11 +984,6 @@ impl LinkAnythingApp {
                     let blocked = pointer_over_foreground(pos);
                     if visible_img_rect.contains(pos) && !blocked {
                         let (nx, ny) = normalize_pos_in_rect(pos, img_rect);
-                        let _ = ctrl_tx.send(ControlMessage::Input(InputEvent::MouseMoveAbs {
-                            x: nx,
-                            y: ny,
-                            display_id: self.selected_display.clone(),
-                        }));
                         if let Some(btn) = mapped {
                             if pressed {
                                 if !self.held_remote_buttons.contains(&btn) {
@@ -1001,21 +992,23 @@ impl LinkAnythingApp {
                             } else {
                                 self.held_remote_buttons.retain(|b| *b != btn);
                             }
-                            let _ = ctrl_tx.send(ControlMessage::Input(InputEvent::MouseButton {
-                                button: btn,
-                                down: pressed,
-                            }));
+                            if let Some(s) = self.session.as_ref() {
+                                s.send_mouse_button_at(
+                                    btn,
+                                    pressed,
+                                    Some((nx, ny)),
+                                    self.selected_display.clone(),
+                                );
+                            }
                         }
                     } else if !pressed {
                         if let Some(btn) = mapped {
                             let before = self.held_remote_buttons.len();
                             self.held_remote_buttons.retain(|b| *b != btn);
                             if self.held_remote_buttons.len() != before {
-                                let _ =
-                                    ctrl_tx.send(ControlMessage::Input(InputEvent::MouseButton {
-                                        button: btn,
-                                        down: false,
-                                    }));
+                                if let Some(s) = self.session.as_ref() {
+                                    s.send_mouse_button_at(btn, false, None, None);
+                                }
                             }
                         }
                     } else if pressed && !blocked {
@@ -1026,8 +1019,7 @@ impl LinkAnythingApp {
                 egui::Event::MouseWheel { unit, delta, .. } => {
                     if hovered.is_some() {
                         let (dx, dy) = scale_scroll_delta(unit, delta);
-                        let _ =
-                            ctrl_tx.send(ControlMessage::Input(InputEvent::MouseScroll { dx, dy }));
+                        input_queue.push_scroll(dx, dy);
                     }
                 }
                 egui::Event::Key {
@@ -1048,12 +1040,14 @@ impl LinkAnythingApp {
                             } else {
                                 self.held_remote_keys.remove(&key);
                             }
-                            let _ = ctrl_tx.send(ControlMessage::Input(InputEvent::Key {
-                                code: code.to_string(),
-                                key: key_name,
-                                down: pressed,
-                                modifiers: modifiers_from_egui(&modifiers),
-                            }));
+                            if let Some(s) = self.session.as_ref() {
+                                s.send_key(
+                                    code.to_string(),
+                                    key_name,
+                                    pressed,
+                                    modifiers_from_egui(&modifiers),
+                                );
+                            }
                         }
                     }
                 }
@@ -1065,7 +1059,9 @@ impl LinkAnythingApp {
                         && (!text.is_ascii()
                             || !text.chars().all(|c| c.is_ascii_alphanumeric())) =>
                 {
-                    let _ = ctrl_tx.send(ControlMessage::Input(InputEvent::Text { text }));
+                    if let Some(s) = self.session.as_ref() {
+                        s.send_text(text);
+                    }
                 }
                 _ => {}
             }

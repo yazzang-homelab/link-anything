@@ -2,6 +2,7 @@
 //! for `link-anything`.
 
 pub mod auth;
+pub mod input_wire;
 pub mod messages;
 pub mod subtitles;
 
@@ -9,6 +10,7 @@ pub use auth::{
     format_pairing_code, generate_challenge, generate_pairing_code, normalize_pairing_code,
     DeviceIdentity, PublicDeviceIdentity,
 };
+pub use input_wire::*;
 pub use messages::*;
 pub use subtitles::{ass_to_vtt, convert_subtitle_to_vtt, srt_to_vtt};
 

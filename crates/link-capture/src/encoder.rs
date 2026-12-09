@@ -455,7 +455,8 @@ fn build_ffmpeg_hw_args(
     max_fps: u32,
     include_aud_bsf: bool,
 ) -> Vec<String> {
-    let gop = max_fps.max(30);
+    // Short low-latency GOP (~0.5s) provides organic IDR recovery without killing ffmpeg.
+    let gop = (max_fps / 2).clamp(15, 30);
     let buf_kbps = (bitrate_kbps * 2).max(1000);
     let kbps_str = format!("{bitrate_kbps}k");
     let buf_str = format!("{buf_kbps}k");
@@ -677,7 +678,9 @@ impl VideoEncoder for FfmpegHwEncoder {
                     || p.src_h != frame.height
                     || p.out_w != target_w
                     || p.out_h != target_h
-                    || (self.force_next_idr && self.frames_since_idr > 0)
+                    || (self.force_next_idr
+                        && self.frames_since_idr > 0
+                        && self.last_idr_at.elapsed() >= Duration::from_millis(2500))
             }
         };
 
@@ -729,7 +732,7 @@ impl VideoEncoder for FfmpegHwEncoder {
             let timeout = if frames_since_idr == 0 {
                 Duration::from_millis(2000)
             } else {
-                Duration::from_millis(750)
+                Duration::from_millis(1200)
             };
             proc_ref.au_rx.recv_timeout(timeout)
         };
@@ -803,10 +806,47 @@ impl VideoEncoder for FfmpegHwEncoder {
     }
 }
 
+#[derive(Debug, Clone)]
+struct HwRecoveryState {
+    consecutive_failures: u32,
+    backoff_secs: u64,
+    next_retry_at: Option<Instant>,
+}
+
+impl HwRecoveryState {
+    fn new() -> Self {
+        Self {
+            consecutive_failures: 0,
+            backoff_secs: 2,
+            next_retry_at: None,
+        }
+    }
+
+    fn on_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.backoff_secs = 2;
+        self.next_retry_at = None;
+    }
+
+    fn on_failure(&mut self, now: Instant) -> Duration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = Duration::from_secs(self.backoff_secs);
+        self.next_retry_at = Some(now + delay);
+        self.backoff_secs = (self.backoff_secs * 2).min(30);
+        delay
+    }
+
+    fn should_retry(&self, now: Instant) -> bool {
+        self.next_retry_at.is_some_and(|t| now >= t)
+    }
+}
+
 /// Automatically uses a verified hardware H.264 encoder when available, with instant transparent
-/// fallback to `OpenH264Encoder` on unsupported resolutions or runtime errors.
+/// fallback to `OpenH264Encoder` on runtime errors AND exponential-backoff HW self-healing.
 pub struct AdaptiveH264Encoder {
+    hw_encoder_name: Option<String>,
     hw: Option<FfmpegHwEncoder>,
+    hw_recovery: HwRecoveryState,
     sw: OpenH264Encoder,
     bitrate_kbps: u32,
     max_fps: u32,
@@ -816,10 +856,14 @@ pub struct AdaptiveH264Encoder {
 impl AdaptiveH264Encoder {
     pub fn new(bitrate_kbps: u32, max_fps: u32, max_edge: u32) -> Result<Self, CaptureError> {
         let sw = OpenH264Encoder::new(bitrate_kbps, max_fps, max_edge)?;
-        let hw = probe_working_hw_encoder()
-            .map(|name| FfmpegHwEncoder::new(name, bitrate_kbps, max_fps, max_edge));
+        let hw_encoder_name = probe_working_hw_encoder();
+        let hw = hw_encoder_name
+            .as_ref()
+            .map(|name| FfmpegHwEncoder::new(name.clone(), bitrate_kbps, max_fps, max_edge));
         Ok(Self {
+            hw_encoder_name,
             hw,
+            hw_recovery: HwRecoveryState::new(),
             sw,
             bitrate_kbps,
             max_fps,
@@ -834,7 +878,9 @@ impl AdaptiveH264Encoder {
     ) -> Result<Self, CaptureError> {
         let sw = OpenH264Encoder::new(bitrate_kbps, max_fps, max_edge)?;
         Ok(Self {
+            hw_encoder_name: None,
             hw: None,
+            hw_recovery: HwRecoveryState::new(),
             sw,
             bitrate_kbps,
             max_fps,
@@ -845,16 +891,72 @@ impl AdaptiveH264Encoder {
 
 impl VideoEncoder for AdaptiveH264Encoder {
     fn encode_h264(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError> {
+        // Attempt HW self-healing after cooldown backoff expires.
+        if self.hw.is_none() {
+            if let Some(name) = &self.hw_encoder_name {
+                if self.hw_recovery.should_retry(Instant::now()) {
+                    let mut candidate = FfmpegHwEncoder::new(
+                        name.clone(),
+                        self.bitrate_kbps,
+                        self.max_fps,
+                        self.max_edge,
+                    );
+                    match candidate.encode_h264(frame) {
+                        Ok(pkt) => {
+                            tracing::info!(encoder = %name, "Hardware H.264 encoder recovered");
+                            self.hw_recovery.on_success();
+                            self.hw = Some(candidate);
+                            return Ok(pkt);
+                        }
+                        Err(e) => {
+                            let delay = self.hw_recovery.on_failure(Instant::now());
+                            tracing::debug!(
+                                encoder = %name,
+                                retry_in_secs = delay.as_secs(),
+                                "Hardware H.264 recovery retry failed ({e}); staying on OpenH264"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(hw) = &mut self.hw {
             match hw.encode_h264(frame) {
-                Ok(pkt) => return Ok(pkt),
-                Err(e) => {
-                    tracing::warn!(
-                        encoder = hw.backend_name(),
-                        "Hardware H.264 encode failed ({e}); falling back to OpenH264"
+                Ok(pkt) => {
+                    self.hw_recovery.on_success();
+                    return Ok(pkt);
+                }
+                Err(first_err) => {
+                    let name = hw.backend_name().to_string();
+                    // Try 1 immediate clean respawn before falling back to software.
+                    let mut respawned = FfmpegHwEncoder::new(
+                        name.clone(),
+                        self.bitrate_kbps,
+                        self.max_fps,
+                        self.max_edge,
                     );
-                    self.hw = None;
-                    self.sw.force_keyframe();
+                    match respawned.encode_h264(frame) {
+                        Ok(pkt) => {
+                            tracing::info!(
+                                encoder = %name,
+                                "Hardware H.264 encoder recovered via immediate respawn"
+                            );
+                            self.hw_recovery.on_success();
+                            self.hw = Some(respawned);
+                            return Ok(pkt);
+                        }
+                        Err(second_err) => {
+                            let delay = self.hw_recovery.on_failure(Instant::now());
+                            tracing::warn!(
+                                encoder = %name,
+                                retry_in_secs = delay.as_secs(),
+                                "Hardware H.264 encode failed ({first_err}; retry: {second_err}); temporary OpenH264 fallback"
+                            );
+                            self.hw = None;
+                            self.sw.force_keyframe();
+                        }
+                    }
                 }
             }
         }
@@ -2478,5 +2580,26 @@ mod tests {
         out.clear();
         write_raw_frame_to_writer(&mut out, &rgba).unwrap();
         assert_eq!(out, vec![30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn hw_recovery_backoff_schedule_caps_and_resets() {
+        let mut st = HwRecoveryState::new();
+        let t0 = Instant::now();
+        assert!(!st.should_retry(t0));
+
+        assert_eq!(st.on_failure(t0), Duration::from_secs(2));
+        assert!(!st.should_retry(t0 + Duration::from_secs(1)));
+        assert!(st.should_retry(t0 + Duration::from_secs(2)));
+
+        assert_eq!(st.on_failure(t0), Duration::from_secs(4));
+        assert_eq!(st.on_failure(t0), Duration::from_secs(8));
+        assert_eq!(st.on_failure(t0), Duration::from_secs(16));
+        assert_eq!(st.on_failure(t0), Duration::from_secs(30));
+        assert_eq!(st.on_failure(t0), Duration::from_secs(30));
+
+        st.on_success();
+        assert_eq!(st.consecutive_failures, 0);
+        assert_eq!(st.on_failure(t0), Duration::from_secs(2));
     }
 }

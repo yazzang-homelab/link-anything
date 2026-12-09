@@ -5,7 +5,9 @@ pub mod discovery;
 pub mod files;
 #[cfg(feature = "gui")]
 pub mod gui;
+pub mod input_executor;
 pub mod rtc;
 pub mod server;
 pub mod tls;
 pub mod video;
+pub mod video_budget;

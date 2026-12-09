@@ -73,6 +73,9 @@ export async function isWebCodecsH264Supported(): Promise<boolean> {
 
 export class RemoteStreamClient {
   private ws: WebSocket | null = null;
+  private controlWs: WebSocket | null = null;
+  private controlSeq = 1;
+  private controlStartMs = performance.now();
   private audioWs: WebSocket | null = null;
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
@@ -397,9 +400,13 @@ export class RemoteStreamClient {
             height: Number(msg.height || 0),
           });
           break;
-        case 'session_state':
+        case 'session_state': {
+          const sid = String(msg.session_id || '');
+          if (sid && !this.pc && !this.controlWs && !this.closed) {
+            this.connectControlWs(sid);
+          }
           this.callbacks.onSessionState?.({
-            session_id: String(msg.session_id || ''),
+            session_id: sid,
             role: msg.role === 'view_only' ? 'view_only' : 'controller',
             policy:
               msg.policy === 'single_lock' || msg.policy === 'host_priority'
@@ -412,6 +419,7 @@ export class RemoteStreamClient {
             viewer_count: Number(msg.viewer_count || 0),
           });
           break;
+        }
         case 'viewers_updated':
           if (msg.summary) {
             this.callbacks.onViewersUpdated?.(msg.summary as HostSessionSummary);
@@ -822,12 +830,99 @@ export class RemoteStreamClient {
     };
   }
 
+  private connectControlWs(sessionId: string): void {
+    if (this.controlWs || this.closed) return;
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const base = authQueryUrl('/ws/control');
+    const sep = base.includes('?') ? '&' : '?';
+    const ws = new WebSocket(`${proto}//${location.host}${base}${sep}session_id=${encodeURIComponent(sessionId)}`);
+    ws.binaryType = 'arraybuffer';
+    this.controlWs = ws;
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer && ev.data.byteLength >= 14) {
+        const view = new DataView(ev.data);
+        if (view.getUint8(0) === 0x06) {
+          const sentTs = view.getUint32(6, false);
+          const nowTs = Math.round(performance.now() - this.controlStartMs) >>> 0;
+          const rtt = (nowTs - sentTs) >>> 0;
+          if (rtt < 10000) {
+            this.lastRttMs = rtt;
+          }
+        }
+      }
+    };
+    ws.onclose = () => {
+      if (this.controlWs === ws) {
+        this.controlWs = null;
+      }
+    };
+    ws.onerror = () => {
+      if (this.controlWs === ws) {
+        this.controlWs = null;
+      }
+    };
+  }
+
+  private encodeBinaryControlInput(msg: { type: string; [key: string]: unknown }): Uint8Array | null {
+    if (msg.type !== 'input') return null;
+    const ev = msg as { kind?: string; [k: string]: unknown };
+    const seq = (this.controlSeq++ >>> 0);
+    const ts = Math.round(performance.now() - this.controlStartMs) >>> 0;
+    const te = new TextEncoder();
+
+    if (ev.kind === 'mouse_move_abs') {
+      const disp = typeof ev.display_id === 'string' ? te.encode(ev.display_id).slice(0, 255) : new Uint8Array(0);
+      const buf = new ArrayBuffer(15 + disp.byteLength);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x05);
+      v.setUint8(1, 1);
+      v.setUint32(2, seq, false);
+      v.setUint32(6, ts, false);
+      v.setUint16(10, Math.round(Math.max(0, Math.min(1, Number(ev.x || 0))) * 65535), false);
+      v.setUint16(12, Math.round(Math.max(0, Math.min(1, Number(ev.y || 0))) * 65535), false);
+      v.setUint8(14, disp.byteLength);
+      new Uint8Array(buf, 15).set(disp);
+      return new Uint8Array(buf);
+    }
+    if (ev.kind === 'mouse_scroll') {
+      const buf = new ArrayBuffer(18);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x05);
+      v.setUint8(1, 4);
+      v.setUint32(2, seq, false);
+      v.setUint32(6, ts, false);
+      v.setFloat32(10, Number(ev.dx || 0), false);
+      v.setFloat32(14, Number(ev.dy || 0), false);
+      return new Uint8Array(buf);
+    }
+    if (ev.kind === 'ime_toggle') {
+      const buf = new ArrayBuffer(10);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x05);
+      v.setUint8(1, 6);
+      v.setUint32(2, seq, false);
+      v.setUint32(6, ts, false);
+      return new Uint8Array(buf);
+    }
+    return null;
+  }
+
   sendControl = (msg: { type: string; [key: string]: unknown }): void => {
-    const raw = JSON.stringify(msg);
     if (this.dc && this.dc.readyState === 'open') {
-      this.dc.send(raw);
-    } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(raw);
+      this.dc.send(JSON.stringify(msg));
+      return;
+    }
+    if (this.controlWs && this.controlWs.readyState === WebSocket.OPEN && msg.type === 'input') {
+      const bin = this.encodeBinaryControlInput(msg);
+      if (bin) {
+        this.controlWs.send(bin);
+        return;
+      }
+      this.controlWs.send(JSON.stringify(msg));
+      return;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(msg));
     }
   };
 
@@ -896,6 +991,10 @@ export class RemoteStreamClient {
     if (this.ws) {
       this.ws.close();
       this.ws = null;
+    }
+    if (this.controlWs) {
+      this.controlWs.close();
+      this.controlWs = null;
     }
     if (this.audioWs) {
       this.audioWs.close();

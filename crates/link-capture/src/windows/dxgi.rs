@@ -281,11 +281,25 @@ impl DxgiCapturer {
                 if !needs_initial {
                     return Ok(CaptureStatus::Unchanged);
                 }
-                return Err(CaptureError::Unavailable(
-                    "DXGI initial frame wait timeout".into(),
-                ));
-            }
-            if err.code() == DXGI_ERROR_ACCESS_LOST {
+                // Static screen with a valid cached frame of matching dimensions: stay on DXGI
+                // instead of falling back to slow GDI.
+                if !out.data.is_empty()
+                    && out.width == slot.display.width
+                    && out.height == slot.display.height
+                {
+                    slot.has_captured_once = true;
+                    return Ok(CaptureStatus::Unchanged);
+                }
+                // Truly empty initial buffer: give DXGI one slightly longer 50ms chance before
+                // letting GDI seed the very first frame.
+                let dup_ref = slot.duplication.as_ref().expect("duplication present");
+                if unsafe { dup_ref.AcquireNextFrame(50, &mut frame_info, &mut resource) }.is_err()
+                {
+                    return Err(CaptureError::Unavailable(
+                        "DXGI initial frame wait timeout".into(),
+                    ));
+                }
+            } else if err.code() == DXGI_ERROR_ACCESS_LOST {
                 slot.duplication = None;
                 let dup = unsafe { slot.output1.DuplicateOutput(&slot.device) }.map_err(|e| {
                     CaptureError::Unavailable(format!("DXGI access lost recreate failed: {e}"))

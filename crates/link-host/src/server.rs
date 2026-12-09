@@ -100,6 +100,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/remote/webrtc/offer", post(rtc::webrtc_offer))
         .route("/ws/remote", get(rtc::ws_remote_handler))
+        .route("/ws/control", get(rtc::ws_control_handler))
         .route("/api/devices", get(list_trusted_devices))
         .route("/api/devices/:id", delete(revoke_trusted_device))
         .route("/api/devices/pending", get(list_pending_approvals))

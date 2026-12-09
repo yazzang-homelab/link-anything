@@ -514,11 +514,13 @@ pub fn render_fullscreen_hud(
                     });
 
                     ui.add_space(4.0);
+                    let ctrl_tele = sess.control_telemetry.lock().ok().map(|g| g.clone());
                     render_diagnostics_details(
                         ui,
                         pal,
                         stats.as_ref(),
                         session_state.as_ref(),
+                        ctrl_tele.as_ref(),
                         last_codec,
                         last_hw,
                         decode_ms,
@@ -570,11 +572,13 @@ pub fn format_telemetry_pill(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_diagnostics_details(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
     stats: Option<&StreamStats>,
     session_state: Option<&SessionStateSnapshot>,
+    control_telemetry: Option<&super::viewer::ControlTelemetry>,
     last_codec: Option<&str>,
     last_hw: bool,
     decode_ms: f32,
@@ -634,6 +638,43 @@ pub fn render_diagnostics_details(
                 .small()
                 .color(pal.accent_indigo),
             );
+        }
+        if let Some(ct) = control_telemetry {
+            let (ch_label, ch_color) = if ct.dedicated_channel {
+                ("제어: 전용 0x05", pal.ok_fg)
+            } else {
+                ("제어: 기본", pal.warn_fg)
+            };
+            ui.label(RichText::new(ch_label).small().color(ch_color));
+            if let Some(rtt) = ct.input_rtt_ms {
+                let p99_str = ct
+                    .input_rtt_p99_ms
+                    .map(|p| format!(" (p99 {p}ms)"))
+                    .unwrap_or_default();
+                ui.label(
+                    RichText::new(format!("입력 RTT: {rtt}ms{p99_str}"))
+                        .small()
+                        .color(if rtt > 180 {
+                            pal.warn_fg
+                        } else {
+                            pal.accent_cyan
+                        }),
+                );
+            }
+            if let Some(us) = ct.host_exec_us {
+                ui.label(
+                    RichText::new(format!("주입: {us}µs"))
+                        .small()
+                        .color(pal.text_secondary),
+                );
+            }
+            if ct.coalesced_moves > 0 {
+                ui.label(
+                    RichText::new(format!("병합: {}", ct.coalesced_moves))
+                        .small()
+                        .color(pal.text_secondary),
+                );
+            }
         }
     });
 }

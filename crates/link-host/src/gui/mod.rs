@@ -545,7 +545,10 @@ impl LinkAnythingApp {
             let handle = axum_server::Handle::new();
             tls_handle = Some(handle.clone());
             self.rt.spawn(async move {
-                if let Err(e) = axum_server::bind_rustls(addr, tls_cfg)
+                let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls_cfg)
+                    .acceptor(axum_server::accept::NoDelayAcceptor::new());
+                if let Err(e) = axum_server::bind(addr)
+                    .acceptor(acceptor)
                     .handle(handle)
                     .serve(router.into_make_service_with_connect_info::<SocketAddr>())
                     .await
@@ -569,6 +572,7 @@ impl LinkAnythingApp {
                     listener,
                     router.into_make_service_with_connect_info::<SocketAddr>(),
                 )
+                .tcp_nodelay(true)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown_rx.await;
                 });

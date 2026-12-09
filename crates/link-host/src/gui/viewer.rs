@@ -1,14 +1,16 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use link_protocol::{
-    ArbitrationPolicy, ControlMessage, DisplayInfo, FileListResponse, HostInfo, HostSessionSummary,
-    InputRole, KeyModifiers, OsKind, QualityPreset, StreamStats, TransportMode,
+    decode_binary_input_ack, encode_binary_input, ArbitrationPolicy, BinaryInputFrame,
+    BinaryInputPayload, ControlMessage, DisplayInfo, FileListResponse, HostInfo,
+    HostSessionSummary, InputEvent, InputRole, KeyModifiers, MouseBtn, OsKind, QualityPreset,
+    StreamStats, TransportMode,
 };
 use openh264::decoder::Decoder as OpenH264Decoder;
 use openh264::formats::YUVSource;
@@ -55,6 +57,130 @@ pub enum ViewerPhase {
     Error(String),
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ControlTelemetry {
+    pub control_connected: bool,
+    pub dedicated_channel: bool,
+    pub input_rtt_ms: Option<u32>,
+    pub input_rtt_p99_ms: Option<u32>,
+    pub host_exec_us: Option<u32>,
+    pub coalesced_moves: u64,
+    pub reliable_sent: u64,
+}
+
+#[derive(Debug, Clone)]
+enum ClientReliableInput {
+    MouseButtonWithPos {
+        button: MouseBtn,
+        down: bool,
+        pos: Option<(f64, f64)>,
+        display_id: Option<String>,
+    },
+    Key {
+        code: String,
+        down: bool,
+        modifiers: KeyModifiers,
+    },
+    Text {
+        text: String,
+    },
+    ImeToggle,
+}
+
+pub struct ClientInputQueue {
+    latest_move: Mutex<Option<(f64, f64, Option<String>)>>,
+    pending_scroll: Mutex<(f64, f64)>,
+    reliable: Mutex<VecDeque<ClientReliableInput>>,
+    coalesced_moves: AtomicU64,
+    reliable_sent: AtomicU64,
+    wake: Notify,
+}
+
+impl ClientInputQueue {
+    fn new() -> Self {
+        Self {
+            latest_move: Mutex::new(None),
+            pending_scroll: Mutex::new((0.0, 0.0)),
+            reliable: Mutex::new(VecDeque::with_capacity(64)),
+            coalesced_moves: AtomicU64::new(0),
+            reliable_sent: AtomicU64::new(0),
+            wake: Notify::new(),
+        }
+    }
+
+    pub fn push_move(&self, x: f64, y: f64, display_id: Option<String>) {
+        if let Ok(mut g) = self.latest_move.lock() {
+            if g.is_some() {
+                self.coalesced_moves.fetch_add(1, Ordering::Relaxed);
+            }
+            *g = Some((x, y, display_id));
+        }
+        self.wake.notify_one();
+    }
+
+    pub fn push_scroll(&self, dx: f64, dy: f64) {
+        if let Ok(mut g) = self.pending_scroll.lock() {
+            g.0 += dx;
+            g.1 += dy;
+        }
+        self.wake.notify_one();
+    }
+
+    fn push_reliable(&self, ev: ClientReliableInput) {
+        if let Ok(mut q) = self.reliable.lock() {
+            if q.len() < 256 {
+                q.push_back(ev);
+                self.reliable_sent.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.wake.notify_one();
+    }
+
+    fn take_next_payload(&self) -> Option<BinaryInputPayload> {
+        if let Ok(mut q) = self.reliable.lock() {
+            if let Some(ev) = q.pop_front() {
+                return Some(match ev {
+                    ClientReliableInput::MouseButtonWithPos {
+                        button,
+                        down,
+                        pos,
+                        display_id,
+                    } => BinaryInputPayload::MouseButtonWithPos {
+                        button,
+                        down,
+                        pos,
+                        display_id,
+                    },
+                    ClientReliableInput::Key {
+                        code,
+                        down,
+                        modifiers,
+                    } => BinaryInputPayload::Key {
+                        code,
+                        down,
+                        modifiers,
+                    },
+                    ClientReliableInput::Text { text } => BinaryInputPayload::Text { text },
+                    ClientReliableInput::ImeToggle => BinaryInputPayload::ImeToggle,
+                });
+            }
+        }
+        if let Ok(mut s) = self.pending_scroll.lock() {
+            if s.0.abs() > 0.01 || s.1.abs() > 0.01 {
+                let (dx, dy) = (s.0, s.1);
+                *s = (0.0, 0.0);
+                return Some(BinaryInputPayload::MouseScroll { dx, dy });
+            }
+        }
+        if let Ok(mut m) = self.latest_move.lock() {
+            if let Some((x, y, display_id)) = m.take() {
+                return Some(BinaryInputPayload::MouseMoveAbs { x, y, display_id });
+            }
+        }
+        None
+    }
+}
+
 pub struct RemoteSessionHandle {
     pub phase: Arc<Mutex<ViewerPhase>>,
     pub latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
@@ -64,6 +190,8 @@ pub struct RemoteSessionHandle {
     pub displays: Arc<Mutex<Vec<DisplayInfo>>>,
     pub active_display: Arc<Mutex<Option<String>>>,
     pub clipboard_from_host: Arc<Mutex<Option<String>>>,
+    pub control_telemetry: Arc<Mutex<ControlTelemetry>>,
+    pub input_queue: Arc<ClientInputQueue>,
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
     pub base_url: String,
     resolved_base_url: Arc<Mutex<String>>,
@@ -75,6 +203,48 @@ pub struct RemoteSessionHandle {
 impl RemoteSessionHandle {
     pub fn send_control(&self, msg: ControlMessage) {
         let _ = self.control_tx.send(msg);
+    }
+
+    pub fn send_mouse_move(&self, x: f64, y: f64, display_id: Option<String>) {
+        self.input_queue.push_move(x, y, display_id);
+    }
+
+    pub fn send_mouse_button_at(
+        &self,
+        button: MouseBtn,
+        down: bool,
+        pos: Option<(f64, f64)>,
+        display_id: Option<String>,
+    ) {
+        self.input_queue
+            .push_reliable(ClientReliableInput::MouseButtonWithPos {
+                button,
+                down,
+                pos,
+                display_id,
+            });
+    }
+
+    pub fn send_mouse_scroll(&self, dx: f64, dy: f64) {
+        self.input_queue.push_scroll(dx, dy);
+    }
+
+    pub fn send_key(&self, code: String, _key: String, down: bool, modifiers: KeyModifiers) {
+        self.input_queue.push_reliable(ClientReliableInput::Key {
+            code,
+            down,
+            modifiers,
+        });
+    }
+
+    pub fn send_text(&self, text: String) {
+        self.input_queue
+            .push_reliable(ClientReliableInput::Text { text });
+    }
+
+    pub fn send_ime_toggle(&self) {
+        self.input_queue
+            .push_reliable(ClientReliableInput::ImeToggle);
     }
 
     pub fn select_display(&self, id: String) {
@@ -246,6 +416,22 @@ pub fn to_ws_url(base_url: &str, token: &str) -> String {
     format!("{ws_base}/ws/remote?token={token}")
 }
 
+pub fn to_control_ws_url(base_url: &str, token: &str, session_id: Option<&str>) -> String {
+    let ws_base = if let Some(rest) = base_url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base_url.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        format!("ws://{base_url}")
+    };
+    match session_id {
+        Some(sid) if !sid.is_empty() => {
+            format!("{ws_base}/ws/control?token={token}&session_id={sid}")
+        }
+        _ => format!("{ws_base}/ws/control?token={token}"),
+    }
+}
+
 pub(crate) fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
@@ -288,6 +474,8 @@ pub fn connect_remote_session(
     let displays_slot = Arc::new(Mutex::new(Vec::new()));
     let active_display = Arc::new(Mutex::new(None));
     let clipboard_from_host = Arc::new(Mutex::new(None));
+    let control_telemetry = Arc::new(Mutex::new(ControlTelemetry::default()));
+    let input_queue = Arc::new(ClientInputQueue::new());
     let token_slot = Arc::new(Mutex::new(None));
     let shutdown = Arc::new(AtomicBool::new(false));
     let notify_stop = Arc::new(Notify::new());
@@ -301,6 +489,8 @@ pub fn connect_remote_session(
         displays: Arc::clone(&displays_slot),
         active_display: Arc::clone(&active_display),
         clipboard_from_host: Arc::clone(&clipboard_from_host),
+        control_telemetry: Arc::clone(&control_telemetry),
+        input_queue: Arc::clone(&input_queue),
         control_tx: control_tx.clone(),
         base_url: base_url.clone(),
         resolved_base_url: Arc::clone(&resolved_base_url),
@@ -394,7 +584,8 @@ pub fn connect_remote_session(
         let connector = ws_url
             .starts_with("wss://")
             .then(crate::tls::self_signed_ws_connector);
-        let ws_stream = match connect_async_tls_with_config(&ws_url, None, false, connector).await {
+        // disable_nagle = true eliminates 40-200ms Nagle + Delayed ACK stalls.
+        let ws_stream = match connect_async_tls_with_config(&ws_url, None, true, connector).await {
             Ok((ws, _)) => ws,
             Err(e) => {
                 set_phase(
@@ -439,15 +630,44 @@ pub fn connect_remote_session(
             ctx.clone(),
         );
 
+        // Decouple outgoing video-channel control/pong writes from incoming video reads so
+        // TCP backpressure never stalls reading frames or stats.
+        let (video_out_tx, mut video_out_rx) = mpsc::unbounded_channel::<TMsg>();
+        let video_writer_stop = Arc::clone(&shutdown);
+        let video_writer_task = tokio::spawn(async move {
+            while let Some(msg) = video_out_rx.recv().await {
+                if video_writer_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if ws_tx.send(msg).await.is_err() {
+                    break;
+                }
+            }
+            let _ = ws_tx.close().await;
+        });
+
+        // Spawn dedicated Control Island task (`/ws/control`) decoupled from video transport.
+        let (sid_tx, sid_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+        let ctrl_island_task = tokio::spawn(run_control_island_loop(
+            active_url.clone(),
+            session_token.clone(),
+            sid_rx,
+            Arc::clone(&input_queue),
+            Arc::clone(&control_telemetry),
+            video_out_tx.clone(),
+            Arc::clone(&shutdown),
+            Arc::clone(&notify_stop),
+            ctx.clone(),
+        ));
+
         loop {
             if shutdown.load(Ordering::Relaxed) {
-                let _ = ws_tx.close().await;
                 break;
             }
 
             tokio::select! {
+                biased;
                 _ = notify_stop.notified() => {
-                    let _ = ws_tx.close().await;
                     break;
                 }
                 maybe_ctrl = control_rx.recv() => {
@@ -458,7 +678,7 @@ pub fn connect_remote_session(
                         decoder_queue.signal_resync();
                     }
                     if let Ok(txt) = serde_json::to_string(&ctrl) {
-                        if ws_tx.send(TMsg::Text(txt)).await.is_err() {
+                        if video_out_tx.send(TMsg::Text(txt)).is_err() {
                             if !shutdown.load(Ordering::Relaxed) {
                                 set_phase(&phase, ViewerPhase::Error("원격 제어 채널이 끊어졌습니다".into()), &ctx);
                             }
@@ -535,6 +755,7 @@ pub fn connect_remote_session(
                                         capture_backend,
                                         viewer_count,
                                     } => {
+                                        let _ = sid_tx.send(Some(session_id.clone()));
                                         if let Ok(mut act) = active_display.lock() {
                                             let current_invalid = act
                                                 .as_deref()
@@ -571,7 +792,7 @@ pub fn connect_remote_session(
                                     }
                                     ControlMessage::Ping { ts } => {
                                         if let Ok(pong_txt) = serde_json::to_string(&ControlMessage::Pong { ts }) {
-                                            let _ = ws_tx.send(TMsg::Text(pong_txt)).await;
+                                            let _ = video_out_tx.send(TMsg::Text(pong_txt));
                                         }
                                     }
                                     _ => {}
@@ -596,10 +817,194 @@ pub fn connect_remote_session(
             }
         }
 
+        drop(video_out_tx);
+        ctrl_island_task.abort();
+        let _ = tokio::time::timeout(Duration::from_millis(150), video_writer_task).await;
         decoder_queue.stop();
     });
 
     Ok(handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_control_island_loop(
+    base_url: String,
+    token: String,
+    mut sid_rx: tokio::sync::watch::Receiver<Option<String>>,
+    input_queue: Arc<ClientInputQueue>,
+    telemetry: Arc<Mutex<ControlTelemetry>>,
+    fallback_video_tx: mpsc::UnboundedSender<TMsg>,
+    shutdown: Arc<AtomicBool>,
+    notify_stop: Arc<Notify>,
+    ctx: egui::Context,
+) {
+    let start_epoch = Instant::now();
+    let seq_counter = Arc::new(AtomicU32::new(1));
+    let mut backoff_ms = 1000u64;
+
+    // Wait briefly (up to 600ms) for `SessionState` so `/ws/control` binds to the video `session_id`.
+    let _ = tokio::time::timeout(Duration::from_millis(600), sid_rx.changed()).await;
+
+    while !shutdown.load(Ordering::Relaxed) {
+        let session_id = sid_rx.borrow().clone();
+        let ctrl_url = to_control_ws_url(&base_url, &token, session_id.as_deref());
+        let connector = ctrl_url
+            .starts_with("wss://")
+            .then(crate::tls::self_signed_ws_connector);
+
+        match connect_async_tls_with_config(&ctrl_url, None, true, connector).await {
+            Ok((ws, _)) => {
+                backoff_ms = 1000;
+                if let Ok(mut t) = telemetry.lock() {
+                    t.control_connected = true;
+                    t.dedicated_channel = true;
+                }
+                ctx.request_repaint();
+
+                let (mut tx, mut rx) = ws.split();
+                let rtt_samples = Arc::new(Mutex::new(VecDeque::<u32>::with_capacity(64)));
+                let rtt_samples_rd = Arc::clone(&rtt_samples);
+                let tele_rd = Arc::clone(&telemetry);
+                let iq_rd = Arc::clone(&input_queue);
+                let ctx_rd = ctx.clone();
+
+                let reader = tokio::spawn(async move {
+                    while let Some(Ok(msg)) = rx.next().await {
+                        if let TMsg::Binary(bin) = msg {
+                            if let Some(ack) = decode_binary_input_ack(&bin) {
+                                let now_ms = start_epoch.elapsed().as_millis() as u32;
+                                let rtt = now_ms.saturating_sub(ack.client_ts_ms).min(10_000);
+                                let p99 = if let Ok(mut q) = rtt_samples_rd.lock() {
+                                    if q.len() >= 64 {
+                                        q.pop_front();
+                                    }
+                                    q.push_back(rtt);
+                                    let mut sorted: Vec<u32> = q.iter().copied().collect();
+                                    sorted.sort_unstable();
+                                    let idx = ((sorted.len() * 99) / 100)
+                                        .min(sorted.len().saturating_sub(1));
+                                    sorted.get(idx).copied()
+                                } else {
+                                    Some(rtt)
+                                };
+                                if let Ok(mut t) = tele_rd.lock() {
+                                    t.input_rtt_ms = Some(rtt);
+                                    t.input_rtt_p99_ms = p99;
+                                    t.host_exec_us = Some(ack.host_exec_us);
+                                    t.coalesced_moves =
+                                        iq_rd.coalesced_moves.load(Ordering::Relaxed);
+                                    t.reliable_sent = iq_rd.reliable_sent.load(Ordering::Relaxed);
+                                }
+                                ctx_rd.request_repaint();
+                            }
+                        } else if matches!(msg, TMsg::Close(_)) {
+                            break;
+                        }
+                    }
+                });
+
+                loop {
+                    if shutdown.load(Ordering::Relaxed) || reader.is_finished() {
+                        break;
+                    }
+                    while let Some(payload) = input_queue.take_next_payload() {
+                        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+                        let client_ts_ms = start_epoch.elapsed().as_millis() as u32;
+                        let frame = BinaryInputFrame {
+                            seq,
+                            client_ts_ms,
+                            payload,
+                        };
+                        let bin = encode_binary_input(&frame);
+                        if tx.send(TMsg::Binary(bin)).await.is_err() {
+                            reader.abort();
+                            break;
+                        }
+                    }
+                    if reader.is_finished() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = notify_stop.notified() => break,
+                        _ = input_queue.wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+
+                let _ = tx.close().await;
+                reader.abort();
+                if let Ok(mut t) = telemetry.lock() {
+                    t.control_connected = false;
+                    t.dedicated_channel = false;
+                }
+                ctx.request_repaint();
+            }
+            Err(_) => {
+                // Dedicated `/ws/control` unavailable (e.g. older host or transient drop):
+                // drain pending inputs transparently over `/ws/remote` text channel while backing off.
+                if let Ok(mut t) = telemetry.lock() {
+                    t.control_connected = true;
+                    t.dedicated_channel = false;
+                }
+                let retry_at = Instant::now() + Duration::from_millis(backoff_ms);
+                backoff_ms = (backoff_ms * 2).min(5000);
+                while !shutdown.load(Ordering::Relaxed) && Instant::now() < retry_at {
+                    while let Some(payload) = input_queue.take_next_payload() {
+                        send_payload_via_legacy_text(&fallback_video_tx, payload);
+                    }
+                    tokio::select! {
+                        _ = notify_stop.notified() => return,
+                        _ = input_queue.wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn send_payload_via_legacy_text(tx: &mpsc::UnboundedSender<TMsg>, payload: BinaryInputPayload) {
+    let send_ev = |ev: InputEvent| {
+        if let Ok(txt) = serde_json::to_string(&ControlMessage::Input(ev)) {
+            let _ = tx.send(TMsg::Text(txt));
+        }
+    };
+    match payload {
+        BinaryInputPayload::MouseMoveAbs { x, y, display_id } => {
+            send_ev(InputEvent::MouseMoveAbs { x, y, display_id });
+        }
+        BinaryInputPayload::MouseMoveRel { dx, dy } => {
+            send_ev(InputEvent::MouseMoveRel { dx, dy });
+        }
+        BinaryInputPayload::MouseButtonWithPos {
+            button,
+            down,
+            pos,
+            display_id,
+        } => {
+            if let Some((x, y)) = pos {
+                send_ev(InputEvent::MouseMoveAbs { x, y, display_id });
+            }
+            send_ev(InputEvent::MouseButton { button, down });
+        }
+        BinaryInputPayload::MouseScroll { dx, dy } => {
+            send_ev(InputEvent::MouseScroll { dx, dy });
+        }
+        BinaryInputPayload::Key {
+            code,
+            down,
+            modifiers,
+        } => {
+            send_ev(InputEvent::Key {
+                key: code.clone(),
+                code,
+                down,
+                modifiers,
+            });
+        }
+        BinaryInputPayload::ImeToggle => send_ev(InputEvent::ImeToggle),
+        BinaryInputPayload::Text { text } => send_ev(InputEvent::Text { text }),
+    }
 }
 
 async fn authenticate_viewer(
