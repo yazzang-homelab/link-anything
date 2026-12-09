@@ -774,7 +774,7 @@ impl LinkAnythingApp {
         let Some(token) = sess.current_token() else {
             return;
         };
-        let base_url = sess.base_url.clone();
+        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         let sort_str = self.files_sort.as_api_str().to_string();
@@ -803,7 +803,7 @@ impl LinkAnythingApp {
         let Some(token) = sess.current_token() else {
             return;
         };
-        let base_url = sess.base_url.clone();
+        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.push_toast(ToastKind::Info, format!("'{filename}' 다운로드 중…"));
@@ -821,7 +821,7 @@ impl LinkAnythingApp {
         let Some(token) = sess.current_token() else {
             return;
         };
-        let base_url = sess.base_url.clone();
+        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.push_toast(
@@ -842,7 +842,7 @@ impl LinkAnythingApp {
         let Some(token) = sess.current_token() else {
             return;
         };
-        let base_url = sess.base_url.clone();
+        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
@@ -864,7 +864,7 @@ impl LinkAnythingApp {
         let Some(token) = sess.current_token() else {
             return;
         };
-        let base_url = sess.base_url.clone();
+        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
@@ -881,7 +881,7 @@ impl LinkAnythingApp {
         let Some(token) = sess.current_token() else {
             return;
         };
-        let base_url = sess.base_url.clone();
+        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
@@ -899,7 +899,7 @@ impl LinkAnythingApp {
         let Some(token) = sess.current_token() else {
             return;
         };
-        let base_url = sess.base_url.clone();
+        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
@@ -1315,7 +1315,7 @@ impl eframe::App for LinkAnythingApp {
                 if !self.session_recorded_recent {
                     self.session_recorded_recent = true;
                     self.store.record_recent_host(
-                        sess.base_url.clone(),
+                        sess.current_base_url(),
                         info.name.clone(),
                         format!("{:?}", info.os),
                     );

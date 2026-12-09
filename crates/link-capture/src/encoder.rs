@@ -295,6 +295,7 @@ pub struct FfmpegHwEncoder {
     cached_sps: Option<Vec<u8>>,
     cached_pps: Option<Vec<u8>>,
     force_next_idr: bool,
+    needs_pipeline_prime: bool,
     frames_since_idr: u64,
     last_idr_at: Instant,
 }
@@ -342,6 +343,7 @@ impl FfmpegHwEncoder {
             cached_sps: None,
             cached_pps: None,
             force_next_idr: true,
+            needs_pipeline_prime: false,
             frames_since_idr: 0,
             last_idr_at: Instant::now(),
         }
@@ -353,161 +355,20 @@ impl FfmpegHwEncoder {
         self.cached_pps = None;
 
         let (out_w, out_h) = scaled_even_dimensions(src_w, src_h, self.max_edge);
-        let gop = self.max_fps.max(30);
-        let buf_kbps = (self.bitrate_kbps * 2).max(1000);
-        let kbps_str = format!("{}k", self.bitrate_kbps);
-        let buf_str = format!("{buf_kbps}k");
+        let args = build_ffmpeg_hw_args(
+            &self.encoder_name,
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            self.bitrate_kbps,
+            self.max_fps,
+            ffmpeg_supports_h264_metadata_aud(),
+        );
 
         let mut cmd = Command::new("ffmpeg");
         configure_bg_command(&mut cmd);
-        cmd.args(["-hide_banner", "-loglevel", "error"]);
-
-        if self.encoder_name == "h264_vaapi" {
-            cmd.args(["-vaapi_device", "/dev/dri/renderD128"]);
-        }
-
-        cmd.args([
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgra",
-            "-s",
-            &format!("{src_w}x{src_h}"),
-            "-r",
-            &self.max_fps.to_string(),
-            "-i",
-            "pipe:0",
-        ]);
-
-        if self.encoder_name == "h264_vaapi" {
-            cmd.args([
-                "-vf",
-                &format!("scale={out_w}:{out_h}:flags=fast_bilinear,format=nv12,hwupload"),
-            ]);
-        } else if (src_w, src_h) != (out_w, out_h) {
-            cmd.args(["-vf", &format!("scale={out_w}:{out_h}:flags=fast_bilinear")]);
-        }
-
-        cmd.args([
-            "-c:v",
-            &self.encoder_name,
-            "-bf",
-            "0",
-            "-g",
-            &gop.to_string(),
-        ]);
-
-        match self.encoder_name.as_str() {
-            "h264_nvenc" => {
-                cmd.args([
-                    "-profile:v",
-                    "baseline",
-                    "-preset",
-                    "p1",
-                    "-tune",
-                    "ull",
-                    "-zerolatency",
-                    "1",
-                    "-rc",
-                    "cbr",
-                    "-b:v",
-                    &kbps_str,
-                    "-maxrate",
-                    &kbps_str,
-                    "-bufsize",
-                    &buf_str,
-                    "-pix_fmt",
-                    "yuv420p",
-                ]);
-            }
-            "h264_amf" => {
-                cmd.args([
-                    "-profile:v",
-                    "constrained_baseline",
-                    "-usage",
-                    "ultralowlatency",
-                    "-quality",
-                    "speed",
-                    "-rc",
-                    "cbr",
-                    "-b:v",
-                    &kbps_str,
-                    "-maxrate",
-                    &kbps_str,
-                    "-pix_fmt",
-                    "yuv420p",
-                ]);
-            }
-            "h264_qsv" => {
-                cmd.args([
-                    "-profile:v",
-                    "baseline",
-                    "-preset",
-                    "veryfast",
-                    "-look_ahead",
-                    "0",
-                    "-b:v",
-                    &kbps_str,
-                    "-maxrate",
-                    &kbps_str,
-                    "-pix_fmt",
-                    "nv12",
-                ]);
-            }
-            "h264_mf" => {
-                cmd.args([
-                    "-rate_control",
-                    "cbr",
-                    "-scenario",
-                    "low_latency",
-                    "-b:v",
-                    &kbps_str,
-                    "-pix_fmt",
-                    "nv12",
-                ]);
-            }
-            "h264_vaapi" => {
-                cmd.args(["-profile:v", "baseline", "-b:v", &kbps_str]);
-            }
-            "h264_videotoolbox" => {
-                cmd.args([
-                    "-profile:v",
-                    "baseline",
-                    "-realtime",
-                    "1",
-                    "-allow_sw",
-                    "0",
-                    "-b:v",
-                    &kbps_str,
-                ]);
-            }
-            _ => {
-                cmd.args([
-                    "-profile:v",
-                    "baseline",
-                    "-b:v",
-                    &kbps_str,
-                    "-pix_fmt",
-                    "yuv420p",
-                ]);
-            }
-        }
-
-        if ffmpeg_supports_h264_metadata_aud() {
-            cmd.args(["-bsf:v", "h264_metadata=aud=insert"]);
-        }
-
-        cmd.args([
-            "-f",
-            "h264",
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-            "-flush_packets",
-            "1",
-            "pipe:1",
-        ]);
+        cmd.args(args);
 
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -585,6 +446,226 @@ impl FfmpegHwEncoder {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_ffmpeg_hw_args(
+    encoder_name: &str,
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    bitrate_kbps: u32,
+    max_fps: u32,
+    include_aud_bsf: bool,
+) -> Vec<String> {
+    let gop = max_fps.max(30);
+    let buf_kbps = (bitrate_kbps * 2).max(1000);
+    let kbps_str = format!("{bitrate_kbps}k");
+    let buf_str = format!("{buf_kbps}k");
+
+    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+
+    if encoder_name == "h264_vaapi" {
+        args.extend(["-vaapi_device".into(), "/dev/dri/renderD128".into()]);
+    }
+
+    args.extend([
+        "-probesize".into(),
+        "32".into(),
+        "-analyzeduration".into(),
+        "0".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "bgra".into(),
+        "-s".into(),
+        format!("{src_w}x{src_h}"),
+        "-r".into(),
+        max_fps.to_string(),
+        "-i".into(),
+        "pipe:0".into(),
+    ]);
+
+    if encoder_name == "h264_vaapi" {
+        args.extend([
+            "-vf".into(),
+            format!("scale={out_w}:{out_h}:flags=fast_bilinear,format=nv12,hwupload"),
+        ]);
+    } else if (src_w, src_h) != (out_w, out_h) {
+        args.extend([
+            "-vf".into(),
+            format!("scale={out_w}:{out_h}:flags=fast_bilinear"),
+        ]);
+    }
+
+    args.extend([
+        "-c:v".into(),
+        encoder_name.into(),
+        "-bf".into(),
+        "0".into(),
+        "-g".into(),
+        gop.to_string(),
+    ]);
+
+    match encoder_name {
+        "h264_nvenc" => {
+            args.extend([
+                "-profile:v".into(),
+                "baseline".into(),
+                "-preset".into(),
+                "p1".into(),
+                "-tune".into(),
+                "ull".into(),
+                "-zerolatency".into(),
+                "1".into(),
+                "-rc".into(),
+                "cbr".into(),
+                "-b:v".into(),
+                kbps_str.clone(),
+                "-maxrate".into(),
+                kbps_str,
+                "-bufsize".into(),
+                buf_str,
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+            ]);
+        }
+        "h264_amf" => {
+            args.extend([
+                "-profile:v".into(),
+                "constrained_baseline".into(),
+                "-usage".into(),
+                "ultralowlatency".into(),
+                "-quality".into(),
+                "speed".into(),
+                "-rc".into(),
+                "cbr".into(),
+                "-b:v".into(),
+                kbps_str.clone(),
+                "-maxrate".into(),
+                kbps_str,
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+            ]);
+        }
+        "h264_qsv" => {
+            args.extend([
+                "-profile:v".into(),
+                "baseline".into(),
+                "-preset".into(),
+                "veryfast".into(),
+                "-look_ahead".into(),
+                "0".into(),
+                "-b:v".into(),
+                kbps_str.clone(),
+                "-maxrate".into(),
+                kbps_str,
+                "-pix_fmt".into(),
+                "nv12".into(),
+            ]);
+        }
+        "h264_mf" => {
+            args.extend([
+                "-rate_control".into(),
+                "cbr".into(),
+                "-scenario".into(),
+                "low_latency".into(),
+                "-b:v".into(),
+                kbps_str,
+                "-pix_fmt".into(),
+                "nv12".into(),
+            ]);
+        }
+        "h264_vaapi" => {
+            args.extend([
+                "-profile:v".into(),
+                "baseline".into(),
+                "-b:v".into(),
+                kbps_str,
+            ]);
+        }
+        "h264_videotoolbox" => {
+            args.extend([
+                "-profile:v".into(),
+                "baseline".into(),
+                "-realtime".into(),
+                "1".into(),
+                "-allow_sw".into(),
+                "0".into(),
+                "-b:v".into(),
+                kbps_str,
+            ]);
+        }
+        _ => {
+            args.extend([
+                "-profile:v".into(),
+                "baseline".into(),
+                "-b:v".into(),
+                kbps_str,
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+            ]);
+        }
+    }
+
+    if include_aud_bsf {
+        args.extend(["-bsf:v".into(), "h264_metadata=aud=insert".into()]);
+    }
+
+    args.extend([
+        "-f".into(),
+        "h264".into(),
+        "-fflags".into(),
+        "nobuffer".into(),
+        "-flags".into(),
+        "low_delay".into(),
+        "-flush_packets".into(),
+        "1".into(),
+        "pipe:1".into(),
+    ]);
+
+    args
+}
+
+fn write_raw_frame_to_writer<W: Write>(writer: &mut W, frame: &RawFrame) -> std::io::Result<()> {
+    let row_bytes = (frame.width * 4) as usize;
+    let stride = (frame.stride as usize).max(row_bytes);
+
+    if frame.format == PixelFormat::Bgra {
+        if stride == row_bytes && frame.data.len() >= row_bytes * frame.height as usize {
+            writer.write_all(&frame.data[..row_bytes * frame.height as usize])?;
+        } else {
+            for y in 0..frame.height as usize {
+                let off = y * stride;
+                if off + row_bytes <= frame.data.len() {
+                    writer.write_all(&frame.data[off..off + row_bytes])?;
+                }
+            }
+        }
+    } else {
+        // Convert RGBA -> BGRA row-by-row on the fly
+        let mut row_bgra = vec![0u8; row_bytes];
+        for y in 0..frame.height as usize {
+            let off = y * stride;
+            if off + row_bytes <= frame.data.len() {
+                let src = &frame.data[off..off + row_bytes];
+                for (s, d) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(row_bgra.as_chunks_mut::<4>().0)
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
+                writer.write_all(&row_bgra)?;
+            }
+        }
+    }
+    writer.flush()
+}
+
 impl VideoEncoder for FfmpegHwEncoder {
     fn encode_h264(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError> {
         if frame.width < 2 || frame.height < 2 {
@@ -606,52 +687,16 @@ impl VideoEncoder for FfmpegHwEncoder {
             self.spawn_process(frame.width, frame.height)?;
         }
 
-        let row_bytes = (frame.width * 4) as usize;
-        let stride = (frame.stride as usize).max(row_bytes);
+        let already_primed = self.needs_pipeline_prime;
+        let frames_since_idr = self.frames_since_idr;
+        let mut mark_primed = false;
 
         let proc_ref = self.process.as_mut().expect("ffmpeg process spawned");
         let Some(stdin) = proc_ref.stdin.as_mut() else {
             return Err(CaptureError::Encoder("ffmpeg stdin closed".into()));
         };
 
-        let write_res: std::io::Result<()> = (|| {
-            if frame.format == PixelFormat::Bgra {
-                if stride == row_bytes && frame.data.len() >= row_bytes * frame.height as usize {
-                    stdin.write_all(&frame.data[..row_bytes * frame.height as usize])?;
-                } else {
-                    for y in 0..frame.height as usize {
-                        let off = y * stride;
-                        if off + row_bytes <= frame.data.len() {
-                            stdin.write_all(&frame.data[off..off + row_bytes])?;
-                        }
-                    }
-                }
-            } else {
-                // Convert RGBA -> BGRA row-by-row on the fly
-                let mut row_bgra = vec![0u8; row_bytes];
-                for y in 0..frame.height as usize {
-                    let off = y * stride;
-                    if off + row_bytes <= frame.data.len() {
-                        let src = &frame.data[off..off + row_bytes];
-                        for (s, d) in src
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .zip(row_bgra.as_chunks_mut::<4>().0)
-                        {
-                            d[0] = s[2];
-                            d[1] = s[1];
-                            d[2] = s[0];
-                            d[3] = s[3];
-                        }
-                        stdin.write_all(&row_bgra)?;
-                    }
-                }
-            }
-            stdin.flush()
-        })();
-
-        if let Err(e) = write_res {
+        if let Err(e) = write_raw_frame_to_writer(stdin, frame) {
             let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
             self.process = None;
             return Err(CaptureError::Encoder(format!(
@@ -660,13 +705,46 @@ impl VideoEncoder for FfmpegHwEncoder {
             )));
         }
 
-        let timeout = if self.frames_since_idr == 0 {
-            Duration::from_millis(2000)
+        let recv_res = if need_spawn && already_primed {
+            if let Err(e) = write_raw_frame_to_writer(stdin, frame) {
+                let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
+                self.process = None;
+                return Err(CaptureError::Encoder(format!(
+                    "ffmpeg prime write failed ({}): {e} [{err_msg}]",
+                    self.encoder_name
+                )));
+            }
+            proc_ref.au_rx.recv_timeout(Duration::from_millis(2000))
+        } else if need_spawn {
+            match proc_ref.au_rx.recv_timeout(Duration::from_millis(150)) {
+                Err(RecvTimeoutError::Timeout) => {
+                    mark_primed = true;
+                    if let Err(e) = write_raw_frame_to_writer(stdin, frame) {
+                        let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
+                        self.process = None;
+                        return Err(CaptureError::Encoder(format!(
+                            "ffmpeg prime write failed ({}): {e} [{err_msg}]",
+                            self.encoder_name
+                        )));
+                    }
+                    proc_ref.au_rx.recv_timeout(Duration::from_millis(2000))
+                }
+                other => other,
+            }
         } else {
-            Duration::from_millis(750)
+            let timeout = if frames_since_idr == 0 {
+                Duration::from_millis(2000)
+            } else {
+                Duration::from_millis(750)
+            };
+            proc_ref.au_rx.recv_timeout(timeout)
         };
 
-        match proc_ref.au_rx.recv_timeout(timeout) {
+        if mark_primed {
+            self.needs_pipeline_prime = true;
+        }
+
+        match recv_res {
             Ok((au_bytes, _has_idr)) => {
                 let (normalized, is_idr) = ensure_sps_pps_before_idr(
                     &au_bytes,
@@ -689,7 +767,11 @@ impl VideoEncoder for FfmpegHwEncoder {
                 })
             }
             Err(e) => {
-                let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
+                let err_msg = self
+                    .process
+                    .as_ref()
+                    .map(|p| Self::stderr_summary(&p.stderr_ring))
+                    .unwrap_or_default();
                 self.process = None;
                 Err(CaptureError::Encoder(format!(
                     "ffmpeg stdout timeout/closed ({}): {e} [{err_msg}]",
@@ -1950,7 +2032,7 @@ pub fn probe_ffmpeg_and_hw_encoders() -> (bool, Vec<String>) {
 
 static WORKING_HW_ENCODER: OnceLock<Option<String>> = OnceLock::new();
 
-/// Probes hardware H.264 encoders in priority order, verifying each candidate with a 64x64 encode
+/// Probes hardware H.264 encoders in priority order, verifying each candidate with a 256x256 encode
 /// AND decoding the emitted Annex-B output in `openh264::decoder::Decoder`.
 pub fn probe_working_hw_encoder() -> Option<String> {
     WORKING_HW_ENCODER
@@ -2326,5 +2408,65 @@ mod tests {
         assert_eq!(aus[0].0, frame1);
         assert!(!aus[1].1, "frame 2 should be marked non-IDR");
         assert_eq!(aus[1].0, frame2);
+    }
+
+    #[test]
+    fn ffmpeg_hw_args_include_low_probe_and_amf_constrained_baseline() {
+        let amf = build_ffmpeg_hw_args("h264_amf", 256, 256, 256, 256, 1500, 30, true);
+        let probe_pos = amf
+            .iter()
+            .position(|a| a == "-probesize")
+            .expect("probesize");
+        let raw_pos = amf.iter().position(|a| a == "rawvideo").expect("rawvideo");
+        assert!(probe_pos < raw_pos, "probesize must precede rawvideo");
+        assert_eq!(amf[probe_pos + 1], "32");
+        assert!(amf.windows(2).any(|w| w == ["-analyzeduration", "0"]));
+        assert!(amf
+            .windows(2)
+            .any(|w| w == ["-profile:v", "constrained_baseline"]));
+        assert!(!amf.windows(2).any(|w| w == ["-profile:v", "baseline"]));
+
+        let mf = build_ffmpeg_hw_args("h264_mf", 1920, 1080, 1920, 1080, 6000, 60, false);
+        assert!(!mf.iter().any(|a| a == "-profile:v"));
+        assert!(!mf.iter().any(|a| a == "-bsf:v"));
+    }
+
+    #[test]
+    fn write_raw_frame_to_writer_handles_bgra_stride_and_rgba_swizzle() {
+        let bgra_contiguous = RawFrame {
+            width: 2,
+            height: 2,
+            stride: 8,
+            format: PixelFormat::Bgra,
+            data: vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255],
+            timestamp_ms: 1,
+        };
+        let mut out = Vec::new();
+        write_raw_frame_to_writer(&mut out, &bgra_contiguous).unwrap();
+        assert_eq!(out, bgra_contiguous.data);
+
+        let bgra_strided = RawFrame {
+            width: 1,
+            height: 2,
+            stride: 8,
+            format: PixelFormat::Bgra,
+            data: vec![1, 2, 3, 255, 99, 99, 99, 99, 4, 5, 6, 255, 88, 88, 88, 88],
+            timestamp_ms: 2,
+        };
+        out.clear();
+        write_raw_frame_to_writer(&mut out, &bgra_strided).unwrap();
+        assert_eq!(out, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+
+        let rgba = RawFrame {
+            width: 1,
+            height: 1,
+            stride: 4,
+            format: PixelFormat::Rgba,
+            data: vec![10, 20, 30, 255],
+            timestamp_ms: 3,
+        };
+        out.clear();
+        write_raw_frame_to_writer(&mut out, &rgba).unwrap();
+        assert_eq!(out, vec![30, 20, 10, 255]);
     }
 }

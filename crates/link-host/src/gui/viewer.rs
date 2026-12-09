@@ -66,6 +66,7 @@ pub struct RemoteSessionHandle {
     pub clipboard_from_host: Arc<Mutex<Option<String>>>,
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
     pub base_url: String,
+    resolved_base_url: Arc<Mutex<String>>,
     pub token: Arc<Mutex<Option<String>>>,
     pub shutdown: Arc<AtomicBool>,
     notify_stop: Arc<Notify>,
@@ -146,6 +147,14 @@ impl RemoteSessionHandle {
     pub fn current_token(&self) -> Option<String> {
         self.token.lock().ok().and_then(|g| g.clone())
     }
+
+    pub fn current_base_url(&self) -> String {
+        self.resolved_base_url
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_else(|| self.base_url.clone())
+    }
 }
 
 impl Drop for RemoteSessionHandle {
@@ -184,6 +193,46 @@ pub fn normalize_target_url(raw: &str) -> Result<String> {
         return Ok(format!("http://{trimmed}"));
     }
     Ok(format!("http://{trimmed}:8484"))
+}
+
+pub fn alternate_scheme_url(base_url: &str) -> Option<String> {
+    if let Some(rest) = base_url.strip_prefix("https://") {
+        Some(format!("http://{rest}"))
+    } else {
+        base_url
+            .strip_prefix("http://")
+            .map(|rest| format!("https://{rest}"))
+    }
+}
+
+async fn resolve_reachable_base_url(client: &reqwest::Client, initial_url: &str) -> Result<String> {
+    let first_err = match client
+        .get(format!("{initial_url}/api/health"))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => return Ok(initial_url.to_string()),
+        Ok(resp) => format!("HTTP {}", resp.status()),
+        Err(e) => e.to_string(),
+    };
+
+    if let Some(alt_url) = alternate_scheme_url(initial_url) {
+        if let Ok(resp) = client
+            .get(format!("{alt_url}/api/health"))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                return Ok(alt_url);
+            }
+        }
+    }
+
+    bail!(
+        "호스트에 연결할 수 없습니다 ({initial_url}) — 상대 PC에서 Link Anything 호스트가 실행 중인지, 네트워크/방화벽을 확인하세요. ({first_err})"
+    )
 }
 
 pub fn to_ws_url(base_url: &str, token: &str) -> String {
@@ -229,6 +278,7 @@ pub fn connect_remote_session(
     preferred_transport: TransportMode,
 ) -> Result<RemoteSessionHandle> {
     let base_url = normalize_target_url(&raw_target)?;
+    let resolved_base_url = Arc::new(Mutex::new(base_url.clone()));
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let phase = Arc::new(Mutex::new(ViewerPhase::Connecting(base_url.clone())));
     let latest_frame = Arc::new(Mutex::new(None));
@@ -253,6 +303,7 @@ pub fn connect_remote_session(
         clipboard_from_host: Arc::clone(&clipboard_from_host),
         control_tx: control_tx.clone(),
         base_url: base_url.clone(),
+        resolved_base_url: Arc::clone(&resolved_base_url),
         token: Arc::clone(&token_slot),
         shutdown: Arc::clone(&shutdown),
         notify_stop: Arc::clone(&notify_stop),
@@ -274,8 +325,24 @@ pub fn connect_remote_session(
             }
         };
 
+        let active_url = match resolve_reachable_base_url(&client, &base_url).await {
+            Ok(url) => url,
+            Err(e) => {
+                if !shutdown.load(Ordering::Relaxed) {
+                    set_phase(&phase, ViewerPhase::Error(e.to_string()), &ctx);
+                }
+                return;
+            }
+        };
+        if active_url != base_url {
+            if let Ok(mut g) = resolved_base_url.lock() {
+                *g = active_url.clone();
+            }
+            set_phase(&phase, ViewerPhase::Connecting(active_url.clone()), &ctx);
+        }
+
         let auth_res =
-            authenticate_viewer(&client, &base_url, &store, &code, &phase, &shutdown, &ctx).await;
+            authenticate_viewer(&client, &active_url, &store, &code, &phase, &shutdown, &ctx).await;
 
         let session_token = match auth_res {
             Ok(tk) => tk,
@@ -292,7 +359,7 @@ pub fn connect_remote_session(
         }
 
         let info_resp = match client
-            .get(format!("{base_url}/api/host"))
+            .get(format!("{active_url}/api/host"))
             .bearer_auth(&session_token)
             .send()
             .await
@@ -323,7 +390,7 @@ pub fn connect_remote_session(
         }
         set_phase(&phase, ViewerPhase::Connected(host_info), &ctx);
 
-        let ws_url = to_ws_url(&base_url, &session_token);
+        let ws_url = to_ws_url(&active_url, &session_token);
         let connector = ws_url
             .starts_with("wss://")
             .then(crate::tls::self_signed_ws_connector);
@@ -1299,6 +1366,19 @@ mod tests {
             "https://example.local:8443"
         );
         assert!(normalize_target_url("   ").is_err());
+    }
+
+    #[test]
+    fn alternate_scheme_url_swaps_http_and_https() {
+        assert_eq!(
+            alternate_scheme_url("http://100.64.0.20:8484").as_deref(),
+            Some("https://100.64.0.20:8484")
+        );
+        assert_eq!(
+            alternate_scheme_url("https://100.64.0.20:8484").as_deref(),
+            Some("http://100.64.0.20:8484")
+        );
+        assert_eq!(alternate_scheme_url("ws://100.64.0.20:8484"), None);
     }
 
     #[test]
