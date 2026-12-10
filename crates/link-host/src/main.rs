@@ -236,15 +236,24 @@ fn main() -> Result<()> {
                     });
                 }
 
+                let remote_shutdown = Arc::clone(&state.remote);
                 let app = build_router(state);
                 print_host_banner(addr.port(), use_tls, &code, active_relay.as_deref());
 
                 if use_tls {
                     let tls_cfg = load_or_create_tls_config(&store.config_dir).await?;
-                    let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls_cfg)
-                        .acceptor(axum_server::accept::NoDelayAcceptor::new());
+                    let acceptor = crate::tls::build_tls_acceptor(tls_cfg);
+                    let handle = axum_server::Handle::new();
+                    let shutdown_handle = handle.clone();
+                    tokio::spawn(async move {
+                        let _ = tokio::signal::ctrl_c().await;
+                        remote_shutdown.shutdown_all_sessions();
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        shutdown_handle.graceful_shutdown(Some(Duration::from_millis(500)));
+                    });
                     axum_server::bind(addr)
                         .acceptor(acceptor)
+                        .handle(handle)
                         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
                         .await?;
                 } else {
@@ -254,6 +263,11 @@ fn main() -> Result<()> {
                         app.into_make_service_with_connect_info::<SocketAddr>(),
                     )
                     .tcp_nodelay(true)
+                    .with_graceful_shutdown(async move {
+                        let _ = tokio::signal::ctrl_c().await;
+                        remote_shutdown.shutdown_all_sessions();
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    })
                     .await?;
                 }
                 Ok::<(), anyhow::Error>(())

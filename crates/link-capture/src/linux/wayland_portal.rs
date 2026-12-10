@@ -2,7 +2,12 @@
 //! (and `org.freedesktop.portal.RemoteDesktop`).
 
 use std::collections::HashMap;
+use std::fs;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
@@ -11,12 +16,14 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy};
 
 use super::pipewire_dl::PipeWireVideoReceiver;
-use crate::{CaptureError, CaptureStatus, RawFrame, ScreenCapturer};
+use crate::{CaptureArcStatus, CaptureError, CaptureStatus, RawFrame, ScreenCapturer};
 
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
+const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
+const RESTORE_TOKEN_FILE: &str = "wayland_portal_token";
 
 struct PortalStream {
     display: DisplayInfo,
@@ -24,29 +31,81 @@ struct PortalStream {
     last_seq: u64,
 }
 
+/// Keeps the D-Bus `Connection` and `xdg-desktop-portal` ScreenCast session alive for the entire
+/// lifetime of `WaylandPortalCapturer`. Dropping the D-Bus connection prematurely causes the
+/// portal daemon to destroy the PipeWire video source node immediately (producing a black screen).
+struct PortalSessionGuard {
+    close_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for PortalSessionGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.close_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Wayland `xdg-desktop-portal` ScreenCast + PipeWire multi-stream video capturer.
 pub struct WaylandPortalCapturer {
+    // Field order is intentional: PipeWire streams must tear down BEFORE closing the portal session.
     streams: Vec<PortalStream>,
+    _session_guard: PortalSessionGuard,
 }
 
 impl WaylandPortalCapturer {
     pub fn connect() -> Result<Self, CaptureError> {
-        let handle = std::thread::Builder::new()
-            .name("link-portal-init".into())
-            .spawn(
-                move || -> Result<(OwnedFd, Vec<(u32, DisplayInfo)>), CaptureError> {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|e| CaptureError::Other(e.to_string()))?;
-                    rt.block_on(open_screencast_session())
-                },
-            )
+        let (ready_tx, ready_rx) =
+            mpsc::sync_channel::<Result<(OwnedFd, Vec<(u32, DisplayInfo)>), CaptureError>>(1);
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let thread = std::thread::Builder::new()
+            .name("link-portal-session".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(CaptureError::Other(e.to_string())));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    match open_screencast_session().await {
+                        Ok((conn, session_obj, pw_fd, stream_infos, restore_token)) => {
+                            if let Some(tok) = restore_token {
+                                save_restore_token(&tok);
+                            }
+                            if ready_tx.send(Ok((pw_fd, stream_infos))).is_err() {
+                                close_portal_session(&conn, &session_obj).await;
+                                return;
+                            }
+                            // Park while keeping `conn` alive until `WaylandPortalCapturer` drops.
+                            let _ = close_rx.await;
+                            close_portal_session(&conn, &session_obj).await;
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                        }
+                    }
+                });
+            })
             .map_err(|e| CaptureError::Other(e.to_string()))?;
 
-        let (pw_fd, stream_infos) = handle
-            .join()
-            .map_err(|_| CaptureError::Other("portal setup thread panicked".into()))??;
+        let mut guard = PortalSessionGuard {
+            close_tx: Some(close_tx),
+            thread: Some(thread),
+        };
+
+        let (pw_fd, stream_infos) = ready_rx
+            .recv()
+            .map_err(|_| CaptureError::Other("portal setup thread exited unexpectedly".into()))??;
 
         let mut streams = Vec::with_capacity(stream_infos.len());
         let mut last_err = None;
@@ -66,6 +125,7 @@ impl WaylandPortalCapturer {
         }
 
         if streams.is_empty() {
+            drop(guard);
             return Err(last_err.unwrap_or_else(|| {
                 CaptureError::Unavailable("failed to start any PipeWire ScreenCast stream".into())
             }));
@@ -75,7 +135,29 @@ impl WaylandPortalCapturer {
             streams[0].display.primary = true;
         }
 
-        Ok(Self { streams })
+        // Prevent unused_mut lint while ensuring guard drops cleanly on early error above.
+        let _ = &mut guard;
+        Ok(Self {
+            streams,
+            _session_guard: guard,
+        })
+    }
+}
+
+impl WaylandPortalCapturer {
+    fn select_stream_index(&self, display_id: Option<&str>) -> Result<usize, CaptureError> {
+        match display_id {
+            Some(id) => self
+                .streams
+                .iter()
+                .position(|s| s.display.id == id)
+                .ok_or_else(|| CaptureError::InvalidDisplay(id.to_string())),
+            None => Ok(self
+                .streams
+                .iter()
+                .position(|s| s.display.primary)
+                .unwrap_or(0)),
+        }
     }
 }
 
@@ -95,19 +177,7 @@ impl ScreenCapturer for WaylandPortalCapturer {
         display_id: Option<&str>,
         out: &mut RawFrame,
     ) -> Result<CaptureStatus, CaptureError> {
-        let idx = match display_id {
-            Some(id) => self
-                .streams
-                .iter()
-                .position(|s| s.display.id == id)
-                .ok_or_else(|| CaptureError::InvalidDisplay(id.to_string()))?,
-            None => self
-                .streams
-                .iter()
-                .position(|s| s.display.primary)
-                .unwrap_or(0),
-        };
-
+        let idx = self.select_stream_index(display_id)?;
         let stream = &mut self.streams[idx];
         let status =
             stream
@@ -116,6 +186,31 @@ impl ScreenCapturer for WaylandPortalCapturer {
         if matches!(status, CaptureStatus::Captured { .. }) && out.width > 0 && out.height > 0 {
             stream.display.width = out.width;
             stream.display.height = out.height;
+        }
+        Ok(status)
+    }
+
+    fn set_frame_wakeup(&mut self, wakeup: Arc<dyn Fn() + Send + Sync>) {
+        for stream in &self.streams {
+            stream.receiver.set_wakeup(Arc::clone(&wakeup));
+        }
+    }
+
+    fn capture_arc(
+        &mut self,
+        display_id: Option<&str>,
+        _scratch: &mut RawFrame,
+    ) -> Result<CaptureArcStatus, CaptureError> {
+        let idx = self.select_stream_index(display_id)?;
+        let stream = &mut self.streams[idx];
+        let status = stream
+            .receiver
+            .capture_arc(&mut stream.last_seq, Duration::from_millis(500))?;
+        if let CaptureArcStatus::Captured { ref frame, .. } = status {
+            if frame.width > 0 && frame.height > 0 {
+                stream.display.width = frame.width;
+                stream.display.height = frame.height;
+            }
         }
         Ok(status)
     }
@@ -153,7 +248,102 @@ pub fn is_screencast_portal_available() -> bool {
     handle.join().unwrap_or(false)
 }
 
-async fn open_screencast_session() -> Result<(OwnedFd, Vec<(u32, DisplayInfo)>), CaptureError> {
+type ScreencastSessionParts = (
+    Connection,
+    OwnedObjectPath,
+    OwnedFd,
+    Vec<(u32, DisplayInfo)>,
+    Option<String>,
+);
+
+fn default_config_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("link-anything"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".config").join("link-anything"))
+}
+
+fn token_path_in_dir(dir: &Path) -> PathBuf {
+    dir.join(RESTORE_TOKEN_FILE)
+}
+
+fn load_restore_token_from(dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(token_path_in_dir(dir)).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn save_restore_token_in(dir: &Path, token: &str) {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let _ = fs::create_dir_all(dir);
+    let path = token_path_in_dir(dir);
+    if fs::write(&path, trimmed).is_ok() {
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn clear_restore_token_in(dir: &Path) {
+    let _ = fs::remove_file(token_path_in_dir(dir));
+}
+
+fn load_restore_token() -> Option<String> {
+    default_config_dir().and_then(|d| load_restore_token_from(&d))
+}
+
+fn save_restore_token(token: &str) {
+    if let Some(dir) = default_config_dir() {
+        save_restore_token_in(&dir, token);
+    }
+}
+
+fn clear_restore_token() {
+    if let Some(dir) = default_config_dir() {
+        clear_restore_token_in(&dir);
+    }
+}
+
+async fn close_portal_session(conn: &Connection, session_obj: &OwnedObjectPath) {
+    let close_fut = async {
+        if let Ok(proxy) = Proxy::new(conn, PORTAL_DEST, session_obj.as_str(), SESSION_IFACE).await
+        {
+            let _: Result<(), _> = proxy.call("Close", &()).await;
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(1), close_fut).await;
+}
+
+async fn open_screencast_session() -> Result<ScreencastSessionParts, CaptureError> {
+    let saved_token = load_restore_token();
+    if let Some(ref token) = saved_token {
+        match open_screencast_session_inner(Some(token.as_str())).await {
+            Ok(parts) => return Ok(parts),
+            Err(e) => {
+                tracing::warn!(
+                    "Saved Wayland ScreenCast restore_token failed ({e}); clearing token and retrying"
+                );
+                clear_restore_token();
+            }
+        }
+    }
+    open_screencast_session_inner(None).await
+}
+
+async fn open_screencast_session_inner(
+    restore_token: Option<&str>,
+) -> Result<ScreencastSessionParts, CaptureError> {
     let conn = Connection::session()
         .await
         .map_err(|e| CaptureError::Unavailable(format!("session D-Bus unavailable: {e}")))?;
@@ -186,10 +376,11 @@ async fn open_screencast_session() -> Result<(OwnedFd, Vec<(u32, DisplayInfo)>),
     let session_handle = extract_string(&create_res, "session_handle").ok_or_else(|| {
         CaptureError::Unavailable("portal CreateSession omitted session_handle".into())
     })?;
-    let session_obj = ObjectPath::try_from(session_handle.as_str())
-        .map_err(|e| CaptureError::Other(e.to_string()))?;
+    let session_obj: OwnedObjectPath = ObjectPath::try_from(session_handle.as_str())
+        .map_err(|e| CaptureError::Other(e.to_string()))?
+        .into();
 
-    // 2. SelectSources (Monitor = 1, multiple = true, Embedded cursor = 2)
+    // 2. SelectSources (Monitor = 1, multiple = true, Embedded cursor = 2, persist_mode = 2)
     let req_token_2 = format!("link_sc_select_{nonce}");
     let req_path_2 = format!("/org/freedesktop/portal/desktop/request/{unique}/{req_token_2}");
     let mut select_opts: HashMap<&str, Value<'_>> = HashMap::new();
@@ -197,12 +388,16 @@ async fn open_screencast_session() -> Result<(OwnedFd, Vec<(u32, DisplayInfo)>),
     select_opts.insert("types", Value::from(1u32));
     select_opts.insert("multiple", Value::from(true));
     select_opts.insert("cursor_mode", Value::from(2u32));
+    select_opts.insert("persist_mode", Value::from(2u32));
+    if let Some(tok) = restore_token {
+        select_opts.insert("restore_token", Value::from(tok));
+    }
 
     let _ = portal_call(
         &conn,
         &sc,
         "SelectSources",
-        (session_obj.clone(), select_opts),
+        (session_obj.as_ref(), select_opts),
         &req_path_2,
     )
     .await?;
@@ -217,21 +412,28 @@ async fn open_screencast_session() -> Result<(OwnedFd, Vec<(u32, DisplayInfo)>),
         &conn,
         &sc,
         "Start",
-        (session_obj.clone(), "", start_opts),
+        (session_obj.as_ref(), "", start_opts),
         &req_path_3,
     )
     .await?;
 
     let stream_infos = parse_portal_streams(&start_res)?;
+    let next_restore_token = extract_string(&start_res, "restore_token");
 
     // 4. OpenPipeWireRemote
     let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
     let pw_fd: zbus::zvariant::OwnedFd = sc
-        .call("OpenPipeWireRemote", &(session_obj, empty_opts))
+        .call("OpenPipeWireRemote", &(session_obj.as_ref(), empty_opts))
         .await
         .map_err(|e| CaptureError::Unavailable(format!("OpenPipeWireRemote failed: {e}")))?;
 
-    Ok((pw_fd.into(), stream_infos))
+    Ok((
+        conn,
+        session_obj,
+        pw_fd.into(),
+        stream_infos,
+        next_restore_token,
+    ))
 }
 
 async fn portal_call<B>(
@@ -485,5 +687,32 @@ mod tests {
         let parsed = parse_portal_streams(&results).expect("parse streams");
         assert_eq!((parsed[0].1.x, parsed[0].1.y), (0, 0));
         assert_eq!((parsed[1].1.x, parsed[1].1.y), (2560, 0));
+    }
+
+    #[test]
+    fn restore_token_roundtrip_and_clear_in_temp_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "link_portal_token_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        assert_eq!(load_restore_token_from(&dir), None);
+        save_restore_token_in(&dir, "tok-abc-123");
+        assert_eq!(
+            load_restore_token_from(&dir).as_deref(),
+            Some("tok-abc-123")
+        );
+        let perms = fs::metadata(token_path_in_dir(&dir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(perms, 0o600);
+        clear_restore_token_in(&dir);
+        assert_eq!(load_restore_token_from(&dir), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -72,6 +72,73 @@ pub enum CaptureStatus {
     Unchanged,
 }
 
+/// Outcome of an `Arc`-backed `ScreenCapturer::capture_arc` call.
+#[derive(Debug, Clone)]
+pub enum CaptureArcStatus {
+    Captured {
+        frame: Arc<RawFrame>,
+        dirty_rects: Vec<DirtyRect>,
+        frame_seq: u64,
+    },
+    Unchanged,
+}
+
+/// Clips `incoming` dirty rects to `(frame_w, frame_h)`, appends non-empty rects to `base`,
+/// and collapses `base` to a single full-frame rect if `base.len() > 32` or total area >= 65%.
+pub fn merge_dirty_rects(
+    base: &mut Vec<DirtyRect>,
+    incoming: &[DirtyRect],
+    frame_w: u32,
+    frame_h: u32,
+) {
+    if frame_w == 0 || frame_h == 0 {
+        base.clear();
+        return;
+    }
+
+    let full = DirtyRect {
+        x: 0,
+        y: 0,
+        width: frame_w,
+        height: frame_h,
+    };
+
+    if base.len() == 1 && base[0] == full {
+        return;
+    }
+
+    for &r in incoming {
+        let x0 = r.x.min(frame_w);
+        let y0 = r.y.min(frame_h);
+        let x1 = r.x.saturating_add(r.width).min(frame_w);
+        let y1 = r.y.saturating_add(r.height).min(frame_h);
+        if x1 > x0 && y1 > y0 {
+            base.push(DirtyRect {
+                x: x0,
+                y: y0,
+                width: x1 - x0,
+                height: y1 - y0,
+            });
+        }
+    }
+
+    if base.len() > 32 {
+        base.clear();
+        base.push(full);
+        return;
+    }
+
+    let screen_area = (frame_w as u64).saturating_mul(frame_h as u64);
+    let total_area: u64 = base
+        .iter()
+        .map(|r| (r.width as u64).saturating_mul(r.height as u64))
+        .sum();
+    if total_area.saturating_mul(100) >= screen_area.saturating_mul(65) {
+        base.clear();
+        base.push(full);
+    }
+}
+
 /// Computes a fast 64-bit content hash over active pixel rows of `frame`.
 pub fn fast_frame_hash(frame: &RawFrame) -> u64 {
     const K0: u64 = 0x517c_c1b7_2722_0a95;
@@ -170,6 +237,24 @@ pub trait ScreenCapturer: Send {
                 }],
                 frame_seq: out.timestamp_ms.max(1),
             })
+        }
+    }
+    fn set_frame_wakeup(&mut self, _wakeup: Arc<dyn Fn() + Send + Sync>) {}
+    fn capture_arc(
+        &mut self,
+        display_id: Option<&str>,
+        scratch: &mut RawFrame,
+    ) -> Result<CaptureArcStatus, CaptureError> {
+        match self.capture_into(display_id, scratch)? {
+            CaptureStatus::Captured {
+                dirty_rects,
+                frame_seq,
+            } => Ok(CaptureArcStatus::Captured {
+                frame: Arc::new(scratch.clone()),
+                dirty_rects,
+                frame_seq,
+            }),
+            CaptureStatus::Unchanged => Ok(CaptureArcStatus::Unchanged),
         }
     }
     fn backend_name(&self) -> &'static str;

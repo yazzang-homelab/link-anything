@@ -1426,4 +1426,139 @@ mod tests {
         let _ = ws2.close(None).await;
         let _ = ws_aud.close(None).await;
     }
+
+    #[cfg(feature = "gui")]
+    #[tokio::test]
+    async fn wss_remote_clean_close_sends_tls_close_notify_without_unexpected_eof() {
+        let (_cfg, _root, state) = test_state();
+        let code = state.auth.current_code();
+        let remote_shutdown = Arc::clone(&state.remote);
+        let tls_cfg = crate::tls::load_or_create_tls_config(&state.store.config_dir)
+            .await
+            .expect("tls config");
+        let acceptor = crate::tls::build_tls_acceptor(tls_cfg);
+        let handle = axum_server::Handle::new();
+        let listen_handle = handle.clone();
+        let app = build_router(state);
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum_server::from_tcp(std_listener)
+                .acceptor(acceptor)
+                .handle(listen_handle)
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let pair: PairResponse = client
+            .post(format!("https://{addr}/api/auth/pair"))
+            .json(&json!({
+                "code": code,
+                "device_id": "tls-e2e-viewer",
+                "device_name": "TLS Viewer",
+                "os": "windows"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = pair.token.unwrap();
+
+        let ws_url = format!("wss://{addr}/ws/remote?token={token}");
+        let connector = Some(crate::tls::self_signed_ws_connector());
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async_tls_with_config(&ws_url, None, true, connector)
+                .await
+                .expect("wss connect");
+
+        // Wait for at least one binary frame to prove active streaming over WSS.
+        let mut got_frame = false;
+        for _ in 0..10 {
+            let item = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .expect("frame timeout")
+                .expect("stream open")
+                .expect("valid ws frame");
+            if matches!(item, TMsg::Binary(_)) {
+                got_frame = true;
+                break;
+            }
+        }
+        assert!(got_frame, "expected binary frame over WSS");
+
+        // Trigger host shutdown: active WS session must close cleanly without TLS UnexpectedEof.
+        remote_shutdown.shutdown_all_sessions();
+        handle.graceful_shutdown(Some(std::time::Duration::from_millis(500)));
+
+        let mut saw_close = false;
+        for _ in 0..32 {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), ws.next()).await {
+                Ok(Some(Ok(TMsg::Close(_)))) => {
+                    saw_close = true;
+                }
+                Ok(Some(Ok(_))) => continue,
+                Ok(None) => break,
+                Ok(Some(Err(e))) => {
+                    panic!("expected clean TLS close without UnexpectedEof, got error: {e}");
+                }
+                Err(_) => panic!("timed out waiting for WSS close"),
+            }
+        }
+        assert!(
+            saw_close,
+            "expected explicit WebSocket Close frame before EOF"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_remote_rejects_with_403_when_allow_remote_disabled() {
+        let (_cfg, _root, state) = test_state();
+        {
+            let mut cfg = state.store.config.write().unwrap();
+            cfg.permissions.allow_remote = false;
+        }
+        let code = state.auth.current_code();
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let pair: PairResponse = client
+            .post(format!("http://{addr}/api/auth/pair"))
+            .json(&json!({
+                "code": code,
+                "device_id": "perm-viewer",
+                "device_name": "Perm",
+                "os": "windows"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = pair.token.unwrap();
+
+        for path in ["ws/remote", "ws/control"] {
+            let err = connect_async(format!("ws://{addr}/{path}?token={token}"))
+                .await
+                .expect_err("expected 403 rejection before upgrade");
+            match err {
+                tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                    assert_eq!(resp.status().as_u16(), 403, "path={path}");
+                }
+                other => panic!("expected HTTP 403 error for {path}, got {other:?}"),
+            }
+        }
+    }
 }

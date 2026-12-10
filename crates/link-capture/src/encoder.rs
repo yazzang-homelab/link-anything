@@ -16,7 +16,7 @@ use openh264::encoder::{
 use openh264::formats::YUVSource;
 use openh264::OpenH264API;
 
-use crate::{CaptureError, PixelFormat, RawFrame};
+use crate::{CaptureError, DirtyRect, PixelFormat, RawFrame};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -84,6 +84,13 @@ pub struct EncodedH264Frame {
 /// Unified H.264 encoder interface implemented by OpenH264, FFmpeg HW encoders, and AdaptiveH264Encoder.
 pub trait VideoEncoder: Send {
     fn encode_h264(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError>;
+    fn encode_h264_with_damage(
+        &mut self,
+        frame: &RawFrame,
+        _dirty_rects: &[DirtyRect],
+    ) -> Result<EncodedH264Frame, CaptureError> {
+        self.encode_h264(frame)
+    }
     fn reconfigure(
         &mut self,
         bitrate_kbps: u32,
@@ -153,6 +160,8 @@ pub struct OpenH264Encoder {
     max_fps: f32,
     max_edge: u32,
     yuv_raw_scratch: ReusableI420Buffer,
+    yuv_valid_dims: Option<(u32, u32)>,
+    yuv_valid_format: Option<PixelFormat>,
     force_next_idr: bool,
     cached_sps: Option<Vec<u8>>,
     cached_pps: Option<Vec<u8>>,
@@ -169,6 +178,8 @@ impl OpenH264Encoder {
             max_fps: clamped_fps,
             max_edge: max_edge.clamp(64, 3840),
             yuv_raw_scratch: ReusableI420Buffer::new(),
+            yuv_valid_dims: None,
+            yuv_valid_format: None,
             force_next_idr: true,
             cached_sps: None,
             cached_pps: None,
@@ -176,6 +187,10 @@ impl OpenH264Encoder {
     }
 
     fn build_encoder(bitrate_bps: u32, max_fps: f32) -> Result<Encoder, CaptureError> {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 4) as u16;
         let config = EncoderConfig::new()
             .set_bitrate_bps(bitrate_bps)
             .max_frame_rate(max_fps)
@@ -183,6 +198,7 @@ impl OpenH264Encoder {
             .rate_control_mode(RateControlMode::Bitrate)
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
             .enable_skip_frame(false)
+            .set_multiple_thread_idc(threads)
             .debug(false);
 
         let api = OpenH264API::from_source();
@@ -197,13 +213,18 @@ impl OpenH264Encoder {
     ) -> Result<(), CaptureError> {
         let new_bps = bitrate_kbps.clamp(250, 25_000) * 1000;
         let new_fps = max_fps.clamp(5, 60) as f32;
-        self.max_edge = max_edge.clamp(64, 3840);
+        let new_max_edge = max_edge.clamp(64, 3840);
+        if new_max_edge != self.max_edge {
+            self.yuv_valid_dims = None;
+        }
+        self.max_edge = new_max_edge;
         if new_bps != self.bitrate_bps || (new_fps - self.max_fps).abs() > 0.1 {
             self.bitrate_bps = new_bps;
             self.max_fps = new_fps;
             self.encoder = Self::build_encoder(new_bps, new_fps)?;
             self.cached_sps = None;
             self.cached_pps = None;
+            self.yuv_valid_dims = None;
             self.force_next_idr = true;
         }
         Ok(())
@@ -211,6 +232,9 @@ impl OpenH264Encoder {
 
     pub fn force_keyframe(&mut self) {
         self.force_next_idr = true;
+        // Rebuild the whole I420 plane on the IDR so any damage under-reported by the capture
+        // backend cannot persist past a keyframe.
+        self.yuv_valid_dims = None;
         self.encoder.force_intra_frame();
     }
 
@@ -222,6 +246,16 @@ impl OpenH264Encoder {
 
     /// Encodes a `RawFrame` into `EncodedH264Frame`, guaranteeing SPS+PPS+IDR on keyframes.
     pub fn encode_packet(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError> {
+        self.encode_packet_with_damage(frame, &[])
+    }
+
+    /// Encodes a `RawFrame` into `EncodedH264Frame` using optional `dirty_rects` for incremental
+    /// BGRA/RGBA->I420 conversion when 1:1 dimensions and format match the cached YUV buffer.
+    pub fn encode_packet_with_damage(
+        &mut self,
+        frame: &RawFrame,
+        dirty_rects: &[DirtyRect],
+    ) -> Result<EncodedH264Frame, CaptureError> {
         if frame.width < 2 || frame.height < 2 {
             return Err(CaptureError::Encoder("frame too small".into()));
         }
@@ -229,7 +263,52 @@ impl OpenH264Encoder {
         let (target_w, target_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
         self.yuv_raw_scratch
             .ensure_dims(target_w as usize, target_h as usize);
-        fill_yuv_from_frame(frame, target_w, target_h, &mut self.yuv_raw_scratch);
+
+        let is_1to1 = frame.width == target_w && frame.height == target_h;
+        let cache_valid = self.yuv_valid_dims == Some((target_w, target_h))
+            && self.yuv_valid_format == Some(frame.format);
+
+        let screen_area = (target_w as u64).saturating_mul(target_h as u64);
+        let dirty_area: u64 = dirty_rects
+            .iter()
+            .map(|r| {
+                let x0 = r.x.min(target_w);
+                let y0 = r.y.min(target_h);
+                let x1 = r.x.saturating_add(r.width).min(target_w);
+                let y1 = r.y.saturating_add(r.height).min(target_h);
+                (x1.saturating_sub(x0) as u64).saturating_mul(y1.saturating_sub(y0) as u64)
+            })
+            .sum();
+
+        let can_incremental = cache_valid
+            && is_1to1
+            && !dirty_rects.is_empty()
+            && dirty_area.saturating_mul(2) < screen_area;
+
+        if can_incremental {
+            for &r in dirty_rects {
+                let x0 = (r.x & !1).min(target_w);
+                let y0 = (r.y & !1).min(target_h);
+                let x1 = (r.x.saturating_add(r.width).saturating_add(1) & !1).min(target_w);
+                let y1 = (r.y.saturating_add(r.height).saturating_add(1) & !1).min(target_h);
+                if x1 > x0 && y1 > y0 {
+                    fill_yuv_rect_1to1(
+                        frame,
+                        target_w,
+                        target_h,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        &mut self.yuv_raw_scratch,
+                    );
+                }
+            }
+        } else {
+            fill_yuv_from_frame(frame, target_w, target_h, &mut self.yuv_raw_scratch);
+            self.yuv_valid_dims = Some((target_w, target_h));
+            self.yuv_valid_format = Some(frame.format);
+        }
 
         if self.force_next_idr {
             self.encoder.force_intra_frame();
@@ -261,6 +340,14 @@ impl OpenH264Encoder {
 impl VideoEncoder for OpenH264Encoder {
     fn encode_h264(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError> {
         self.encode_packet(frame)
+    }
+
+    fn encode_h264_with_damage(
+        &mut self,
+        frame: &RawFrame,
+        dirty_rects: &[DirtyRect],
+    ) -> Result<EncodedH264Frame, CaptureError> {
+        self.encode_packet_with_damage(frame, dirty_rects)
     }
 
     fn reconfigure(
@@ -889,8 +976,12 @@ impl AdaptiveH264Encoder {
     }
 }
 
-impl VideoEncoder for AdaptiveH264Encoder {
-    fn encode_h264(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError> {
+impl AdaptiveH264Encoder {
+    fn encode_h264_inner(
+        &mut self,
+        frame: &RawFrame,
+        dirty_rects: &[DirtyRect],
+    ) -> Result<EncodedH264Frame, CaptureError> {
         // Attempt HW self-healing after cooldown backoff expires.
         if self.hw.is_none() {
             if let Some(name) = &self.hw_encoder_name {
@@ -901,7 +992,7 @@ impl VideoEncoder for AdaptiveH264Encoder {
                         self.max_fps,
                         self.max_edge,
                     );
-                    match candidate.encode_h264(frame) {
+                    match candidate.encode_h264_with_damage(frame, dirty_rects) {
                         Ok(pkt) => {
                             tracing::info!(encoder = %name, "Hardware H.264 encoder recovered");
                             self.hw_recovery.on_success();
@@ -922,7 +1013,7 @@ impl VideoEncoder for AdaptiveH264Encoder {
         }
 
         if let Some(hw) = &mut self.hw {
-            match hw.encode_h264(frame) {
+            match hw.encode_h264_with_damage(frame, dirty_rects) {
                 Ok(pkt) => {
                     self.hw_recovery.on_success();
                     return Ok(pkt);
@@ -936,7 +1027,7 @@ impl VideoEncoder for AdaptiveH264Encoder {
                         self.max_fps,
                         self.max_edge,
                     );
-                    match respawned.encode_h264(frame) {
+                    match respawned.encode_h264_with_damage(frame, dirty_rects) {
                         Ok(pkt) => {
                             tracing::info!(
                                 encoder = %name,
@@ -960,7 +1051,21 @@ impl VideoEncoder for AdaptiveH264Encoder {
                 }
             }
         }
-        self.sw.encode_packet(frame)
+        self.sw.encode_packet_with_damage(frame, dirty_rects)
+    }
+}
+
+impl VideoEncoder for AdaptiveH264Encoder {
+    fn encode_h264(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError> {
+        self.encode_h264_inner(frame, &[])
+    }
+
+    fn encode_h264_with_damage(
+        &mut self,
+        frame: &RawFrame,
+        dirty_rects: &[DirtyRect],
+    ) -> Result<EncodedH264Frame, CaptureError> {
+        self.encode_h264_inner(frame, dirty_rects)
     }
 
     fn reconfigure(
@@ -1360,10 +1465,14 @@ pub struct TileDeltaEncoder {
     seq: u32,
     prev_w: u32,
     prev_h: u32,
-    prev_rgba: Vec<u8>,
+    prev_format: Option<PixelFormat>,
+    prev_stride: usize,
+    prev_native: Vec<u8>,
     curr_rgba: Vec<u8>,
     tile_rgba_scratch: Vec<u8>,
     tile_payload_scratch: Vec<u8>,
+    rgb_scratch: Vec<u8>,
+    tile_seen_scratch: Vec<bool>,
     force_reset: bool,
 }
 
@@ -1375,10 +1484,14 @@ impl TileDeltaEncoder {
             seq: 0,
             prev_w: 0,
             prev_h: 0,
-            prev_rgba: Vec::new(),
+            prev_format: None,
+            prev_stride: 0,
+            prev_native: Vec::new(),
             curr_rgba: Vec::new(),
             tile_rgba_scratch: Vec::with_capacity((TILE_SIZE * TILE_SIZE * 4) as usize),
             tile_payload_scratch: Vec::with_capacity(32_768),
+            rgb_scratch: Vec::new(),
+            tile_seen_scratch: Vec::new(),
             force_reset: true,
         }
     }
@@ -1395,16 +1508,44 @@ impl TileDeltaEncoder {
     /// Encodes `frame` into a `0x04` wire packet. Returns `Ok(None)` if the frame is pixel-identical
     /// to the previous encoded frame and no full reset was requested.
     pub fn encode(&mut self, frame: &RawFrame) -> Result<Option<EncodedTileFrame>, CaptureError> {
+        self.encode_with_damage(frame, &[])
+    }
+
+    /// Encodes `frame` into a `0x04` wire packet using optional `dirty_rects` hints (`&[]` = full scan).
+    pub fn encode_with_damage(
+        &mut self,
+        frame: &RawFrame,
+        dirty_rects: &[DirtyRect],
+    ) -> Result<Option<EncodedTileFrame>, CaptureError> {
         if frame.width == 0 || frame.height == 0 {
             return Err(CaptureError::Encoder("empty frame".into()));
         }
 
         let (fb_w, fb_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
-        convert_frame_to_rgba(frame, fb_w, fb_h, &mut self.curr_rgba);
+        let is_1to1 = frame.width == fb_w && frame.height == fb_h;
+        let tight_stride = fb_w as usize * 4;
+        let expected_len = tight_stride * fb_h as usize;
+
+        let (src_data, src_stride, src_format): (&[u8], usize, PixelFormat) = if is_1to1 {
+            let s_stride = (frame.stride as usize).max(tight_stride);
+            let req = (fb_h as usize)
+                .saturating_sub(1)
+                .saturating_mul(s_stride)
+                .saturating_add(tight_stride);
+            if frame.data.len() < req {
+                return Err(CaptureError::Encoder("truncated frame buffer".into()));
+            }
+            (&frame.data, s_stride, frame.format)
+        } else {
+            convert_frame_to_rgba(frame, fb_w, fb_h, &mut self.curr_rgba);
+            (&self.curr_rgba, tight_stride, PixelFormat::Rgba)
+        };
 
         let dim_changed = fb_w != self.prev_w
             || fb_h != self.prev_h
-            || self.prev_rgba.len() != self.curr_rgba.len();
+            || self.prev_format != Some(src_format)
+            || self.prev_stride != tight_stride
+            || self.prev_native.len() != expected_len;
         let is_reset = self.force_reset || dim_changed || self.seq == 0;
 
         if !is_reset {
@@ -1413,22 +1554,66 @@ impl TileDeltaEncoder {
             let total_tiles = (cols * rows) as usize;
             let mut dirty_tiles: Vec<(u32, u32, u32, u32)> = Vec::new();
 
-            for ty in 0..rows {
-                let y0 = ty * TILE_SIZE;
-                let th = TILE_SIZE.min(fb_h - y0);
-                for tx in 0..cols {
-                    let x0 = tx * TILE_SIZE;
-                    let tw = TILE_SIZE.min(fb_w - x0);
-                    if tile_differs_u64(
-                        &self.prev_rgba,
-                        &self.curr_rgba,
-                        fb_w as usize,
-                        x0 as usize,
-                        y0 as usize,
-                        tw as usize,
-                        th as usize,
-                    ) {
-                        dirty_tiles.push((x0, y0, tw, th));
+            if is_1to1 && !dirty_rects.is_empty() {
+                self.tile_seen_scratch.clear();
+                self.tile_seen_scratch.resize(total_tiles, false);
+                for &r in dirty_rects {
+                    let rx0 = r.x.min(fb_w);
+                    let ry0 = r.y.min(fb_h);
+                    let rx1 = r.x.saturating_add(r.width).min(fb_w);
+                    let ry1 = r.y.saturating_add(r.height).min(fb_h);
+                    if rx1 <= rx0 || ry1 <= ry0 {
+                        continue;
+                    }
+                    let tx0 = rx0 / TILE_SIZE;
+                    let tx1 = (rx1 - 1) / TILE_SIZE;
+                    let ty0 = ry0 / TILE_SIZE;
+                    let ty1 = (ry1 - 1) / TILE_SIZE;
+                    for ty in ty0..=ty1 {
+                        let y0 = ty * TILE_SIZE;
+                        let th = TILE_SIZE.min(fb_h - y0);
+                        for tx in tx0..=tx1 {
+                            let idx = (ty * cols + tx) as usize;
+                            if self.tile_seen_scratch[idx] {
+                                continue;
+                            }
+                            self.tile_seen_scratch[idx] = true;
+                            let x0 = tx * TILE_SIZE;
+                            let tw = TILE_SIZE.min(fb_w - x0);
+                            if tile_differs_u64_strided(
+                                &self.prev_native,
+                                tight_stride,
+                                src_data,
+                                src_stride,
+                                x0 as usize,
+                                y0 as usize,
+                                tw as usize,
+                                th as usize,
+                            ) {
+                                dirty_tiles.push((x0, y0, tw, th));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for ty in 0..rows {
+                    let y0 = ty * TILE_SIZE;
+                    let th = TILE_SIZE.min(fb_h - y0);
+                    for tx in 0..cols {
+                        let x0 = tx * TILE_SIZE;
+                        let tw = TILE_SIZE.min(fb_w - x0);
+                        if tile_differs_u64_strided(
+                            &self.prev_native,
+                            tight_stride,
+                            src_data,
+                            src_stride,
+                            x0 as usize,
+                            y0 as usize,
+                            tw as usize,
+                            th as usize,
+                        ) {
+                            dirty_tiles.push((x0, y0, tw, th));
+                        }
                     }
                 }
             }
@@ -1437,20 +1622,30 @@ impl TileDeltaEncoder {
                 return Ok(None);
             }
 
-            // If >65% of tiles changed, emit a single full-frame reset tile for fast motion.
-            if dirty_tiles.len() * 100 > total_tiles * 65 {
+            // If >60% of tiles changed, emit a single full-frame reset tile for fast motion.
+            if dirty_tiles.len() * 100 > total_tiles * 60 {
+                copy_native_to_tight(
+                    src_data,
+                    src_stride,
+                    fb_w as usize,
+                    fb_h as usize,
+                    &mut self.prev_native,
+                );
+                self.prev_w = fb_w;
+                self.prev_h = fb_h;
+                self.prev_format = Some(src_format);
+                self.prev_stride = tight_stride;
+
                 let base_seq = self.seq;
                 self.seq = self.seq.wrapping_add(1).max(1);
-                let packet = self.encode_full_frame_packet(
+                let packet = self.encode_full_frame_packet_native(
                     fb_w,
                     fb_h,
                     frame.timestamp_ms,
                     base_seq,
                     TILE_CODEC_JPEG,
+                    src_format,
                 )?;
-                std::mem::swap(&mut self.prev_rgba, &mut self.curr_rgba);
-                self.prev_w = fb_w;
-                self.prev_h = fb_h;
                 return Ok(Some(EncodedTileFrame {
                     packet,
                     seq: self.seq,
@@ -1465,7 +1660,23 @@ impl TileDeltaEncoder {
             let base_seq = self.seq;
             self.seq = self.seq.wrapping_add(1).max(1);
             let tile_count = dirty_tiles.len().min(u16::MAX as usize) as u16;
-            let mut packet = Vec::with_capacity(24 + dirty_tiles.len() * 1024);
+            let active_tiles = &dirty_tiles[..tile_count as usize];
+
+            // Update only dirty tiles in `prev_native`.
+            for &(x0, y0, tw, th) in active_tiles {
+                copy_native_tile(
+                    src_data,
+                    src_stride,
+                    &mut self.prev_native,
+                    tight_stride,
+                    x0 as usize,
+                    y0 as usize,
+                    tw as usize,
+                    th as usize,
+                );
+            }
+
+            let mut packet = Vec::with_capacity(24 + active_tiles.len() * 1024);
             write_tile_header(
                 &mut packet,
                 0,
@@ -1477,46 +1688,89 @@ impl TileDeltaEncoder {
                 tile_count,
             );
 
-            for &(x0, y0, tw, th) in dirty_tiles.iter().take(tile_count as usize) {
-                extract_rgba_tile(
-                    &self.curr_rgba,
-                    fb_w as usize,
-                    x0 as usize,
-                    y0 as usize,
-                    tw as usize,
-                    th as usize,
-                    &mut self.tile_rgba_scratch,
-                );
-                self.tile_payload_scratch.clear();
-                PngEncoder::new_with_quality(
-                    &mut self.tile_payload_scratch,
-                    CompressionType::Fast,
-                    FilterType::Sub,
-                )
-                .write_image(&self.tile_rgba_scratch, tw, th, ColorType::Rgba8.into())
-                .map_err(|e| CaptureError::Encoder(e.to_string()))?;
+            if active_tiles.len() >= 4 {
+                let n_threads = 4.min(active_tiles.len());
+                let chunk_size = active_tiles.len().div_ceil(n_threads);
+                let prev_ref = &self.prev_native;
+                let chunk_results: Vec<_> = std::thread::scope(|s| {
+                    let handles: Vec<_> = active_tiles
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            s.spawn(move || {
+                                let mut rgba_scratch =
+                                    Vec::with_capacity((TILE_SIZE * TILE_SIZE * 4) as usize);
+                                let mut png_scratch = Vec::with_capacity(32_768);
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for &(x0, y0, tw, th) in chunk {
+                                    let codec = encode_single_tile_native(
+                                        prev_ref,
+                                        tight_stride,
+                                        src_format,
+                                        x0,
+                                        y0,
+                                        tw,
+                                        th,
+                                        &mut rgba_scratch,
+                                        &mut png_scratch,
+                                    )?;
+                                    let payload = if codec == TILE_CODEC_RAW_RGBA {
+                                        rgba_scratch.clone()
+                                    } else {
+                                        png_scratch.clone()
+                                    };
+                                    out.push((
+                                        x0 as u16, y0 as u16, tw as u16, th as u16, codec, payload,
+                                    ));
+                                }
+                                Ok(out)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                Err(CaptureError::Encoder("tile worker panicked".into()))
+                            })
+                        })
+                        .collect()
+                });
 
-                let (codec, payload): (u8, &[u8]) =
-                    if self.tile_rgba_scratch.len() <= self.tile_payload_scratch.len() {
-                        (TILE_CODEC_RAW_RGBA, &self.tile_rgba_scratch)
+                for res in chunk_results {
+                    for (x, y, w, h, codec, payload) in res? {
+                        write_tile_record(&mut packet, x, y, w, h, codec, &payload);
+                    }
+                }
+            } else {
+                for &(x0, y0, tw, th) in active_tiles {
+                    let codec = encode_single_tile_native(
+                        &self.prev_native,
+                        tight_stride,
+                        src_format,
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                        &mut self.tile_rgba_scratch,
+                        &mut self.tile_payload_scratch,
+                    )?;
+                    let payload: &[u8] = if codec == TILE_CODEC_RAW_RGBA {
+                        &self.tile_rgba_scratch
                     } else {
-                        (TILE_CODEC_PNG, &self.tile_payload_scratch)
+                        &self.tile_payload_scratch
                     };
-
-                write_tile_record(
-                    &mut packet,
-                    x0 as u16,
-                    y0 as u16,
-                    tw as u16,
-                    th as u16,
-                    codec,
-                    payload,
-                );
+                    write_tile_record(
+                        &mut packet,
+                        x0 as u16,
+                        y0 as u16,
+                        tw as u16,
+                        th as u16,
+                        codec,
+                        payload,
+                    );
+                }
             }
 
-            std::mem::swap(&mut self.prev_rgba, &mut self.curr_rgba);
-            self.prev_w = fb_w;
-            self.prev_h = fb_h;
             return Ok(Some(EncodedTileFrame {
                 packet,
                 seq: self.seq,
@@ -1528,20 +1782,36 @@ impl TileDeltaEncoder {
             }));
         }
 
-        // Full-frame lossless PNG reset on initial frame, resolution change, or keyframe request.
+        // Full-frame reset on initial frame, resolution/format change, or keyframe request.
+        copy_native_to_tight(
+            src_data,
+            src_stride,
+            fb_w as usize,
+            fb_h as usize,
+            &mut self.prev_native,
+        );
+        self.prev_w = fb_w;
+        self.prev_h = fb_h;
+        self.prev_format = Some(src_format);
+        self.prev_stride = tight_stride;
+
         let base_seq = self.seq;
         self.seq = self.seq.wrapping_add(1).max(1);
         self.force_reset = false;
-        let packet = self.encode_full_frame_packet(
+        let preferred_codec =
+            if estimate_is_photographic(&self.prev_native, fb_w, fb_h, tight_stride) {
+                TILE_CODEC_JPEG
+            } else {
+                TILE_CODEC_PNG
+            };
+        let packet = self.encode_full_frame_packet_native(
             fb_w,
             fb_h,
             frame.timestamp_ms,
             base_seq,
-            TILE_CODEC_PNG,
+            preferred_codec,
+            src_format,
         )?;
-        std::mem::swap(&mut self.prev_rgba, &mut self.curr_rgba);
-        self.prev_w = fb_w;
-        self.prev_h = fb_h;
 
         Ok(Some(EncodedTileFrame {
             packet,
@@ -1554,17 +1824,24 @@ impl TileDeltaEncoder {
         }))
     }
 
-    fn encode_full_frame_packet(
+    fn encode_full_frame_packet_native(
         &mut self,
         fb_w: u32,
         fb_h: u32,
         timestamp_ms: u64,
         base_seq: u32,
         preferred_codec: u8,
+        src_format: PixelFormat,
     ) -> Result<Vec<u8>, CaptureError> {
         self.tile_payload_scratch.clear();
         let mut use_jpeg = preferred_codec == TILE_CODEC_JPEG;
         if !use_jpeg {
+            if src_format == PixelFormat::Rgba {
+                // Ensure alpha=255 in curr_rgba if needed, or swizzle from prev_native.
+                swizzle_native_to_rgba(&self.prev_native, src_format, &mut self.curr_rgba);
+            } else {
+                swizzle_native_to_rgba(&self.prev_native, src_format, &mut self.curr_rgba);
+            }
             PngEncoder::new_with_quality(
                 &mut self.tile_payload_scratch,
                 CompressionType::Fast,
@@ -1580,15 +1857,10 @@ impl TileDeltaEncoder {
             }
         }
         let codec = if use_jpeg {
-            let mut rgb = Vec::with_capacity((fb_w * fb_h * 3) as usize);
-            for px in self.curr_rgba.as_chunks::<4>().0 {
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            }
+            fill_rgb_from_native(&self.prev_native, src_format, &mut self.rgb_scratch);
             let mut cur = Cursor::new(&mut self.tile_payload_scratch);
             ImgJpegEncoder::new_with_quality(&mut cur, self.jpeg_quality.max(86))
-                .write_image(&rgb, fb_w, fb_h, ColorType::Rgb8.into())
+                .write_image(&self.rgb_scratch, fb_w, fb_h, ColorType::Rgb8.into())
                 .map_err(|e| CaptureError::Encoder(e.to_string()))?;
             TILE_CODEC_JPEG
         } else {
@@ -1651,21 +1923,24 @@ fn write_tile_record(out: &mut Vec<u8>, x: u16, y: u16, w: u16, h: u16, codec: u
 }
 
 #[inline]
-fn tile_differs_u64(
+#[allow(clippy::too_many_arguments)]
+fn tile_differs_u64_strided(
     prev: &[u8],
+    prev_stride: usize,
     curr: &[u8],
-    fb_w: usize,
+    curr_stride: usize,
     x0: usize,
     y0: usize,
     tw: usize,
     th: usize,
 ) -> bool {
-    let fb_stride = fb_w * 4;
     let row_bytes = tw * 4;
+    let x_off = x0 * 4;
     for dy in 0..th {
-        let off = (y0 + dy) * fb_stride + x0 * 4;
-        let a = &prev[off..off + row_bytes];
-        let b = &curr[off..off + row_bytes];
+        let p_off = (y0 + dy) * prev_stride + x_off;
+        let c_off = (y0 + dy) * curr_stride + x_off;
+        let a = &prev[p_off..p_off + row_bytes];
+        let b = &curr[c_off..c_off + row_bytes];
         let (ca, ra) = a.as_chunks::<8>();
         let (cb, rb) = b.as_chunks::<8>();
         for (wa, wb) in ca.iter().zip(cb.iter()) {
@@ -1682,9 +1957,45 @@ fn tile_differs_u64(
     false
 }
 
-fn extract_rgba_tile(
-    rgba: &[u8],
-    fb_w: usize,
+fn copy_native_to_tight(src: &[u8], src_stride: usize, w: usize, h: usize, dst: &mut Vec<u8>) {
+    let row_bytes = w * 4;
+    dst.resize(row_bytes * h, 0);
+    if src_stride == row_bytes && src.len() >= row_bytes * h {
+        dst.copy_from_slice(&src[..row_bytes * h]);
+        return;
+    }
+    for y in 0..h {
+        let s_off = y * src_stride;
+        let d_off = y * row_bytes;
+        dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_native_tile(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+) {
+    let row_bytes = tw * 4;
+    let x_off = x0 * 4;
+    for dy in 0..th {
+        let s_off = (y0 + dy) * src_stride + x_off;
+        let d_off = (y0 + dy) * dst_stride + x_off;
+        dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_native_tile_as_rgba(
+    native: &[u8],
+    native_stride: usize,
+    format: PixelFormat,
     x0: usize,
     y0: usize,
     tw: usize,
@@ -1692,13 +2003,164 @@ fn extract_rgba_tile(
     out: &mut Vec<u8>,
 ) {
     let row_bytes = tw * 4;
-    let fb_stride = fb_w * 4;
     out.resize(row_bytes * th, 0);
+    let is_bgra = format == PixelFormat::Bgra;
+    let x_off = x0 * 4;
     for dy in 0..th {
-        let src_off = (y0 + dy) * fb_stride + x0 * 4;
+        let src_off = (y0 + dy) * native_stride + x_off;
         let dst_off = dy * row_bytes;
-        out[dst_off..dst_off + row_bytes].copy_from_slice(&rgba[src_off..src_off + row_bytes]);
+        let src_row = &native[src_off..src_off + row_bytes];
+        let dst_row = &mut out[dst_off..dst_off + row_bytes];
+        if is_bgra {
+            for (s, d) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0)
+            {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+        } else {
+            for (s, d) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0)
+            {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255;
+            }
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_single_tile_native(
+    native: &[u8],
+    native_stride: usize,
+    format: PixelFormat,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+    rgba_scratch: &mut Vec<u8>,
+    png_scratch: &mut Vec<u8>,
+) -> Result<u8, CaptureError> {
+    extract_native_tile_as_rgba(
+        native,
+        native_stride,
+        format,
+        x0 as usize,
+        y0 as usize,
+        tw as usize,
+        th as usize,
+        rgba_scratch,
+    );
+    png_scratch.clear();
+    PngEncoder::new_with_quality(&mut *png_scratch, CompressionType::Fast, FilterType::Sub)
+        .write_image(rgba_scratch, tw, th, ColorType::Rgba8.into())
+        .map_err(|e| CaptureError::Encoder(e.to_string()))?;
+    if rgba_scratch.len() <= png_scratch.len() {
+        Ok(TILE_CODEC_RAW_RGBA)
+    } else {
+        Ok(TILE_CODEC_PNG)
+    }
+}
+
+fn swizzle_native_to_rgba(native: &[u8], format: PixelFormat, out: &mut Vec<u8>) {
+    out.resize(native.len(), 0);
+    let is_bgra = format == PixelFormat::Bgra;
+    if is_bgra {
+        for (s, d) in native
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0)
+        {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
+    } else {
+        for (s, d) in native
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0)
+        {
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = 255;
+        }
+    }
+}
+
+fn fill_rgb_from_native(native: &[u8], format: PixelFormat, rgb: &mut Vec<u8>) {
+    let px_count = native.len() / 4;
+    rgb.clear();
+    rgb.reserve(px_count * 3);
+    if format == PixelFormat::Bgra {
+        for px in native.as_chunks::<4>().0 {
+            rgb.push(px[2]);
+            rgb.push(px[1]);
+            rgb.push(px[0]);
+        }
+    } else {
+        for px in native.as_chunks::<4>().0 {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+    }
+}
+
+/// Samples ~2048 horizontal adjacent pixel pairs to classify photographic/noisy screens
+/// (`flat_ratio < 0.30`) vs clean UI screens (`flat_ratio >= 0.30`).
+fn estimate_is_photographic(data: &[u8], w: u32, h: u32, stride: usize) -> bool {
+    if w < 2 || h == 0 {
+        return false;
+    }
+    const TARGET_SAMPLES: usize = 2048;
+    let rows_to_sample = (h as usize).min(64);
+    let cols_per_row = (TARGET_SAMPLES / rows_to_sample)
+        .max(1)
+        .min((w - 1) as usize);
+    let step_y = ((h as usize) / rows_to_sample).max(1);
+    let step_x = (((w - 1) as usize) / cols_per_row).max(1);
+
+    let mut flat = 0usize;
+    let mut total = 0usize;
+    let mut y = 0usize;
+    while y < h as usize {
+        let row_off = y * stride;
+        let mut x = 0usize;
+        while x + 1 < w as usize {
+            let p0 = row_off + x * 4;
+            let p1 = p0 + 4;
+            if p1 + 3 < data.len() {
+                if data[p0] == data[p1]
+                    && data[p0 + 1] == data[p1 + 1]
+                    && data[p0 + 2] == data[p1 + 2]
+                {
+                    flat += 1;
+                }
+                total += 1;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if total == 0 {
+        return false;
+    }
+    (flat as f32 / total as f32) < 0.30
 }
 
 fn convert_frame_to_rgba(frame: &RawFrame, dst_w: u32, dst_h: u32, out: &mut Vec<u8>) {
@@ -1922,6 +2384,126 @@ fn rgb_to_uv(r: i32, g: i32, b: i32) -> (u8, u8) {
     (u, v)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fill_yuv_1to1_band(
+    frame_data: &[u8],
+    stride: usize,
+    is_bgra: bool,
+    w: usize,
+    py_start: usize,
+    py_end: usize,
+    px_start: usize,
+    px_end: usize,
+    y_band: &mut [u8],
+    u_band: &mut [u8],
+    v_band: &mut [u8],
+) {
+    let half_w = w / 2;
+    for (local_py, py) in (py_start..py_end).enumerate() {
+        let dy0 = py * 2;
+        let dy1 = dy0 + 1;
+        let srow0 = &frame_data[dy0 * stride..dy0 * stride + w * 4];
+        let srow1 = &frame_data[dy1 * stride..dy1 * stride + w * 4];
+        let (yrow0, yrow1) = y_band[local_py * 2 * w..(local_py * 2 + 2) * w].split_at_mut(w);
+        let urow = &mut u_band[local_py * half_w..(local_py + 1) * half_w];
+        let vrow = &mut v_band[local_py * half_w..(local_py + 1) * half_w];
+
+        for px in px_start..px_end {
+            let s_off = px * 8;
+            let x0 = px * 2;
+            let (r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11) = if is_bgra {
+                (
+                    srow0[s_off + 2] as i32,
+                    srow0[s_off + 1] as i32,
+                    srow0[s_off] as i32,
+                    srow0[s_off + 6] as i32,
+                    srow0[s_off + 5] as i32,
+                    srow0[s_off + 4] as i32,
+                    srow1[s_off + 2] as i32,
+                    srow1[s_off + 1] as i32,
+                    srow1[s_off] as i32,
+                    srow1[s_off + 6] as i32,
+                    srow1[s_off + 5] as i32,
+                    srow1[s_off + 4] as i32,
+                )
+            } else {
+                (
+                    srow0[s_off] as i32,
+                    srow0[s_off + 1] as i32,
+                    srow0[s_off + 2] as i32,
+                    srow0[s_off + 4] as i32,
+                    srow0[s_off + 5] as i32,
+                    srow0[s_off + 6] as i32,
+                    srow1[s_off] as i32,
+                    srow1[s_off + 1] as i32,
+                    srow1[s_off + 2] as i32,
+                    srow1[s_off + 4] as i32,
+                    srow1[s_off + 5] as i32,
+                    srow1[s_off + 6] as i32,
+                )
+            };
+
+            yrow0[x0] = rgb_to_y(r00, g00, b00);
+            yrow0[x0 + 1] = rgb_to_y(r01, g01, b01);
+            yrow1[x0] = rgb_to_y(r10, g10, b10);
+            yrow1[x0 + 1] = rgb_to_y(r11, g11, b11);
+
+            let (u, v) = rgb_to_uv(
+                (r00 + r01 + r10 + r11) >> 2,
+                (g00 + g01 + g10 + g11) >> 2,
+                (b00 + b01 + b10 + b11) >> 2,
+            );
+            urow[px] = u;
+            vrow[px] = v;
+        }
+    }
+}
+
+/// Updates only an even-aligned `(x0..x1, y0..y1)` 1:1 rectangle in `yuv`.
+#[allow(clippy::too_many_arguments)]
+fn fill_yuv_rect_1to1(
+    frame: &RawFrame,
+    dst_w: u32,
+    dst_h: u32,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    yuv: &mut ReusableI420Buffer,
+) {
+    let w = dst_w as usize;
+    let h = dst_h as usize;
+    let stride = (frame.stride as usize).max(w * 4);
+    if frame.data.len() < (h.saturating_sub(1)) * stride + w * 4 {
+        return;
+    }
+    let is_bgra = frame.format == PixelFormat::Bgra;
+    let y_len = w * h;
+    let uv_len = y_len / 4;
+    let (y_plane, uv_planes) = yuv.raw.split_at_mut(y_len);
+    let (u_plane, v_plane) = uv_planes.split_at_mut(uv_len);
+
+    let py_start = (y0 as usize) / 2;
+    let py_end = (y1 as usize) / 2;
+    let px_start = (x0 as usize) / 2;
+    let px_end = (x1 as usize) / 2;
+    let half_w = w / 2;
+
+    fill_yuv_1to1_band(
+        &frame.data,
+        stride,
+        is_bgra,
+        w,
+        py_start,
+        py_end,
+        px_start,
+        px_end,
+        &mut y_plane[py_start * 2 * w..py_end * 2 * w],
+        &mut u_plane[py_start * half_w..py_end * half_w],
+        &mut v_plane[py_start * half_w..py_end * half_w],
+    );
+}
+
 /// Converts BGRA/RGBA frame directly into a pre-sized `ReusableI420Buffer` with zero allocation.
 fn fill_yuv_from_frame(frame: &RawFrame, dst_w: u32, dst_h: u32, yuv: &mut ReusableI420Buffer) {
     let w = dst_w as usize;
@@ -1938,63 +2520,50 @@ fn fill_yuv_from_frame(frame: &RawFrame, dst_w: u32, dst_h: u32, yuv: &mut Reusa
 
     if src_w == w && src_h == h && frame.data.len() >= (h.saturating_sub(1)) * stride + w * 4 {
         let half_w = w / 2;
-        for py in 0..h / 2 {
-            let dy0 = py * 2;
-            let dy1 = dy0 + 1;
-            let srow0 = &frame.data[dy0 * stride..dy0 * stride + w * 4];
-            let srow1 = &frame.data[dy1 * stride..dy1 * stride + w * 4];
-            let (yrow0, yrow1) = y_plane[dy0 * w..(dy1 + 1) * w].split_at_mut(w);
-            let urow = &mut u_plane[py * half_w..(py + 1) * half_w];
-            let vrow = &mut v_plane[py * half_w..(py + 1) * half_w];
-
-            for px in 0..half_w {
-                let s_off = px * 8;
-                let x0 = px * 2;
-                let (r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11) = if is_bgra {
-                    (
-                        srow0[s_off + 2] as i32,
-                        srow0[s_off + 1] as i32,
-                        srow0[s_off] as i32,
-                        srow0[s_off + 6] as i32,
-                        srow0[s_off + 5] as i32,
-                        srow0[s_off + 4] as i32,
-                        srow1[s_off + 2] as i32,
-                        srow1[s_off + 1] as i32,
-                        srow1[s_off] as i32,
-                        srow1[s_off + 6] as i32,
-                        srow1[s_off + 5] as i32,
-                        srow1[s_off + 4] as i32,
-                    )
-                } else {
-                    (
-                        srow0[s_off] as i32,
-                        srow0[s_off + 1] as i32,
-                        srow0[s_off + 2] as i32,
-                        srow0[s_off + 4] as i32,
-                        srow0[s_off + 5] as i32,
-                        srow0[s_off + 6] as i32,
-                        srow1[s_off] as i32,
-                        srow1[s_off + 1] as i32,
-                        srow1[s_off + 2] as i32,
-                        srow1[s_off + 4] as i32,
-                        srow1[s_off + 5] as i32,
-                        srow1[s_off + 6] as i32,
-                    )
-                };
-
-                yrow0[x0] = rgb_to_y(r00, g00, b00);
-                yrow0[x0 + 1] = rgb_to_y(r01, g01, b01);
-                yrow1[x0] = rgb_to_y(r10, g10, b10);
-                yrow1[x0 + 1] = rgb_to_y(r11, g11, b11);
-
-                let (u, v) = rgb_to_uv(
-                    (r00 + r01 + r10 + r11) >> 2,
-                    (g00 + g01 + g10 + g11) >> 2,
-                    (b00 + b01 + b10 + b11) >> 2,
-                );
-                urow[px] = u;
-                vrow[px] = v;
-            }
+        let total_py = h / 2;
+        if h >= 540 && total_py >= 4 {
+            let n_bands = 4;
+            let band_py = total_py.div_ceil(n_bands);
+            let mut y_rem = y_plane;
+            let mut u_rem = u_plane;
+            let mut v_rem = v_plane;
+            let frame_data = &frame.data;
+            std::thread::scope(|s| {
+                for b in 0..n_bands {
+                    let py_start = b * band_py;
+                    if py_start >= total_py {
+                        break;
+                    }
+                    let py_end = ((b + 1) * band_py).min(total_py);
+                    let rows_py = py_end - py_start;
+                    let (y_band, y_rest) = y_rem.split_at_mut(rows_py * 2 * w);
+                    let (u_band, u_rest) = u_rem.split_at_mut(rows_py * half_w);
+                    let (v_band, v_rest) = v_rem.split_at_mut(rows_py * half_w);
+                    y_rem = y_rest;
+                    u_rem = u_rest;
+                    v_rem = v_rest;
+                    s.spawn(move || {
+                        fill_yuv_1to1_band(
+                            frame_data, stride, is_bgra, w, py_start, py_end, 0, half_w, y_band,
+                            u_band, v_band,
+                        );
+                    });
+                }
+            });
+        } else {
+            fill_yuv_1to1_band(
+                &frame.data,
+                stride,
+                is_bgra,
+                w,
+                0,
+                total_py,
+                0,
+                half_w,
+                y_plane,
+                u_plane,
+                v_plane,
+            );
         }
         return;
     }
@@ -2601,5 +3170,110 @@ mod tests {
         st.on_success();
         assert_eq!(st.consecutive_failures, 0);
         assert_eq!(st.on_failure(t0), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dirty_rect_i420_incremental_matches_full_conversion() {
+        let w = 640u32;
+        let h = 540u32;
+        let stride = (w * 4) as usize;
+        let mut base = RawFrame {
+            width: w,
+            height: h,
+            stride: stride as u32,
+            format: PixelFormat::Bgra,
+            data: vec![32u8; stride * h as usize],
+            timestamp_ms: 1,
+        };
+        let mut inc = ReusableI420Buffer::new();
+        inc.ensure_dims(w as usize, h as usize);
+        fill_yuv_from_frame(&base, w, h, &mut inc);
+
+        // Mutate an odd-aligned rectangle [17..99, 23..111]
+        for y in 23..111usize {
+            for x in 17..99usize {
+                let off = y * stride + x * 4;
+                base.data[off] = ((x * 7 + y) & 0xff) as u8;
+                base.data[off + 1] = ((x + y * 5) & 0xff) as u8;
+                base.data[off + 2] = (((x * 3) ^ y) & 0xff) as u8;
+                base.data[off + 3] = 255;
+            }
+        }
+
+        let dirty = DirtyRect {
+            x: 17,
+            y: 23,
+            width: 82,
+            height: 88,
+        };
+        let x0 = dirty.x & !1;
+        let y0 = dirty.y & !1;
+        let x1 = (dirty.x + dirty.width + 1) & !1;
+        let y1 = (dirty.y + dirty.height + 1) & !1;
+        fill_yuv_rect_1to1(&base, w, h, x0, y0, x1, y1, &mut inc);
+
+        let mut full = ReusableI420Buffer::new();
+        full.ensure_dims(w as usize, h as usize);
+        fill_yuv_from_frame(&base, w, h, &mut full);
+
+        assert_eq!(inc.raw, full.raw);
+
+        // Also verify OpenH264Encoder::encode_packet_with_damage succeeds on incremental path.
+        let mut h264 = OpenH264Encoder::new(4000, 60, 1920).expect("openh264");
+        let _ = h264.encode_packet_with_damage(&base, &[]).expect("first");
+        let pkt = h264
+            .encode_packet_with_damage(&base, &[dirty])
+            .expect("incremental");
+        assert!(!pkt.data.is_empty());
+        assert_eq!(pkt.width, w);
+        assert_eq!(pkt.height, h);
+    }
+
+    #[test]
+    fn tile_delta_photographic_full_reset_skips_png_for_jpeg() {
+        let w = 256u32;
+        let h = 256u32;
+        let mut photo_data = vec![0u8; (w * h * 4) as usize];
+        let mut state: u32 = 0x1234_5678;
+        for px in photo_data.as_chunks_mut::<4>().0 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            px[0] = (state >> 16) as u8;
+            px[1] = (state >> 8) as u8;
+            px[2] = state as u8;
+            px[3] = 255;
+        }
+        let photo_frame = RawFrame {
+            width: w,
+            height: h,
+            stride: w * 4,
+            format: PixelFormat::Bgra,
+            data: photo_data,
+            timestamp_ms: 1,
+        };
+        let mut enc = TileDeltaEncoder::new(86, 1920);
+        let pkt = enc
+            .encode_with_damage(&photo_frame, &[])
+            .expect("encode photo")
+            .expect("full reset packet");
+        assert!(pkt.full_frame_reset);
+        // Header (24 bytes) + record header (x:2, y:2, w:2, h:2, codec:1) -> codec at index 32
+        assert_eq!(pkt.packet[32], TILE_CODEC_JPEG);
+
+        // Clean solid UI frame should still choose lossless PNG.
+        let ui_frame = RawFrame {
+            width: w,
+            height: h,
+            stride: w * 4,
+            format: PixelFormat::Bgra,
+            data: vec![200u8; (w * h * 4) as usize],
+            timestamp_ms: 2,
+        };
+        enc.force_keyframe();
+        let ui_pkt = enc
+            .encode_with_damage(&ui_frame, &[])
+            .expect("encode ui")
+            .expect("ui reset packet");
+        assert!(ui_pkt.full_frame_reset);
+        assert_eq!(ui_pkt.packet[32], TILE_CODEC_PNG);
     }
 }

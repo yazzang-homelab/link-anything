@@ -10,7 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libloading::{Library, Symbol};
 
-use crate::{CaptureError, CaptureStatus, DirtyRect, PixelFormat, RawFrame};
+use crate::{
+    merge_dirty_rects, CaptureArcStatus, CaptureError, CaptureStatus, DirtyRect, PixelFormat,
+    RawFrame,
+};
 
 // PipeWire / SPA ABI 0.2 / 0.3 constants (verified against libpipewire-0.3.so.0).
 const PW_DIRECTION_INPUT: u32 = 0;
@@ -19,18 +22,36 @@ const PW_STREAM_FLAG_MAP_BUFFERS: u32 = 1 << 2;
 const PW_VERSION_STREAM_EVENTS: u32 = 2;
 
 const SPA_TYPE_ID: u32 = 3;
+const SPA_TYPE_INT: u32 = 4;
 const SPA_TYPE_RECTANGLE: u32 = 10;
 const SPA_TYPE_FRACTION: u32 = 11;
 const SPA_TYPE_OBJECT: u32 = 15;
 const SPA_TYPE_CHOICE: u32 = 19;
 
+#[cfg(test)]
+const SPA_CHOICE_NONE: u32 = 0;
 const SPA_CHOICE_RANGE: u32 = 1;
 const SPA_CHOICE_ENUM: u32 = 3;
+const SPA_CHOICE_FLAGS: u32 = 4;
 
 const SPA_PARAM_ENUM_FORMAT: u32 = 3;
 const SPA_PARAM_FORMAT: u32 = 4;
+const SPA_PARAM_BUFFERS: u32 = 5;
+const SPA_PARAM_META: u32 = 6;
 
 const SPA_TYPE_OBJECT_FORMAT: u32 = 0x0004_0003;
+const SPA_TYPE_OBJECT_PARAM_BUFFERS: u32 = 0x0004_0004;
+const SPA_TYPE_OBJECT_PARAM_META: u32 = 0x0004_0005;
+
+const SPA_PARAM_META_TYPE: u32 = 1;
+const SPA_PARAM_META_SIZE: u32 = 2;
+
+const SPA_PARAM_BUFFERS_BUFFERS: u32 = 1;
+const SPA_PARAM_BUFFERS_BLOCKS: u32 = 2;
+const SPA_PARAM_BUFFERS_SIZE: u32 = 3;
+const SPA_PARAM_BUFFERS_STRIDE: u32 = 4;
+const SPA_PARAM_BUFFERS_ALIGN: u32 = 5;
+const SPA_PARAM_BUFFERS_DATA_TYPE: u32 = 6;
 const SPA_FORMAT_MEDIA_TYPE: u32 = 0x0000_0001;
 const SPA_FORMAT_MEDIA_SUBTYPE: u32 = 0x0000_0002;
 const SPA_FORMAT_VIDEO_FORMAT: u32 = 0x0002_0001;
@@ -48,6 +69,15 @@ const SPA_VIDEO_FORMAT_BGRA: u32 = 12;
 const SPA_DATA_MEM_PTR: u32 = 1;
 const SPA_DATA_MEM_FD: u32 = 2;
 const SPA_DATA_DMA_BUF: u32 = 3;
+
+// `enum spa_meta_type` (spa/buffer/meta.h): Invalid=0, Header=1, VideoCrop=2, VideoDamage=3.
+const SPA_META_VIDEO_DAMAGE: u32 = 3;
+/// Maximum damage regions requested per buffer via `SPA_PARAM_Meta`.
+const MAX_DAMAGE_REGIONS: usize = 16;
+/// Every Nth published frame is promoted to full damage so a compositor that under-reports
+/// damage can leave stale pixels on viewers for at most ~1s at 60fps.
+const FULL_DAMAGE_REFRESH_INTERVAL: u64 = 60;
+const MAX_RECYCLE_POOL: usize = 4;
 
 #[repr(C)]
 #[derive(Default, Copy, Clone)]
@@ -85,10 +115,38 @@ struct SpaData {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Debug)]
+struct SpaPoint {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+struct SpaRectangle {
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+struct SpaMetaRegion {
+    position: SpaPoint,
+    size: SpaRectangle,
+}
+
+#[repr(C)]
+struct SpaMeta {
+    kind: u32,
+    size: u32,
+    data: *mut c_void,
+}
+
+#[repr(C)]
 struct SpaBuffer {
     n_metas: u32,
     n_datas: u32,
-    _metas: *mut c_void,
+    metas: *mut SpaMeta,
     datas: *mut SpaData,
 }
 
@@ -141,6 +199,8 @@ type PwStreamAddListenerFn =
     unsafe extern "C" fn(*mut c_void, *mut SpaHook, *const PwStreamEvents, *mut c_void);
 type PwStreamConnectFn =
     unsafe extern "C" fn(*mut c_void, u32, u32, u32, *mut *const SpaPodHeader, u32) -> c_int;
+type PwStreamUpdateParamsFn =
+    unsafe extern "C" fn(*mut c_void, *mut *const SpaPodHeader, u32) -> c_int;
 type PwStreamDequeueBufferFn = unsafe extern "C" fn(*mut c_void) -> *mut PwBuffer;
 type PwStreamQueueBufferFn = unsafe extern "C" fn(*mut c_void, *mut PwBuffer) -> c_int;
 
@@ -164,6 +224,7 @@ struct PipeWireApi {
     pw_stream_destroy: PwStreamDestroyFn,
     pw_stream_add_listener: PwStreamAddListenerFn,
     pw_stream_connect: PwStreamConnectFn,
+    pw_stream_update_params: PwStreamUpdateParamsFn,
     pw_stream_dequeue_buffer: PwStreamDequeueBufferFn,
     pw_stream_queue_buffer: PwStreamQueueBufferFn,
 }
@@ -205,6 +266,7 @@ impl PipeWireApi {
             pw_stream_destroy: sym!(b"pw_stream_destroy\0", PwStreamDestroyFn),
             pw_stream_add_listener: sym!(b"pw_stream_add_listener\0", PwStreamAddListenerFn),
             pw_stream_connect: sym!(b"pw_stream_connect\0", PwStreamConnectFn),
+            pw_stream_update_params: sym!(b"pw_stream_update_params\0", PwStreamUpdateParamsFn),
             pw_stream_dequeue_buffer: sym!(b"pw_stream_dequeue_buffer\0", PwStreamDequeueBufferFn),
             pw_stream_queue_buffer: sym!(b"pw_stream_queue_buffer\0", PwStreamQueueBufferFn),
             _lib: lib,
@@ -219,16 +281,56 @@ pub(crate) struct NegotiatedVideoFormat {
     pub format: PixelFormat,
 }
 
-type LatestFrameSlot = Arc<(Mutex<(u64, Option<RawFrame>)>, Condvar)>;
+#[derive(Debug, Clone)]
+enum DamageAccum {
+    Full,
+    Rects(Vec<DirtyRect>),
+}
+
+struct LatestFrameState {
+    seq: u64,
+    frame: Option<Arc<RawFrame>>,
+    damage: DamageAccum,
+    last_dims: Option<(u32, u32, PixelFormat)>,
+}
+
+impl LatestFrameState {
+    fn new() -> Self {
+        Self {
+            seq: 0,
+            frame: None,
+            damage: DamageAccum::Full,
+            last_dims: None,
+        }
+    }
+
+    fn drain_dirty_rects(&mut self, w: u32, h: u32) -> Vec<DirtyRect> {
+        let taken = std::mem::replace(&mut self.damage, DamageAccum::Rects(Vec::new()));
+        match taken {
+            DamageAccum::Full => vec![DirtyRect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            }],
+            DamageAccum::Rects(rects) => rects,
+        }
+    }
+}
+
+type LatestFrameSlot = Arc<(Mutex<LatestFrameState>, Condvar)>;
 
 struct StreamState {
     dequeue_fn: PwStreamDequeueBufferFn,
     queue_fn: PwStreamQueueBufferFn,
+    update_params_fn: PwStreamUpdateParamsFn,
     stream: *mut c_void,
     format: Mutex<Option<NegotiatedVideoFormat>>,
     latest_frame: LatestFrameSlot,
-    recycle_buf: Mutex<Vec<u8>>,
+    recycle_pool: Mutex<Vec<Vec<u8>>>,
+    wakeup: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     closed: AtomicBool,
+    logged_first_frame: AtomicBool,
 }
 
 /// Receives video frames from a PipeWire ScreenCast node over a portal remote FD.
@@ -311,15 +413,18 @@ impl PipeWireVideoReceiver {
                 return Err(CaptureError::Unavailable("pw_stream_new failed".into()));
             }
 
-            let latest_frame = Arc::new((Mutex::new((0u64, None)), Condvar::new()));
+            let latest_frame = Arc::new((Mutex::new(LatestFrameState::new()), Condvar::new()));
             let state = Box::new(StreamState {
                 dequeue_fn: api.pw_stream_dequeue_buffer,
                 queue_fn: api.pw_stream_queue_buffer,
+                update_params_fn: api.pw_stream_update_params,
                 stream,
                 format: Mutex::new(None),
                 latest_frame: Arc::clone(&latest_frame),
-                recycle_buf: Mutex::new(Vec::new()),
+                recycle_pool: Mutex::new(Vec::with_capacity(MAX_RECYCLE_POOL)),
+                wakeup: Mutex::new(None),
                 closed: AtomicBool::new(false),
+                logged_first_frame: AtomicBool::new(false),
             });
             let state_ptr = Box::into_raw(state);
 
@@ -389,23 +494,43 @@ impl PipeWireVideoReceiver {
         }
     }
 
+    /// Registers a wakeup callback invoked whenever a fresh PipeWire frame is published.
+    pub fn set_wakeup(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if !self.state_ptr.is_null() {
+            // SAFETY: `state_ptr` stays valid until `Drop` after `pw_thread_loop_stop`.
+            let state = unsafe { &*self.state_ptr };
+            if let Ok(mut g) = state.wakeup.lock() {
+                *g = Some(cb);
+            }
+        }
+    }
+
     /// Waits briefly for a fresh frame or returns the latest captured frame.
     pub fn next_frame(&self, timeout: Duration) -> Result<RawFrame, CaptureError> {
         let (lock, cvar) = &*self.latest_frame;
         let guard = lock
             .lock()
             .map_err(|_| CaptureError::Other("pipewire frame lock poisoned".into()))?;
-        if let Some(frame) = guard.1.as_ref() {
-            return Ok(frame.clone());
+        if let Some(frame) = guard.frame.as_ref() {
+            return Ok((**frame).clone());
         }
         let (guard, _) = cvar
             .wait_timeout(guard, timeout)
             .map_err(|_| CaptureError::Other("pipewire frame condvar poisoned".into()))?;
         guard
-            .1
+            .frame
             .as_ref()
-            .cloned()
+            .map(|f| (**f).clone())
             .ok_or_else(|| CaptureError::Unavailable("timed out waiting for PipeWire frame".into()))
+    }
+
+    /// Returns a shared `Arc<RawFrame>` + drained accumulated damage only if a newer `frame_seq` arrived.
+    pub fn capture_arc(
+        &self,
+        last_seen_seq: &mut u64,
+        initial_timeout: Duration,
+    ) -> Result<CaptureArcStatus, CaptureError> {
+        capture_arc_from_slot(&self.latest_frame, last_seen_seq, initial_timeout)
     }
 
     /// Copies the latest frame into `out` (reusing `out.data`) only if a newer `frame_seq` arrived.
@@ -420,19 +545,19 @@ impl PipeWireVideoReceiver {
             .lock()
             .map_err(|_| CaptureError::Other("pipewire frame lock poisoned".into()))?;
 
-        if guard.1.is_none() {
+        if guard.frame.is_none() {
             let (waited, _) = cvar
                 .wait_timeout(guard, initial_timeout)
                 .map_err(|_| CaptureError::Other("pipewire frame condvar poisoned".into()))?;
             guard = waited;
         }
 
-        let Some(frame) = guard.1.as_ref() else {
+        let Some(frame) = guard.frame.as_ref().map(Arc::clone) else {
             return Err(CaptureError::Unavailable(
                 "timed out waiting for PipeWire frame".into(),
             ));
         };
-        let seq = guard.0;
+        let seq = guard.seq;
 
         let same_frame = *last_seen_seq != 0
             && seq == *last_seen_seq
@@ -446,6 +571,9 @@ impl PipeWireVideoReceiver {
             return Ok(CaptureStatus::Unchanged);
         }
 
+        let dirty_rects = guard.drain_dirty_rects(frame.width, frame.height);
+        drop(guard);
+
         out.data.resize(frame.data.len(), 0);
         out.data.copy_from_slice(&frame.data);
         out.width = frame.width;
@@ -456,12 +584,7 @@ impl PipeWireVideoReceiver {
         *last_seen_seq = seq;
 
         Ok(CaptureStatus::Captured {
-            dirty_rects: vec![DirtyRect {
-                x: 0,
-                y: 0,
-                width: out.width,
-                height: out.height,
-            }],
+            dirty_rects,
             frame_seq: seq,
         })
     }
@@ -524,7 +647,171 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
         if let Ok(mut guard) = state.format.lock() {
             *guard = Some(parsed);
         }
+        // Advertise CPU-mappable SPA_PARAM_Buffers (MemFd / MemPtr) so PipeWire allocates and
+        // exchanges video buffers on the link (required by pw_stream before `on_process` fires),
+        // plus SPA_PARAM_Meta VideoDamage so the producer reports per-frame damage regions.
+        let buf_pod = build_buffers_param_pod(parsed);
+        let meta_pod = build_video_damage_meta_pod();
+        let mut pod_ptrs = [
+            buf_pod.as_ptr().cast::<SpaPodHeader>(),
+            meta_pod.as_ptr().cast::<SpaPodHeader>(),
+        ];
+        let rc =
+            (state.update_params_fn)(state.stream, pod_ptrs.as_mut_ptr(), pod_ptrs.len() as u32);
+        tracing::info!(
+            width = parsed.width,
+            height = parsed.height,
+            format = ?parsed.format,
+            update_params_rc = rc,
+            "pipewire screencast format negotiated and buffers requested"
+        );
+    } else {
+        tracing::warn!(
+            pod_size,
+            "failed to parse negotiated pipewire video format pod"
+        );
     }
+}
+
+fn capture_arc_from_slot(
+    slot: &LatestFrameSlot,
+    last_seen_seq: &mut u64,
+    initial_timeout: Duration,
+) -> Result<CaptureArcStatus, CaptureError> {
+    let (lock, cvar) = &**slot;
+    let mut guard = lock
+        .lock()
+        .map_err(|_| CaptureError::Other("pipewire frame lock poisoned".into()))?;
+
+    if guard.frame.is_none() {
+        let (waited, _) = cvar
+            .wait_timeout(guard, initial_timeout)
+            .map_err(|_| CaptureError::Other("pipewire frame condvar poisoned".into()))?;
+        guard = waited;
+    }
+
+    let Some(frame) = guard.frame.as_ref().map(Arc::clone) else {
+        return Err(CaptureError::Unavailable(
+            "timed out waiting for PipeWire frame".into(),
+        ));
+    };
+    let seq = guard.seq;
+
+    if *last_seen_seq != 0 && seq == *last_seen_seq {
+        return Ok(CaptureArcStatus::Unchanged);
+    }
+
+    let dirty_rects = guard.drain_dirty_rects(frame.width, frame.height);
+    *last_seen_seq = seq;
+
+    Ok(CaptureArcStatus::Captured {
+        frame,
+        dirty_rects,
+        frame_seq: seq,
+    })
+}
+
+fn publish_frame_to_slot(
+    slot: &LatestFrameSlot,
+    recycle_pool: &Mutex<Vec<Vec<u8>>>,
+    frame: RawFrame,
+    incoming_damage: Option<Vec<DirtyRect>>,
+) {
+    let w = frame.width;
+    let h = frame.height;
+    let fmt = frame.format;
+    let arc_frame = Arc::new(frame);
+
+    let mut old_arc: Option<Arc<RawFrame>> = None;
+    let (lock, cvar) = &**slot;
+    if let Ok(mut guard) = lock.lock() {
+        let dims_changed = guard.last_dims != Some((w, h, fmt));
+        if dims_changed {
+            guard.damage = DamageAccum::Full;
+            guard.last_dims = Some((w, h, fmt));
+        } else {
+            match (&mut guard.damage, incoming_damage) {
+                (DamageAccum::Full, _) => {}
+                (state @ DamageAccum::Rects(_), None) => {
+                    *state = DamageAccum::Full;
+                }
+                (DamageAccum::Rects(base), Some(rects)) => {
+                    merge_dirty_rects(base, &rects, w, h);
+                }
+            }
+        }
+        old_arc = guard.frame.replace(arc_frame);
+        guard.seq = guard.seq.wrapping_add(1).max(1);
+        if guard.seq % FULL_DAMAGE_REFRESH_INTERVAL == 0 {
+            guard.damage = DamageAccum::Full;
+        }
+        cvar.notify_all();
+    }
+
+    if let Some(old) = old_arc {
+        if let Ok(old_frame) = Arc::try_unwrap(old) {
+            if !old_frame.data.is_empty() {
+                if let Ok(mut pool) = recycle_pool.lock() {
+                    if pool.len() < MAX_RECYCLE_POOL {
+                        pool.push(old_frame.data);
+                    }
+                }
+            }
+        }
+    }
+}
+
+unsafe fn parse_spa_video_damage(
+    n_metas: u32,
+    metas: *mut SpaMeta,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<Vec<DirtyRect>> {
+    if n_metas == 0 || metas.is_null() {
+        return None;
+    }
+    let region_size = std::mem::size_of::<SpaMetaRegion>();
+    for i in 0..(n_metas as usize) {
+        let meta = &*metas.add(i);
+        if meta.kind != SPA_META_VIDEO_DAMAGE {
+            continue;
+        }
+        if meta.data.is_null() || (meta.size as usize) < region_size {
+            return None;
+        }
+        let count = (meta.size as usize) / region_size;
+        let regions = meta.data.cast::<SpaMetaRegion>();
+        let mut rects = Vec::new();
+        for r_idx in 0..count {
+            let reg = &*regions.add(r_idx);
+            // spa/buffer/meta.h: an invalid (zero-sized) entry marks the end of the array.
+            if reg.size.width == 0 || reg.size.height == 0 {
+                break;
+            }
+            let x0_i64 = (reg.position.x as i64).max(0);
+            let y0_i64 = (reg.position.y as i64).max(0);
+            let x1_i64 = (reg.position.x as i64).saturating_add(reg.size.width as i64);
+            let y1_i64 = (reg.position.y as i64).saturating_add(reg.size.height as i64);
+            if x1_i64 <= 0 || y1_i64 <= 0 {
+                continue;
+            }
+            let x0 = (x0_i64 as u64).min(frame_w as u64) as u32;
+            let y0 = (y0_i64 as u64).min(frame_h as u64) as u32;
+            let x1 = (x1_i64 as u64).min(frame_w as u64) as u32;
+            let y1 = (y1_i64 as u64).min(frame_h as u64) as u32;
+            if x1 > x0 && y1 > y0 {
+                rects.push(DirtyRect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                });
+            }
+        }
+        // A new buffer with no valid region carries no usable damage: treat it as full damage.
+        return (!rects.is_empty()).then_some(rects);
+    }
+    None
 }
 
 unsafe extern "C" fn on_process(data: *mut c_void) {
@@ -540,41 +827,73 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         return;
     }
 
+    let mut published = false;
     let fmt = state.format.lock().ok().and_then(|g| *g);
     if let Some(fmt) = fmt {
         let spa_buf = (*buf).buffer;
         if !spa_buf.is_null() && (*spa_buf).n_datas >= 1 && !(*spa_buf).datas.is_null() {
             let spa_data = &*(*spa_buf).datas;
             let mut scratch = state
-                .recycle_buf
+                .recycle_pool
                 .lock()
-                .map(|mut g| std::mem::take(&mut *g))
+                .ok()
+                .and_then(|mut pool| pool.pop())
                 .unwrap_or_default();
-            if let Some(frame) = extract_frame_from_spa_data(spa_data, fmt, &mut scratch) {
-                let (lock, cvar) = &*state.latest_frame;
-                let mut recycled = Vec::new();
-                if let Ok(mut guard) = lock.lock() {
-                    if let Some(old) = guard.1.take() {
-                        recycled = old.data;
-                    }
-                    guard.0 = guard.0.wrapping_add(1).max(1);
-                    guard.1 = Some(frame);
-                    cvar.notify_all();
-                }
-                if !recycled.is_empty() {
-                    if let Ok(mut g) = state.recycle_buf.lock() {
-                        *g = recycled;
-                    }
-                }
+            let extracted = extract_frame_from_spa_data(spa_data, fmt, &mut scratch);
+            if !state.logged_first_frame.swap(true, Ordering::Relaxed) {
+                let (chunk_size, chunk_stride) = if spa_data.chunk.is_null() {
+                    (0, 0)
+                } else {
+                    ((*spa_data.chunk).size, (*spa_data.chunk).stride)
+                };
+                let nonzero_bytes = extracted
+                    .as_ref()
+                    .map(|f| f.data.iter().step_by(64).any(|&b| b != 0))
+                    .unwrap_or(false);
+                tracing::info!(
+                    kind = spa_data.kind,
+                    maxsize = spa_data.maxsize,
+                    data_mapped = !spa_data.data.is_null(),
+                    fd = spa_data.fd,
+                    chunk_size,
+                    chunk_stride,
+                    extracted = extracted.is_some(),
+                    nonzero_bytes,
+                    "pipewire first video buffer received"
+                );
+            }
+            if let Some(frame) = extracted {
+                let incoming_damage = parse_spa_video_damage(
+                    (*spa_buf).n_metas,
+                    (*spa_buf).metas,
+                    fmt.width,
+                    fmt.height,
+                );
+                publish_frame_to_slot(
+                    &state.latest_frame,
+                    &state.recycle_pool,
+                    frame,
+                    incoming_damage,
+                );
+                published = true;
             } else if !scratch.is_empty() {
-                if let Ok(mut g) = state.recycle_buf.lock() {
-                    *g = scratch;
+                if let Ok(mut pool) = state.recycle_pool.lock() {
+                    if pool.len() < MAX_RECYCLE_POOL {
+                        pool.push(scratch);
+                    }
                 }
             }
         }
     }
 
     (state.queue_fn)(state.stream, buf);
+
+    if published {
+        let wakeup_cb = state.wakeup.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = wakeup_cb {
+            cb();
+        }
+    }
 }
 
 unsafe fn extract_frame_from_spa_data(
@@ -587,6 +906,9 @@ unsafe fn extract_frame_from_spa_data(
     } else {
         Some(&*spa_data.chunk)
     };
+    if chunk.map(|c| c.size == 0 && c.stride <= 0).unwrap_or(false) {
+        return None;
+    }
     let offset = chunk.map(|c| c.offset as usize).unwrap_or(0);
     let stride = chunk
         .and_then(|c| (c.stride > 0).then_some(c.stride as u32))
@@ -680,9 +1002,79 @@ pub(crate) fn build_enum_format_pod() -> Vec<u8> {
             ],
         );
         obj.prop_choice_range_rect(SPA_FORMAT_VIDEO_SIZE, (1280, 720), (1, 1), (8192, 8192));
-        obj.prop_choice_range_fraction(SPA_FORMAT_VIDEO_FRAMERATE, (30, 1), (0, 1), (120, 1));
+        obj.prop_choice_range_fraction(SPA_FORMAT_VIDEO_FRAMERATE, (60, 1), (0, 1), (120, 1));
     });
     pod.into_bytes()
+}
+
+/// Builds a valid 8-byte-aligned `SPA_PARAM_Buffers` pod requesting CPU-mappable `MemFd`/`MemPtr`
+/// video buffers matching the negotiated dimensions and stride.
+pub(crate) fn build_buffers_param_pod(fmt: NegotiatedVideoFormat) -> Vec<u8> {
+    let min_stride_u64 = (fmt.width as u64).saturating_mul(4).max(4);
+    let max_stride_u64 = min_stride_u64
+        .saturating_mul(2)
+        .min(i32::MAX as u64)
+        .max(min_stride_u64);
+    let min_size_u64 = min_stride_u64
+        .saturating_mul(fmt.height as u64)
+        .min(i32::MAX as u64)
+        .max(4);
+    let max_size_u64 = min_size_u64
+        .saturating_mul(2)
+        .min(i32::MAX as u64)
+        .max(min_size_u64);
+    let data_types = ((1u32 << SPA_DATA_MEM_FD) | (1u32 << SPA_DATA_MEM_PTR)) as i32;
+
+    let mut pod = PodBuilder::new();
+    pod.begin_object(SPA_TYPE_OBJECT_PARAM_BUFFERS, SPA_PARAM_BUFFERS, |obj| {
+        obj.prop_choice_range_int(SPA_PARAM_BUFFERS_BUFFERS, 4, 2, 16);
+        obj.prop_int(SPA_PARAM_BUFFERS_BLOCKS, 1);
+        obj.prop_choice_range_int(
+            SPA_PARAM_BUFFERS_SIZE,
+            min_size_u64 as i32,
+            min_size_u64 as i32,
+            max_size_u64 as i32,
+        );
+        obj.prop_choice_range_int(
+            SPA_PARAM_BUFFERS_STRIDE,
+            min_stride_u64 as i32,
+            min_stride_u64 as i32,
+            max_stride_u64 as i32,
+        );
+        obj.prop_int(SPA_PARAM_BUFFERS_ALIGN, 16);
+        obj.prop_choice_flags_int(SPA_PARAM_BUFFERS_DATA_TYPE, data_types);
+    });
+    pod.into_bytes()
+}
+
+/// Builds a `SPA_PARAM_Meta` pod requesting `SPA_META_VideoDamage` with room for
+/// 1..=`MAX_DAMAGE_REGIONS` `spa_meta_region` entries per buffer.
+pub(crate) fn build_video_damage_meta_pod() -> Vec<u8> {
+    let region_size = std::mem::size_of::<SpaMetaRegion>() as i32;
+    let max_size = region_size * MAX_DAMAGE_REGIONS as i32;
+    let mut pod = PodBuilder::new();
+    pod.begin_object(SPA_TYPE_OBJECT_PARAM_META, SPA_PARAM_META, |obj| {
+        obj.prop_id(SPA_PARAM_META_TYPE, SPA_META_VIDEO_DAMAGE);
+        obj.prop_choice_range_int(SPA_PARAM_META_SIZE, max_size, region_size, max_size);
+    });
+    pod.into_bytes()
+}
+
+/// Unwraps a direct SPA pod value or extracts the selected/default child value from `SPA_TYPE_CHOICE`.
+fn unwrap_pod_value(val_type: u32, payload: &[u8]) -> Option<(u32, &[u8])> {
+    if val_type == SPA_TYPE_CHOICE {
+        if payload.len() < 16 {
+            return None;
+        }
+        let child_size = u32::from_ne_bytes(payload[8..12].try_into().ok()?) as usize;
+        let child_type = u32::from_ne_bytes(payload[12..16].try_into().ok()?);
+        if child_size == 0 || payload.len() < 16 + child_size {
+            return None;
+        }
+        Some((child_type, &payload[16..16 + child_size]))
+    } else {
+        Some((val_type, payload))
+    }
 }
 
 /// Parses a `SPA_PARAM_Format` object pod emitted by PipeWire `param_changed`.
@@ -716,16 +1108,23 @@ pub(crate) fn parse_video_format_pod(bytes: &[u8]) -> Option<NegotiatedVideoForm
             break;
         }
 
-        if key == SPA_FORMAT_VIDEO_FORMAT && val_type == SPA_TYPE_ID && val_size >= 4 {
-            let vid = u32::from_ne_bytes(bytes[val_start..val_start + 4].try_into().ok()?);
-            format = match vid {
-                SPA_VIDEO_FORMAT_BGRX | SPA_VIDEO_FORMAT_BGRA => Some(PixelFormat::Bgra),
-                SPA_VIDEO_FORMAT_RGBX | SPA_VIDEO_FORMAT_RGBA => Some(PixelFormat::Rgba),
-                _ => None,
-            };
-        } else if key == SPA_FORMAT_VIDEO_SIZE && val_type == SPA_TYPE_RECTANGLE && val_size >= 8 {
-            width = u32::from_ne_bytes(bytes[val_start..val_start + 4].try_into().ok()?);
-            height = u32::from_ne_bytes(bytes[val_start + 4..val_start + 8].try_into().ok()?);
+        if let Some((eff_type, eff_val)) =
+            unwrap_pod_value(val_type, &bytes[val_start..val_start + val_size])
+        {
+            if key == SPA_FORMAT_VIDEO_FORMAT && eff_type == SPA_TYPE_ID && eff_val.len() >= 4 {
+                let vid = u32::from_ne_bytes(eff_val[0..4].try_into().ok()?);
+                format = match vid {
+                    SPA_VIDEO_FORMAT_BGRX | SPA_VIDEO_FORMAT_BGRA => Some(PixelFormat::Bgra),
+                    SPA_VIDEO_FORMAT_RGBX | SPA_VIDEO_FORMAT_RGBA => Some(PixelFormat::Rgba),
+                    _ => None,
+                };
+            } else if key == SPA_FORMAT_VIDEO_SIZE
+                && eff_type == SPA_TYPE_RECTANGLE
+                && eff_val.len() >= 8
+            {
+                width = u32::from_ne_bytes(eff_val[0..4].try_into().ok()?);
+                height = u32::from_ne_bytes(eff_val[4..8].try_into().ok()?);
+            }
         }
 
         let total_prop = 16 + val_size;
@@ -786,6 +1185,49 @@ impl PodBuilder {
         self.push_u32(4); // size of id
         self.push_u32(SPA_TYPE_ID);
         self.push_u32(id_val);
+        self.pad8();
+    }
+
+    fn prop_int(&mut self, key: u32, val: i32) {
+        self.push_u32(key);
+        self.push_u32(0); // flags
+        self.push_u32(4); // size of int
+        self.push_u32(SPA_TYPE_INT);
+        self.buf.extend_from_slice(&val.to_ne_bytes());
+        self.pad8();
+    }
+
+    fn prop_choice_range_int(&mut self, key: u32, def: i32, min: i32, max: i32) {
+        self.push_u32(key);
+        self.push_u32(0);
+        let choice_pos = self.buf.len();
+        self.push_u32(0);
+        self.push_u32(SPA_TYPE_CHOICE);
+        self.push_u32(SPA_CHOICE_RANGE);
+        self.push_u32(0);
+        self.push_u32(4); // sizeof(i32)
+        self.push_u32(SPA_TYPE_INT);
+        for v in [def, min, max] {
+            self.buf.extend_from_slice(&v.to_ne_bytes());
+        }
+        let choice_size = (self.buf.len() - choice_pos - 8) as u32;
+        self.buf[choice_pos..choice_pos + 4].copy_from_slice(&choice_size.to_ne_bytes());
+        self.pad8();
+    }
+
+    fn prop_choice_flags_int(&mut self, key: u32, flags: i32) {
+        self.push_u32(key);
+        self.push_u32(0);
+        let choice_pos = self.buf.len();
+        self.push_u32(0);
+        self.push_u32(SPA_TYPE_CHOICE);
+        self.push_u32(SPA_CHOICE_FLAGS);
+        self.push_u32(0);
+        self.push_u32(4); // sizeof(i32)
+        self.push_u32(SPA_TYPE_INT);
+        self.buf.extend_from_slice(&flags.to_ne_bytes());
+        let choice_size = (self.buf.len() - choice_pos - 8) as u32;
+        self.buf[choice_pos..choice_pos + 4].copy_from_slice(&choice_size.to_ne_bytes());
         self.pad8();
     }
 
@@ -908,5 +1350,428 @@ mod tests {
                 format: PixelFormat::Bgra
             }
         );
+    }
+
+    #[test]
+    fn buffers_param_pod_is_aligned_and_valid() {
+        let pod = build_buffers_param_pod(NegotiatedVideoFormat {
+            width: 1920,
+            height: 1080,
+            format: PixelFormat::Bgra,
+        });
+        assert_eq!(pod.len() % 8, 0);
+        let size = u32::from_ne_bytes(pod[0..4].try_into().unwrap()) as usize;
+        let kind = u32::from_ne_bytes(pod[4..8].try_into().unwrap());
+        let obj_type = u32::from_ne_bytes(pod[8..12].try_into().unwrap());
+        let obj_id = u32::from_ne_bytes(pod[12..16].try_into().unwrap());
+        assert_eq!(kind, SPA_TYPE_OBJECT);
+        assert_eq!(obj_type, SPA_TYPE_OBJECT_PARAM_BUFFERS);
+        assert_eq!(obj_id, SPA_PARAM_BUFFERS);
+        assert_eq!(size + 8, pod.len());
+    }
+
+    #[test]
+    fn parses_choice_wrapped_format_pod() {
+        let mut p = PodBuilder::new();
+        p.begin_object(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_FORMAT, |obj| {
+            obj.prop_id(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
+            obj.prop_id(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+
+            // Choice(None, Id BGRA, BGRA, BGRx) — matches live xdg-desktop-portal-cutefish wire pod
+            obj.push_u32(SPA_FORMAT_VIDEO_FORMAT);
+            obj.push_u32(0);
+            let fmt_pos = obj.buf.len();
+            obj.push_u32(0);
+            obj.push_u32(SPA_TYPE_CHOICE);
+            obj.push_u32(SPA_CHOICE_NONE);
+            obj.push_u32(0);
+            obj.push_u32(4);
+            obj.push_u32(SPA_TYPE_ID);
+            obj.push_u32(SPA_VIDEO_FORMAT_BGRA);
+            obj.push_u32(SPA_VIDEO_FORMAT_BGRA);
+            obj.push_u32(SPA_VIDEO_FORMAT_BGRX);
+            let fmt_sz = (obj.buf.len() - fmt_pos - 8) as u32;
+            obj.buf[fmt_pos..fmt_pos + 4].copy_from_slice(&fmt_sz.to_ne_bytes());
+            obj.pad8();
+
+            // Choice(None, Rectangle 1920x1080)
+            obj.push_u32(SPA_FORMAT_VIDEO_SIZE);
+            obj.push_u32(0);
+            let sz_pos = obj.buf.len();
+            obj.push_u32(0);
+            obj.push_u32(SPA_TYPE_CHOICE);
+            obj.push_u32(SPA_CHOICE_NONE);
+            obj.push_u32(0);
+            obj.push_u32(8);
+            obj.push_u32(SPA_TYPE_RECTANGLE);
+            obj.push_u32(1920);
+            obj.push_u32(1080);
+            obj.push_u32(1920);
+            obj.push_u32(1080);
+            let rect_sz = (obj.buf.len() - sz_pos - 8) as u32;
+            obj.buf[sz_pos..sz_pos + 4].copy_from_slice(&rect_sz.to_ne_bytes());
+            obj.pad8();
+        });
+
+        let parsed = parse_video_format_pod(&p.into_bytes()).expect("parse choice-wrapped format");
+        assert_eq!(
+            parsed,
+            NegotiatedVideoFormat {
+                width: 1920,
+                height: 1080,
+                format: PixelFormat::Bgra
+            }
+        );
+    }
+
+    #[test]
+    fn spa_meta_video_damage_clips_and_accumulates_across_skipped_frames() {
+        // ABI: spa/buffer/meta.h `enum spa_meta_type` -> SPA_META_VideoDamage == 3 (4 is Bitmap).
+        assert_eq!(SPA_META_VIDEO_DAMAGE, 3);
+        let mut regions = [
+            SpaMetaRegion {
+                position: SpaPoint { x: -10, y: 20 },
+                size: SpaRectangle {
+                    width: 50,
+                    height: 30,
+                },
+            },
+            SpaMetaRegion {
+                position: SpaPoint { x: 1900, y: 1060 },
+                size: SpaRectangle {
+                    width: 100,
+                    height: 100,
+                },
+            },
+        ];
+        let mut meta = SpaMeta {
+            kind: SPA_META_VIDEO_DAMAGE,
+            size: (std::mem::size_of::<SpaMetaRegion>() * regions.len()) as u32,
+            data: regions.as_mut_ptr().cast(),
+        };
+        let parsed = unsafe { parse_spa_video_damage(1, &mut meta, 1920, 1080) }
+            .expect("should parse valid damage");
+        assert_eq!(
+            parsed,
+            vec![
+                DirtyRect {
+                    x: 0,
+                    y: 20,
+                    width: 40,
+                    height: 30
+                },
+                DirtyRect {
+                    x: 1900,
+                    y: 1060,
+                    width: 20,
+                    height: 20
+                },
+            ]
+        );
+
+        let slot = Arc::new((Mutex::new(LatestFrameState::new()), Condvar::new()));
+        let pool = Mutex::new(Vec::new());
+        let make_frame = |val: u8| RawFrame {
+            width: 1920,
+            height: 1080,
+            stride: 1920 * 4,
+            format: PixelFormat::Bgra,
+            data: vec![val; 1920 * 1080 * 4],
+            timestamp_ms: 1,
+        };
+
+        // First frame drains as Full regardless of incoming rects.
+        publish_frame_to_slot(&slot, &pool, make_frame(1), Some(parsed.clone()));
+        let mut seq = 0;
+        let first = capture_arc_from_slot(&slot, &mut seq, Duration::from_millis(10)).unwrap();
+        match first {
+            CaptureArcStatus::Captured { dirty_rects, .. } => {
+                assert_eq!(
+                    dirty_rects,
+                    vec![DirtyRect {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080
+                    }]
+                );
+            }
+            CaptureArcStatus::Unchanged => panic!("expected first frame"),
+        }
+
+        // Two frames arrive before consumer reads -> rects must accumulate across the skipped frame.
+        publish_frame_to_slot(
+            &slot,
+            &pool,
+            make_frame(2),
+            Some(vec![DirtyRect {
+                x: 10,
+                y: 10,
+                width: 20,
+                height: 20,
+            }]),
+        );
+        publish_frame_to_slot(
+            &slot,
+            &pool,
+            make_frame(3),
+            Some(vec![DirtyRect {
+                x: 200,
+                y: 300,
+                width: 40,
+                height: 50,
+            }]),
+        );
+        let second = capture_arc_from_slot(&slot, &mut seq, Duration::from_millis(10)).unwrap();
+        match second {
+            CaptureArcStatus::Captured {
+                frame, dirty_rects, ..
+            } => {
+                assert_eq!(frame.data[0], 3);
+                assert_eq!(
+                    dirty_rects,
+                    vec![
+                        DirtyRect {
+                            x: 10,
+                            y: 10,
+                            width: 20,
+                            height: 20
+                        },
+                        DirtyRect {
+                            x: 200,
+                            y: 300,
+                            width: 40,
+                            height: 50
+                        },
+                    ]
+                );
+            }
+            CaptureArcStatus::Unchanged => panic!("expected second frame"),
+        }
+    }
+
+    #[test]
+    fn spa_meta_video_damage_stops_at_invalid_entry_and_ignores_other_meta_types() {
+        let mut regions = [
+            SpaMetaRegion {
+                position: SpaPoint { x: 5, y: 6 },
+                size: SpaRectangle {
+                    width: 7,
+                    height: 8,
+                },
+            },
+            // Invalid entry terminates the array; the trailing region must be ignored.
+            SpaMetaRegion {
+                position: SpaPoint { x: 0, y: 0 },
+                size: SpaRectangle {
+                    width: 0,
+                    height: 0,
+                },
+            },
+            SpaMetaRegion {
+                position: SpaPoint { x: 100, y: 100 },
+                size: SpaRectangle {
+                    width: 10,
+                    height: 10,
+                },
+            },
+        ];
+        let region_bytes = (std::mem::size_of::<SpaMetaRegion>() * regions.len()) as u32;
+        let mut metas = [
+            SpaMeta {
+                kind: 4, // SPA_META_Bitmap must not be parsed as damage.
+                size: region_bytes,
+                data: regions.as_mut_ptr().cast(),
+            },
+            SpaMeta {
+                kind: SPA_META_VIDEO_DAMAGE,
+                size: region_bytes,
+                data: regions.as_mut_ptr().cast(),
+            },
+        ];
+        let parsed = unsafe { parse_spa_video_damage(2, metas.as_mut_ptr(), 1920, 1080) };
+        assert_eq!(
+            parsed,
+            Some(vec![DirtyRect {
+                x: 5,
+                y: 6,
+                width: 7,
+                height: 8
+            }])
+        );
+
+        // Damage meta whose first entry is already the terminator => no usable damage (full).
+        let mut empty = [SpaMetaRegion {
+            position: SpaPoint { x: 0, y: 0 },
+            size: SpaRectangle {
+                width: 0,
+                height: 0,
+            },
+        }];
+        let mut meta = SpaMeta {
+            kind: SPA_META_VIDEO_DAMAGE,
+            size: std::mem::size_of::<SpaMetaRegion>() as u32,
+            data: empty.as_mut_ptr().cast(),
+        };
+        assert_eq!(
+            unsafe { parse_spa_video_damage(1, &mut meta, 1920, 1080) },
+            None
+        );
+        // Only a Bitmap meta present => damage unavailable.
+        assert_eq!(
+            unsafe { parse_spa_video_damage(1, metas.as_mut_ptr(), 1920, 1080) },
+            None
+        );
+    }
+
+    #[test]
+    fn video_damage_meta_pod_requests_region_array() {
+        let pod = build_video_damage_meta_pod();
+        assert_eq!(pod.len() % 8, 0);
+        let size = u32::from_ne_bytes(pod[0..4].try_into().unwrap()) as usize;
+        assert_eq!(size + 8, pod.len());
+        assert_eq!(
+            u32::from_ne_bytes(pod[4..8].try_into().unwrap()),
+            SPA_TYPE_OBJECT
+        );
+        assert_eq!(
+            u32::from_ne_bytes(pod[8..12].try_into().unwrap()),
+            SPA_TYPE_OBJECT_PARAM_META
+        );
+        assert_eq!(
+            u32::from_ne_bytes(pod[12..16].try_into().unwrap()),
+            SPA_PARAM_META
+        );
+        // First property: key=type, Id pod carrying SPA_META_VideoDamage.
+        assert_eq!(
+            u32::from_ne_bytes(pod[16..20].try_into().unwrap()),
+            SPA_PARAM_META_TYPE
+        );
+        assert_eq!(
+            u32::from_ne_bytes(pod[28..32].try_into().unwrap()),
+            SPA_TYPE_ID
+        );
+        assert_eq!(
+            u32::from_ne_bytes(pod[32..36].try_into().unwrap()),
+            SPA_META_VIDEO_DAMAGE
+        );
+        // Second property: key=size, Range choice of Int (default, min, max).
+        assert_eq!(
+            u32::from_ne_bytes(pod[40..44].try_into().unwrap()),
+            SPA_PARAM_META_SIZE
+        );
+        assert_eq!(
+            u32::from_ne_bytes(pod[52..56].try_into().unwrap()),
+            SPA_TYPE_CHOICE
+        );
+        let ints: Vec<i32> = pod[72..84]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_ne_bytes(*c))
+            .collect();
+        let region = std::mem::size_of::<SpaMetaRegion>() as i32;
+        assert_eq!(region, 16);
+        assert_eq!(
+            ints,
+            vec![
+                region * MAX_DAMAGE_REGIONS as i32,
+                region,
+                region * MAX_DAMAGE_REGIONS as i32
+            ]
+        );
+    }
+
+    #[test]
+    fn periodic_full_damage_refresh_bounds_under_reported_damage() {
+        let slot = Arc::new((Mutex::new(LatestFrameState::new()), Condvar::new()));
+        let pool = Mutex::new(Vec::new());
+        let small = vec![DirtyRect {
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 2,
+        }];
+        let full = vec![DirtyRect {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+        }];
+        let mut seq = 0;
+        let mut full_at = Vec::new();
+        for i in 1..=(FULL_DAMAGE_REFRESH_INTERVAL * 2) {
+            let frame = RawFrame {
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                format: PixelFormat::Bgra,
+                data: vec![0; 64 * 64 * 4],
+                timestamp_ms: i,
+            };
+            publish_frame_to_slot(&slot, &pool, frame, Some(small.clone()));
+            match capture_arc_from_slot(&slot, &mut seq, Duration::from_millis(10)).unwrap() {
+                CaptureArcStatus::Captured { dirty_rects, .. } => {
+                    if dirty_rects == full {
+                        full_at.push(i);
+                    } else {
+                        assert_eq!(dirty_rects, small);
+                    }
+                }
+                CaptureArcStatus::Unchanged => panic!("expected frame {i}"),
+            }
+        }
+        // Frame 1 (initial) plus every FULL_DAMAGE_REFRESH_INTERVAL-th frame.
+        assert_eq!(
+            full_at,
+            vec![
+                1,
+                FULL_DAMAGE_REFRESH_INTERVAL,
+                FULL_DAMAGE_REFRESH_INTERVAL * 2
+            ]
+        );
+    }
+
+    #[test]
+    fn capture_arc_returns_shared_arc_without_mutating_previous() {
+        let slot = Arc::new((Mutex::new(LatestFrameState::new()), Condvar::new()));
+        let pool = Mutex::new(Vec::new());
+        let make_frame = |val: u8| RawFrame {
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            format: PixelFormat::Bgra,
+            data: vec![val; 64 * 64 * 4],
+            timestamp_ms: val as u64,
+        };
+
+        publish_frame_to_slot(&slot, &pool, make_frame(11), None);
+        let mut seq = 0;
+        let held_arc =
+            match capture_arc_from_slot(&slot, &mut seq, Duration::from_millis(10)).unwrap() {
+                CaptureArcStatus::Captured { frame, .. } => frame,
+                CaptureArcStatus::Unchanged => panic!("expected first frame"),
+            };
+        assert_eq!(held_arc.data[0], 11);
+
+        // Overwrite with a new frame while `held_arc` is still alive; `held_arc` must remain 11
+        // and its buffer must NOT be recycled into `pool`.
+        publish_frame_to_slot(&slot, &pool, make_frame(22), None);
+        assert_eq!(pool.lock().unwrap().len(), 0);
+        assert!(held_arc.data.iter().all(|&b| b == 11));
+
+        let next_arc =
+            match capture_arc_from_slot(&slot, &mut seq, Duration::from_millis(10)).unwrap() {
+                CaptureArcStatus::Captured { frame, .. } => frame,
+                CaptureArcStatus::Unchanged => panic!("expected next frame"),
+            };
+        assert_eq!(next_arc.data[0], 22);
+        assert!(held_arc.data.iter().all(|&b| b == 11));
+
+        // Dropping `held_arc` and overwriting `next_arc` (after consumer drops `next_arc`) recycles.
+        drop(held_arc);
+        drop(next_arc);
+        publish_frame_to_slot(&slot, &pool, make_frame(33), None);
+        assert_eq!(pool.lock().unwrap().len(), 1);
     }
 }

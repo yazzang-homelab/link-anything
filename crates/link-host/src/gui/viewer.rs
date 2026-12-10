@@ -16,7 +16,10 @@ use openh264::decoder::Decoder as OpenH264Decoder;
 use openh264::formats::YUVSource;
 use serde_json::json;
 use tokio::sync::{mpsc, Notify};
-use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::Message as TMsg};
+use tokio_tungstenite::{
+    connect_async_tls_with_config,
+    tungstenite::{error::ProtocolError, Error as WsError, Message as TMsg},
+};
 
 use crate::client_cli::{
     parse_api_json, poll_pair_status_once, submit_pair_request, try_ed25519_login,
@@ -25,7 +28,7 @@ use crate::config::{default_home_dir, HostStore};
 
 use super::gl_video::{VideoFrameData, YuvColorSpace, YuvFrame};
 
-const MAX_VIDEO_QUEUE_LEN: usize = 12;
+const MAX_VIDEO_QUEUE_LEN: usize = 3;
 
 #[derive(Clone)]
 pub struct DecodedFrame {
@@ -486,6 +489,40 @@ pub(crate) fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
         .build()?)
 }
 
+pub fn is_recoverable_ws_error(err: &WsError) -> bool {
+    match err {
+        WsError::Io(io_err) => {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::TimedOut
+            ) {
+                return true;
+            }
+            let msg = io_err.to_string();
+            msg.contains("close_notify") || msg.contains("unexpected-eof")
+        }
+        WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+        _ => false,
+    }
+}
+
+pub fn format_ws_stream_error(err: &WsError) -> String {
+    if is_recoverable_ws_error(err) {
+        "호스트와의 보안 스트림 연결이 예기치 않게 종료되었습니다 (호스트 종료·재시작 또는 네트워크 단절)".to_string()
+    } else {
+        let raw = err.to_string();
+        if raw.contains("docs.rs/rustls") {
+            "호스트와의 TLS 스트림 오류가 발생했습니다".to_string()
+        } else {
+            format!("스트림 오류: {raw}")
+        }
+    }
+}
+
 pub fn build_viewer_hello(
     viewer_id: Option<String>,
     device_name: Option<String>,
@@ -562,7 +599,7 @@ pub fn connect_remote_session(
             }
         };
 
-        let active_url = match resolve_reachable_base_url(&client, &base_url).await {
+        let mut active_url = match resolve_reachable_base_url(&client, &base_url).await {
             Ok(url) => url,
             Err(e) => {
                 if !shutdown.load(Ordering::Relaxed) {
@@ -581,7 +618,7 @@ pub fn connect_remote_session(
         let auth_res =
             authenticate_viewer(&client, &active_url, &store, &code, &phase, &shutdown, &ctx).await;
 
-        let session_token = match auth_res {
+        let mut session_token = match auth_res {
             Ok(tk) => tk,
             Err(e) => {
                 if !shutdown.load(Ordering::Relaxed) {
@@ -627,47 +664,6 @@ pub fn connect_remote_session(
         }
         set_phase(&phase, ViewerPhase::Connected(host_info), &ctx);
 
-        let ws_url = to_ws_url(&active_url, &session_token);
-        let connector = ws_url
-            .starts_with("wss://")
-            .then(crate::tls::self_signed_ws_connector);
-        // disable_nagle = true eliminates 40-200ms Nagle + Delayed ACK stalls.
-        let ws_stream = match connect_async_tls_with_config(&ws_url, None, true, connector).await {
-            Ok((ws, _)) => ws,
-            Err(e) => {
-                set_phase(
-                    &phase,
-                    ViewerPhase::Error(format!("WebSocket connection failed: {e}")),
-                    &ctx,
-                );
-                return;
-            }
-        };
-
-        let (mut ws_tx, mut ws_rx) = ws_stream.split();
-
-        let hello = build_viewer_hello(
-            Some(viewer_device_id),
-            Some(viewer_device_name),
-            preferred_transport,
-        );
-        if let Ok(txt) = serde_json::to_string(&hello) {
-            if ws_tx.send(TMsg::Text(txt)).await.is_err() {
-                set_phase(
-                    &phase,
-                    ViewerPhase::Error("초기 Hello 전송 실패".into()),
-                    &ctx,
-                );
-                return;
-            }
-        }
-        if let Some(disp_id) = default_disp {
-            let sel = ControlMessage::SelectDisplay { id: disp_id };
-            if let Ok(txt) = serde_json::to_string(&sel) {
-                let _ = ws_tx.send(TMsg::Text(txt)).await;
-            }
-        }
-
         let frame_seq = Arc::new(AtomicU64::new(0));
         let decoder_queue = spawn_video_decoder_thread(
             Arc::clone(&latest_frame),
@@ -677,196 +673,393 @@ pub fn connect_remote_session(
             ctx.clone(),
         );
 
-        // Decouple outgoing video-channel control/pong writes from incoming video reads so
-        // TCP backpressure never stalls reading frames or stats.
-        let (video_out_tx, mut video_out_rx) = mpsc::unbounded_channel::<TMsg>();
-        let video_writer_stop = Arc::clone(&shutdown);
-        let video_writer_task = tokio::spawn(async move {
-            while let Some(msg) = video_out_rx.recv().await {
-                if video_writer_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                if ws_tx.send(msg).await.is_err() {
-                    break;
-                }
-            }
-            let _ = ws_tx.close().await;
-        });
+        enum DisconnectReason {
+            UserShutdown,
+            ServerClosed,
+            RecoverableDrop(String),
+            FatalError(String),
+        }
 
-        // Spawn dedicated Control Island task (`/ws/control`) decoupled from video transport.
-        let (sid_tx, sid_rx) = tokio::sync::watch::channel::<Option<String>>(None);
-        let ctrl_island_task = tokio::spawn(run_control_island_loop(
-            active_url.clone(),
-            session_token.clone(),
-            sid_rx,
-            Arc::clone(&input_queue),
-            Arc::clone(&control_telemetry),
-            video_out_tx.clone(),
-            Arc::clone(&shutdown),
-            Arc::clone(&notify_stop),
-            ctx.clone(),
-        ));
+        const MAX_WS_RECONNECTS: usize = 3;
+        const RECONNECT_BACKOFF_MS: [u64; MAX_WS_RECONNECTS] = [400, 1000, 2000];
+        let mut reconnect_attempts = 0usize;
+        let mut last_disconnect_msg =
+            "호스트와의 보안 스트림 연결이 예기치 않게 종료되었습니다".to_string();
 
-        loop {
+        'ws_reconnect: loop {
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
 
-            tokio::select! {
-                biased;
-                _ = notify_stop.notified() => {
-                    break;
-                }
-                maybe_ctrl = control_rx.recv() => {
-                    let Some(ctrl) = maybe_ctrl else {
-                        break;
-                    };
-                    if let ControlMessage::SwitchTransport { .. } | ControlMessage::SelectDisplay { .. } = &ctrl {
-                        decoder_queue.signal_resync();
-                    }
-                    if let Ok(txt) = serde_json::to_string(&ctrl) {
-                        if video_out_tx.send(TMsg::Text(txt)).is_err() {
-                            if !shutdown.load(Ordering::Relaxed) {
-                                set_phase(&phase, ViewerPhase::Error("원격 제어 채널이 끊어졌습니다".into()), &ctx);
+            let ws_url = to_ws_url(&active_url, &session_token);
+            let connector = ws_url
+                .starts_with("wss://")
+                .then(crate::tls::self_signed_ws_connector);
+            // disable_nagle = true eliminates 40-200ms Nagle + Delayed ACK stalls.
+            let mut ws_res = connect_async_tls_with_config(&ws_url, None, true, connector).await;
+
+            // If a reconnect hits HTTP 401/403 (e.g. host restarted and cleared in-memory sessions),
+            // silently refresh the session token via Ed25519 trusted-device login once.
+            if reconnect_attempts > 0 {
+                if let Err(WsError::Http(ref resp)) = ws_res {
+                    let status = resp.status().as_u16();
+                    if status == 401 || status == 403 {
+                        if let Ok(fresh_token) =
+                            try_ed25519_login(&client, &active_url, &store).await
+                        {
+                            session_token = fresh_token;
+                            if let Ok(mut g) = token_slot.lock() {
+                                *g = Some(session_token.clone());
                             }
-                            break;
+                            let retry_url = to_ws_url(&active_url, &session_token);
+                            let retry_conn = retry_url
+                                .starts_with("wss://")
+                                .then(crate::tls::self_signed_ws_connector);
+                            ws_res = connect_async_tls_with_config(
+                                &retry_url, None, true, retry_conn,
+                            )
+                            .await;
                         }
                     }
                 }
-                maybe_msg = ws_rx.next() => {
-                    match maybe_msg {
-                        Some(Ok(TMsg::Binary(bin))) => {
-                            if let Some(&magic) = bin.first() {
-                                if matches!(magic, 0x01 | 0x03 | 0x04) {
-                                    decoder_queue.push(bin.to_vec());
+            }
+
+            let ws_stream = match ws_res {
+                Ok((ws, _)) => ws,
+                Err(e) => {
+                    if reconnect_attempts == 0 {
+                        if !shutdown.load(Ordering::Relaxed) {
+                            set_phase(
+                                &phase,
+                                ViewerPhase::Error(format!("WebSocket connection failed: {e}")),
+                                &ctx,
+                            );
+                        }
+                        break;
+                    }
+                    if reconnect_attempts < MAX_WS_RECONNECTS && !shutdown.load(Ordering::Relaxed) {
+                        let delay = RECONNECT_BACKOFF_MS[reconnect_attempts];
+                        reconnect_attempts += 1;
+                        tokio::select! {
+                            _ = notify_stop.notified() => break 'ws_reconnect,
+                            _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                        }
+                        if let Ok(next_url) =
+                            resolve_reachable_base_url(&client, &active_url).await
+                        {
+                            if next_url != active_url {
+                                active_url = next_url;
+                                if let Ok(mut g) = resolved_base_url.lock() {
+                                    *g = active_url.clone();
                                 }
                             }
                         }
-                        Some(Ok(TMsg::Text(txt))) => {
-                            if let Ok(ctrl) = serde_json::from_str::<ControlMessage>(&txt) {
-                                match ctrl {
-                                    ControlMessage::Stats(st) => {
-                                        if let Ok(mut g) = stats.lock() {
-                                            *g = Some(st);
-                                        }
-                                        ctx.request_repaint();
+                        continue 'ws_reconnect;
+                    }
+                    if !shutdown.load(Ordering::Relaxed) {
+                        set_phase(&phase, ViewerPhase::Error(last_disconnect_msg), &ctx);
+                    }
+                    break;
+                }
+            };
+
+            let (mut ws_tx, mut ws_rx) = ws_stream.split();
+
+            let hello = build_viewer_hello(
+                Some(viewer_device_id.clone()),
+                Some(viewer_device_name.clone()),
+                preferred_transport,
+            );
+            if let Ok(txt) = serde_json::to_string(&hello) {
+                if ws_tx.send(TMsg::Text(txt)).await.is_err() {
+                    if reconnect_attempts == 0 {
+                        set_phase(
+                            &phase,
+                            ViewerPhase::Error("초기 Hello 전송 실패".into()),
+                            &ctx,
+                        );
+                        break;
+                    }
+                    if reconnect_attempts < MAX_WS_RECONNECTS && !shutdown.load(Ordering::Relaxed) {
+                        let delay = RECONNECT_BACKOFF_MS[reconnect_attempts];
+                        reconnect_attempts += 1;
+                        tokio::select! {
+                            _ = notify_stop.notified() => break 'ws_reconnect,
+                            _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                        }
+                        continue 'ws_reconnect;
+                    }
+                    set_phase(&phase, ViewerPhase::Error(last_disconnect_msg), &ctx);
+                    break;
+                }
+            }
+            let current_disp = active_display
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .or_else(|| default_disp.clone());
+            if let Some(disp_id) = current_disp {
+                let sel = ControlMessage::SelectDisplay { id: disp_id };
+                if let Ok(txt) = serde_json::to_string(&sel) {
+                    let _ = ws_tx.send(TMsg::Text(txt)).await;
+                }
+            }
+
+            // Decouple outgoing video-channel control/pong writes from incoming video reads so
+            // TCP backpressure never stalls reading frames or stats.
+            let (video_out_tx, mut video_out_rx) = mpsc::unbounded_channel::<TMsg>();
+            let video_writer_stop = Arc::clone(&shutdown);
+            let video_writer_task = tokio::spawn(async move {
+                while let Some(msg) = video_out_rx.recv().await {
+                    if video_writer_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if ws_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = ws_tx.close().await;
+            });
+
+            // Spawn dedicated Control Island task (`/ws/control`) decoupled from video transport.
+            let (sid_tx, sid_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+            let ctrl_island_task = tokio::spawn(run_control_island_loop(
+                active_url.clone(),
+                session_token.clone(),
+                sid_rx,
+                Arc::clone(&input_queue),
+                Arc::clone(&control_telemetry),
+                video_out_tx.clone(),
+                Arc::clone(&shutdown),
+                Arc::clone(&notify_stop),
+                ctx.clone(),
+            ));
+
+            let mut received_any_activity = false;
+            let disconnect_reason = loop {
+                if shutdown.load(Ordering::Relaxed) {
+                    break DisconnectReason::UserShutdown;
+                }
+
+                tokio::select! {
+                    biased;
+                    _ = notify_stop.notified() => {
+                        break DisconnectReason::UserShutdown;
+                    }
+                    maybe_ctrl = control_rx.recv() => {
+                        let Some(ctrl) = maybe_ctrl else {
+                            break DisconnectReason::UserShutdown;
+                        };
+                        if let ControlMessage::SwitchTransport { .. } | ControlMessage::SelectDisplay { .. } = &ctrl {
+                            decoder_queue.signal_resync();
+                        }
+                        if let Ok(txt) = serde_json::to_string(&ctrl) {
+                            if video_out_tx.send(TMsg::Text(txt)).is_err() {
+                                break DisconnectReason::RecoverableDrop(
+                                    "원격 제어 채널이 끊어졌습니다".into(),
+                                );
+                            }
+                        }
+                    }
+                    maybe_msg = ws_rx.next() => {
+                        match maybe_msg {
+                            Some(Ok(TMsg::Binary(bin))) => {
+                                received_any_activity = true;
+                                if let Some(&magic) = bin.first() {
+                                    if matches!(magic, 0x01 | 0x03 | 0x04) {
+                                        decoder_queue.push(bin.to_vec());
                                     }
-                                    ControlMessage::ClipboardData { text } => {
-                                        if let Ok(mut g) = clipboard_from_host.lock() {
-                                            *g = Some(text);
-                                        }
-                                        ctx.request_repaint();
-                                    }
-                                    ControlMessage::DisplaysUpdated { displays } => {
-                                        if let Ok(mut g) = displays_slot.lock() {
-                                            *g = displays.clone();
-                                        }
-                                        if let Ok(mut act) = active_display.lock() {
-                                            *act = resolve_default_display_id(&displays, act.as_deref());
-                                        }
-                                        if let Ok(mut p) = phase.lock() {
-                                            if let ViewerPhase::Connected(info) = &mut *p {
-                                                info.displays = displays;
+                                }
+                            }
+                            Some(Ok(TMsg::Ping(payload))) => {
+                                let _ = video_out_tx.send(TMsg::Pong(payload));
+                            }
+                            Some(Ok(TMsg::Text(txt))) => {
+                                if let Ok(ctrl) = serde_json::from_str::<ControlMessage>(&txt) {
+                                    match ctrl {
+                                        ControlMessage::Stats(st) => {
+                                            if let Ok(mut g) = stats.lock() {
+                                                *g = Some(st);
                                             }
+                                            ctx.request_repaint();
                                         }
-                                        ctx.request_repaint();
-                                    }
-                                    ControlMessage::DisplaySelected { id, width, height } => {
-                                        if let Ok(mut act) = active_display.lock() {
-                                            *act = Some(id.clone());
-                                        }
-                                        if let Ok(mut ds) = displays_slot.lock() {
-                                            if let Some(d) = ds.iter_mut().find(|d| d.id == id) {
-                                                d.width = width;
-                                                d.height = height;
+                                        ControlMessage::ClipboardData { text } => {
+                                            if let Ok(mut g) = clipboard_from_host.lock() {
+                                                *g = Some(text);
                                             }
+                                            ctx.request_repaint();
                                         }
-                                        if let Ok(mut p) = phase.lock() {
-                                            if let ViewerPhase::Connected(info) = &mut *p {
-                                                if let Some(d) = info.displays.iter_mut().find(|d| d.id == id) {
+                                        ControlMessage::DisplaysUpdated { displays } => {
+                                            if let Ok(mut g) = displays_slot.lock() {
+                                                *g = displays.clone();
+                                            }
+                                            if let Ok(mut act) = active_display.lock() {
+                                                *act = resolve_default_display_id(&displays, act.as_deref());
+                                            }
+                                            if let Ok(mut p) = phase.lock() {
+                                                if let ViewerPhase::Connected(info) = &mut *p {
+                                                    info.displays = displays;
+                                                }
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                        ControlMessage::DisplaySelected { id, width, height } => {
+                                            if let Ok(mut act) = active_display.lock() {
+                                                *act = Some(id.clone());
+                                            }
+                                            if let Ok(mut ds) = displays_slot.lock() {
+                                                if let Some(d) = ds.iter_mut().find(|d| d.id == id) {
                                                     d.width = width;
                                                     d.height = height;
                                                 }
                                             }
+                                            if let Ok(mut p) = phase.lock() {
+                                                if let ViewerPhase::Connected(info) = &mut *p {
+                                                    if let Some(d) = info.displays.iter_mut().find(|d| d.id == id) {
+                                                        d.width = width;
+                                                        d.height = height;
+                                                    }
+                                                }
+                                            }
+                                            decoder_queue.signal_resync();
+                                            ctx.request_repaint();
                                         }
-                                        decoder_queue.signal_resync();
-                                        ctx.request_repaint();
-                                    }
-                                    ControlMessage::SessionState {
-                                        session_id,
-                                        role,
-                                        policy,
-                                        lock_holder,
-                                        active_display: disp_id,
-                                        encoder_backend,
-                                        capture_backend,
-                                        viewer_count,
-                                    } => {
-                                        let _ = sid_tx.send(Some(session_id.clone()));
-                                        if let Ok(mut act) = active_display.lock() {
-                                            let current_invalid = act
-                                                .as_deref()
-                                                .and_then(|cur| {
-                                                    displays_slot
-                                                        .lock()
-                                                        .ok()
-                                                        .map(|ds| !ds.is_empty() && !ds.iter().any(|d| d.id == cur))
-                                                })
-                                                .unwrap_or(false);
-                                            if (act.is_none() || current_invalid) && !disp_id.is_empty() {
-                                                *act = Some(disp_id.clone());
+                                        ControlMessage::SessionState {
+                                            session_id,
+                                            role,
+                                            policy,
+                                            lock_holder,
+                                            active_display: disp_id,
+                                            encoder_backend,
+                                            capture_backend,
+                                            viewer_count,
+                                        } => {
+                                            received_any_activity = true;
+                                            let _ = sid_tx.send(Some(session_id.clone()));
+                                            if let Ok(mut act) = active_display.lock() {
+                                                let current_invalid = act
+                                                    .as_deref()
+                                                    .and_then(|cur| {
+                                                        displays_slot
+                                                            .lock()
+                                                            .ok()
+                                                            .map(|ds| !ds.is_empty() && !ds.iter().any(|d| d.id == cur))
+                                                    })
+                                                    .unwrap_or(false);
+                                                if (act.is_none() || current_invalid) && !disp_id.is_empty() {
+                                                    *act = Some(disp_id.clone());
+                                                }
+                                            }
+                                            if let Ok(mut g) = session_state.lock() {
+                                                *g = Some(SessionStateSnapshot {
+                                                    session_id,
+                                                    role,
+                                                    policy,
+                                                    lock_holder,
+                                                    active_display: disp_id,
+                                                    encoder_backend,
+                                                    capture_backend,
+                                                    viewer_count,
+                                                });
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                        ControlMessage::ViewersUpdated { summary } => {
+                                            if let Ok(mut g) = viewers_summary.lock() {
+                                                *g = Some(summary);
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                        ControlMessage::Ping { ts } => {
+                                            if let Ok(pong_txt) = serde_json::to_string(&ControlMessage::Pong { ts }) {
+                                                let _ = video_out_tx.send(TMsg::Text(pong_txt));
                                             }
                                         }
-                                        if let Ok(mut g) = session_state.lock() {
-                                            *g = Some(SessionStateSnapshot {
-                                                session_id,
-                                                role,
-                                                policy,
-                                                lock_holder,
-                                                active_display: disp_id,
-                                                encoder_backend,
-                                                capture_backend,
-                                                viewer_count,
-                                            });
-                                        }
-                                        ctx.request_repaint();
+                                        _ => {}
                                     }
-                                    ControlMessage::ViewersUpdated { summary } => {
-                                        if let Ok(mut g) = viewers_summary.lock() {
-                                            *g = Some(summary);
-                                        }
-                                        ctx.request_repaint();
-                                    }
-                                    ControlMessage::Ping { ts } => {
-                                        if let Ok(pong_txt) = serde_json::to_string(&ControlMessage::Pong { ts }) {
-                                            let _ = video_out_tx.send(TMsg::Text(pong_txt));
-                                        }
-                                    }
-                                    _ => {}
                                 }
                             }
-                        }
-                        Some(Ok(TMsg::Close(_))) | None => {
-                            if !shutdown.load(Ordering::Relaxed) {
-                                set_phase(&phase, ViewerPhase::Error("호스트와의 연결이 종료되었습니다".into()), &ctx);
+                            Some(Ok(TMsg::Close(_))) => {
+                                break DisconnectReason::ServerClosed;
                             }
-                            break;
-                        }
-                        Some(Err(e)) => {
-                            if !shutdown.load(Ordering::Relaxed) {
-                                set_phase(&phase, ViewerPhase::Error(format!("스트림 오류: {e}")), &ctx);
+                            None => {
+                                break DisconnectReason::RecoverableDrop(
+                                    "호스트와의 보안 스트림 연결이 예기치 않게 종료되었습니다 (호스트 종료·재시작 또는 네트워크 단절)".into(),
+                                );
                             }
-                            break;
+                            Some(Err(e)) => {
+                                let formatted = format_ws_stream_error(&e);
+                                if is_recoverable_ws_error(&e) {
+                                    break DisconnectReason::RecoverableDrop(formatted);
+                                }
+                                break DisconnectReason::FatalError(formatted);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
+                }
+            };
+
+            drop(video_out_tx);
+            ctrl_island_task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(150), video_writer_task).await;
+
+            if received_any_activity {
+                reconnect_attempts = 0;
+            }
+
+            match disconnect_reason {
+                DisconnectReason::UserShutdown => break,
+                DisconnectReason::ServerClosed => {
+                    if !shutdown.load(Ordering::Relaxed) {
+                        set_phase(
+                            &phase,
+                            ViewerPhase::Error("호스트와의 연결이 종료되었습니다".into()),
+                            &ctx,
+                        );
+                    }
+                    break;
+                }
+                DisconnectReason::FatalError(msg) => {
+                    if !shutdown.load(Ordering::Relaxed) {
+                        set_phase(&phase, ViewerPhase::Error(msg), &ctx);
+                    }
+                    break;
+                }
+                DisconnectReason::RecoverableDrop(msg) => {
+                    last_disconnect_msg = msg;
+                    if shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if reconnect_attempts >= MAX_WS_RECONNECTS {
+                        set_phase(&phase, ViewerPhase::Error(last_disconnect_msg), &ctx);
+                        break;
+                    }
+                    let delay = RECONNECT_BACKOFF_MS[reconnect_attempts];
+                    reconnect_attempts += 1;
+                    tracing::warn!(
+                        attempt = reconnect_attempts,
+                        max = MAX_WS_RECONNECTS,
+                        delay_ms = delay,
+                        "ws/remote stream dropped unexpectedly; attempting reconnect"
+                    );
+                    tokio::select! {
+                        _ = notify_stop.notified() => break 'ws_reconnect,
+                        _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                    }
+                    if let Ok(next_url) = resolve_reachable_base_url(&client, &active_url).await {
+                        if next_url != active_url {
+                            active_url = next_url;
+                            if let Ok(mut g) = resolved_base_url.lock() {
+                                *g = active_url.clone();
+                            }
+                        }
+                    }
+                    decoder_queue.signal_resync();
                 }
             }
         }
 
-        drop(video_out_tx);
-        ctrl_island_task.abort();
-        let _ = tokio::time::timeout(Duration::from_millis(150), video_writer_task).await;
         decoder_queue.stop();
     });
 
@@ -1233,7 +1426,7 @@ fn spawn_video_decoder_thread(
                         Ok(None) => None,
                         Err(e) => {
                             tracing::debug!("H.264 decode error ({e}); requesting keyframe");
-                            if last_kf_req.elapsed() >= Duration::from_millis(250) {
+                            if last_kf_req.elapsed() >= Duration::from_millis(150) {
                                 let _ = control_tx.send(ControlMessage::RequestKeyframe);
                                 last_kf_req = Instant::now();
                             }
@@ -1244,7 +1437,7 @@ fn spawn_video_decoder_thread(
                         Ok(img) => Some((VideoFrameData::Rgba(img), "tile", false)),
                         Err(e) => {
                             tracing::debug!("TileDelta decode resync ({e}); requesting keyframe");
-                            if last_kf_req.elapsed() >= Duration::from_millis(250) {
+                            if last_kf_req.elapsed() >= Duration::from_millis(150) {
                                 let _ = control_tx.send(ControlMessage::RequestKeyframe);
                                 last_kf_req = Instant::now();
                             }
@@ -2444,5 +2637,33 @@ mod tests {
                 other => panic!("expected Hello, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn classifies_and_formats_tls_close_notify_errors_cleanly() {
+        let eof_err = WsError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof",
+        ));
+        assert!(is_recoverable_ws_error(&eof_err));
+        let formatted = format_ws_stream_error(&eof_err);
+        assert!(
+            !formatted.contains("docs.rs/rustls"),
+            "should not leak raw rustls doc URL: {formatted}"
+        );
+        assert!(formatted.contains("예기치 않게 종료"));
+
+        let reset_err = WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake);
+        assert!(is_recoverable_ws_error(&reset_err));
+
+        let conn_reset = WsError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset by peer",
+        ));
+        assert!(is_recoverable_ws_error(&conn_reset));
+
+        let non_recov = WsError::Utf8;
+        assert!(!is_recoverable_ws_error(&non_recov));
+        assert!(format_ws_stream_error(&non_recov).starts_with("스트림 오류:"));
     }
 }

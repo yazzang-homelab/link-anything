@@ -113,6 +113,17 @@ impl LinkAnythingApp {
                                     {
                                         self.disconnect_viewer();
                                     }
+                                    if !self.connect_target_input.trim().is_empty()
+                                        && primary_cta_button(
+                                            ui,
+                                            pal,
+                                            Some(Icon::Refresh),
+                                            "다시 연결",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.start_connect();
+                                    }
                                 },
                             );
                         });

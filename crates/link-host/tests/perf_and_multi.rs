@@ -494,6 +494,16 @@ fn compute_psnr_and_ssim(
     (psnr, ssim)
 }
 
+fn percentile_ms(samples: &[f64], p: usize) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((sorted.len() - 1) * p) / 100;
+    sorted[idx]
+}
+
 async fn pair_token(
     client: &reqwest::Client,
     addr: std::net::SocketAddr,
@@ -944,8 +954,53 @@ async fn perf_benchmark_20x_latency_and_quality() {
     println!(
         "Loopback WS E2E 0x03 (ws-h264):  avg_e2e={h264_e2e_avg_ms:.2} ms, fps={h264_e2e_fps:.2}, bitrate={h264_e2e_kbps:.0} kbps"
     );
+    let tile_enc_p50 = percentile_ms(&tile_enc_ms, 50);
+    let tile_enc_p95 = percentile_ms(&tile_enc_ms, 95);
+    let tile_enc_p99 = percentile_ms(&tile_enc_ms, 99);
+    let tile_e2e_p50 = percentile_ms(&tile_e2e_latencies, 50);
+    let tile_e2e_p95 = percentile_ms(&tile_e2e_latencies, 95);
+    let tile_e2e_p99 = percentile_ms(&tile_e2e_latencies, 99);
+    let h264_enc_p50 = percentile_ms(&h264_enc_ms, 50);
+    let h264_enc_p95 = percentile_ms(&h264_enc_ms, 95);
+    let h264_enc_p99 = percentile_ms(&h264_enc_ms, 99);
+    let h264_e2e_p50 = percentile_ms(&h264_e2e_latencies, 50);
+    let h264_e2e_p95 = percentile_ms(&h264_e2e_latencies, 95);
+    let h264_e2e_p99 = percentile_ms(&h264_e2e_latencies, 99);
+
+    // Measure photographic 1080p full-frame reset encode time (non-uniform gradient + texture).
+    let mut photo_buf = vec![0u8; 1920 * 1080 * 4];
+    for y in 0..1080usize {
+        for x in 0..1920usize {
+            let off = (y * 1920 + x) * 4;
+            let wave = (((x * 13 + y * 7) ^ (x * y / 31)) & 0xFF) as u8;
+            photo_buf[off] = ((x * 255) / 1920) as u8 ^ (wave >> 2);
+            photo_buf[off + 1] = ((y * 255) / 1080) as u8 ^ (wave >> 1);
+            photo_buf[off + 2] = wave;
+            photo_buf[off + 3] = 255;
+        }
+    }
+    let photo_frame = RawFrame {
+        width: 1920,
+        height: 1080,
+        stride: 1920 * 4,
+        format: PixelFormat::Bgra,
+        data: photo_buf,
+        timestamp_ms: 1,
+    };
+    let mut photo_enc = TileDeltaEncoder::new(88, 1920);
+    let t_photo = Instant::now();
+    let photo_pkt = photo_enc
+        .encode(&photo_frame)
+        .expect("photo full-frame reset")
+        .expect("photo packet");
+    let photo_reset_ms = t_photo.elapsed().as_secs_f64() * 1000.0;
+    assert!(photo_pkt.full_frame_reset);
+
     println!(
         "Speedup (TileDelta vs BASELINE.md): codec={speedup_vs_baseline_codec:.1}x, loopback_e2e={speedup_vs_baseline_e2e:.1}x (vs local v0.1.1 codec={speedup_vs_measured_codec:.1}x)"
+    );
+    println!(
+        "Percentiles (ms): tile_enc p50={tile_enc_p50:.3} p95={tile_enc_p95:.3} p99={tile_enc_p99:.3} | tile_e2e p50={tile_e2e_p50:.2} p95={tile_e2e_p95:.2} p99={tile_e2e_p99:.2} | h264_enc p50={h264_enc_p50:.2} p95={h264_enc_p95:.2} p99={h264_enc_p99:.2} | h264_e2e p50={h264_e2e_p50:.2} p95={h264_e2e_p95:.2} p99={h264_e2e_p99:.2} | photo_full_frame_reset={photo_reset_ms:.2} ms"
     );
 
     // Functional & visual quality assertions in both debug and release

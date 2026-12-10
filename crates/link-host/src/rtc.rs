@@ -1,13 +1,14 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket};
 use axum::extract::{Extension, Path, Query, State, WebSocketUpgrade};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
 use chrono::Utc;
@@ -19,8 +20,8 @@ use link_capture::encoder::{
 };
 use link_capture::{
     create_audio_capturer, create_capturer, create_clipboard, create_input_injector,
-    detect_capabilities, AudioCapturer, CaptureBackend, CaptureError, CaptureStatus,
-    ClipboardProvider, DirtyRect, InputInjector, RawFrame, ScreenCapturer,
+    detect_capabilities, merge_dirty_rects, AudioCapturer, CaptureArcStatus, CaptureBackend,
+    CaptureError, ClipboardProvider, DirtyRect, InputInjector, RawFrame, ScreenCapturer,
 };
 use link_protocol::{
     decode_binary_input, encode_binary_input_ack, ArbitrationPolicy, BinaryInputAck,
@@ -59,8 +60,8 @@ use crate::server::AppState;
 use crate::video_budget::{BudgetAction, VideoBudgetGovernor};
 
 const WORKER_IDLE_TEARDOWN: Duration = Duration::from_secs(2);
-const VIEWER_BROADCAST_CAP: usize = 4;
-const WS_VIDEO_QUEUE_CAP: usize = 2;
+const VIEWER_BROADCAST_CAP: usize = 2;
+const WS_VIDEO_QUEUE_CAP: usize = 1;
 const HOST_PRIORITY_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
@@ -203,12 +204,30 @@ struct EncoderWorkerInner {
     subscriber_count: AtomicUsize,
     idle_since: Mutex<Option<Instant>>,
     keyframe_needed: AtomicBool,
+    pacing_fps: AtomicU32,
     shutdown: AtomicBool,
 }
 
 impl EncoderWorkerInner {
-    fn push_frame(&self, frame: Arc<CapturedFrame>) {
+    fn push_frame(&self, mut frame: Arc<CapturedFrame>) {
         if let Ok(mut guard) = self.latest_raw.lock() {
+            if let Some(prev) = guard.take() {
+                if prev.frame.width == frame.frame.width && prev.frame.height == frame.frame.height
+                {
+                    if prev.dirty_rects.is_empty() || frame.dirty_rects.is_empty() {
+                        Arc::make_mut(&mut frame).dirty_rects.clear();
+                    } else {
+                        let mut merged = prev.dirty_rects.clone();
+                        merge_dirty_rects(
+                            &mut merged,
+                            &frame.dirty_rects,
+                            frame.frame.width,
+                            frame.frame.height,
+                        );
+                        Arc::make_mut(&mut frame).dirty_rects = merged;
+                    }
+                }
+            }
             *guard = Some(frame);
         }
         self.condvar.notify_one();
@@ -231,6 +250,12 @@ struct EncoderSubscription {
 impl EncoderSubscription {
     fn request_keyframe(&self) {
         self.worker.request_keyframe(&self.coordinator);
+    }
+
+    fn set_pacing_fps(&self, fps: u32) {
+        self.worker
+            .pacing_fps
+            .store(fps.clamp(5, 60), Ordering::Release);
     }
 }
 
@@ -270,6 +295,8 @@ struct CoordinatorCore {
     cached_displays: Mutex<Vec<DisplayInfo>>,
     state: Mutex<CoordinatorState>,
     capture_condvar: Condvar,
+    input_wake: AtomicBool,
+    frame_wake: AtomicBool,
     shutdown: AtomicBool,
     capture_thread: Mutex<Option<JoinHandle<()>>>,
     capture_count: AtomicU64,
@@ -282,6 +309,21 @@ struct CoordinatorCore {
 }
 
 impl CoordinatorCore {
+    fn notify_input_activity(&self) {
+        self.input_wake.store(true, Ordering::Release);
+        self.capture_condvar.notify_all();
+    }
+
+    fn register_capturer_wakeup(self: &Arc<Self>, cap: &mut dyn ScreenCapturer) {
+        let weak = Arc::downgrade(self);
+        cap.set_frame_wakeup(Arc::new(move || {
+            if let Some(c) = weak.upgrade() {
+                c.frame_wake.store(true, Ordering::Release);
+                c.capture_condvar.notify_all();
+            }
+        }));
+    }
+
     fn mark_display_force_emit(&self, display_id: &str) {
         if let Ok(mut st) = self.state.lock() {
             if let Some(d) = st.demands.get_mut(display_id) {
@@ -344,6 +386,7 @@ impl CoordinatorCore {
                     subscriber_count: AtomicUsize::new(1),
                     idle_since: Mutex::new(None),
                     keyframe_needed: AtomicBool::new(true),
+                    pacing_fps: AtomicU32::new(bucket.fps.clamp(5, 60)),
                     shutdown: AtomicBool::new(false),
                 });
                 st.workers.insert(key.clone(), Arc::clone(&w));
@@ -497,6 +540,9 @@ fn encoder_worker_loop(coord: &CoordinatorCore, worker: &EncoderWorkerInner) {
     }
 
     let mut packet_seq: u64 = 0;
+    let mut last_encoded_at: Option<Instant> = None;
+    // Accumulated damage of frames skipped by upstream pacing (empty = full frame).
+    let mut skipped_damage: Option<Vec<DirtyRect>> = None;
 
     loop {
         if coord.shutdown.load(Ordering::Acquire) || worker.shutdown.load(Ordering::Acquire) {
@@ -539,11 +585,28 @@ fn encoder_worker_loop(coord: &CoordinatorCore, worker: &EncoderWorkerInner) {
             }
         }
 
-        let Some(captured) = next_frame else {
+        let Some(mut captured) = next_frame else {
             continue;
         };
 
         let force_kf = worker.keyframe_needed.swap(false, Ordering::AcqRel);
+        if !force_kf {
+            let pacing = worker.pacing_fps.load(Ordering::Acquire).clamp(5, 60);
+            if pacing < bucket.fps {
+                let min_gap = Duration::from_millis((1000 / pacing.max(1)).max(1) as u64);
+                if last_encoded_at
+                    .map(|t| t.elapsed() < min_gap)
+                    .unwrap_or(false)
+                {
+                    skipped_damage = Some(accumulate_damage(skipped_damage.take(), &captured));
+                    continue;
+                }
+            }
+        }
+        if let Some(carried) = skipped_damage.take() {
+            let merged = accumulate_damage(Some(carried), &captured);
+            Arc::make_mut(&mut captured).dirty_rects = merged;
+        }
         let t0 = Instant::now();
 
         let pkt_opt: Option<EncodedPacket> = match worker.key.codec {
@@ -554,7 +617,7 @@ fn encoder_worker_loop(coord: &CoordinatorCore, worker: &EncoderWorkerInner) {
                 if force_kf {
                     enc.force_keyframe();
                 }
-                match enc.encode_h264(&captured.frame) {
+                match enc.encode_h264_with_damage(&captured.frame, &captured.dirty_rects) {
                     Ok(EncodedH264Frame {
                         data,
                         width,
@@ -613,7 +676,7 @@ fn encoder_worker_loop(coord: &CoordinatorCore, worker: &EncoderWorkerInner) {
                 if force_kf {
                     enc.force_keyframe();
                 }
-                match enc.encode(&captured.frame) {
+                match enc.encode_with_damage(&captured.frame, &captured.dirty_rects) {
                     Ok(Some(EncodedTileFrame {
                         packet,
                         seq,
@@ -681,8 +744,27 @@ fn encoder_worker_loop(coord: &CoordinatorCore, worker: &EncoderWorkerInner) {
         };
 
         if let Some(pkt) = pkt_opt {
+            last_encoded_at = Some(Instant::now());
             coord.encode_count.fetch_add(1, Ordering::Relaxed);
             let _ = worker.encoded_tx.send(Arc::new(pkt));
+        }
+    }
+}
+
+/// Unions `carried` damage (from frames never encoded) with `frame`'s damage.
+/// An empty rect list means "full frame" and absorbs everything it is merged with.
+fn accumulate_damage(carried: Option<Vec<DirtyRect>>, frame: &CapturedFrame) -> Vec<DirtyRect> {
+    match carried {
+        None => frame.dirty_rects.clone(),
+        Some(prev) if prev.is_empty() || frame.dirty_rects.is_empty() => Vec::new(),
+        Some(mut prev) => {
+            merge_dirty_rects(
+                &mut prev,
+                &frame.dirty_rects,
+                frame.frame.width,
+                frame.frame.height,
+            );
+            prev
         }
     }
 }
@@ -706,6 +788,9 @@ fn capture_coordinator_loop(weak_coord: Weak<CoordinatorCore>) {
         if coord.shutdown.load(Ordering::Acquire) {
             break;
         }
+
+        let woken_by_event = coord.frame_wake.swap(false, Ordering::AcqRel)
+            || coord.input_wake.swap(false, Ordering::AcqRel);
 
         let active_displays: Vec<(String, u32, bool)> = {
             let mut st = coord.state.lock().expect("coord lock");
@@ -758,7 +843,7 @@ fn capture_coordinator_loop(weak_coord: Weak<CoordinatorCore>) {
 
             let interval = Duration::from_millis((1000 / max_fps.max(1)).max(1) as u64);
             let due_at = next_due.get(&disp_id).copied().unwrap_or(now);
-            if !force_emit && now < due_at {
+            if !force_emit && !woken_by_event && now < due_at {
                 if due_at < soonest {
                     soonest = due_at;
                 }
@@ -778,16 +863,18 @@ fn capture_coordinator_loop(weak_coord: Weak<CoordinatorCore>) {
             match capture_outcome {
                 CaptureIteration::Captured {
                     effective_display_id,
+                    frame,
                     dirty_rects,
                 } => {
                     coord.capture_count.fetch_add(1, Ordering::Relaxed);
                     seq_counter = seq_counter.wrapping_add(1).max(1);
+                    let timestamp_ms = frame.timestamp_ms;
                     let captured = Arc::new(CapturedFrame {
                         display_id: effective_display_id.clone(),
-                        frame: Arc::new(buf.clone()),
+                        frame,
                         dirty_rects,
                         seq: seq_counter,
-                        timestamp_ms: buf.timestamp_ms,
+                        timestamp_ms,
                     });
                     last_emit_at.insert(effective_display_id.clone(), Instant::now());
                     dispatch_captured_to_workers(&coord, &effective_display_id, captured);
@@ -822,13 +909,20 @@ fn capture_coordinator_loop(weak_coord: Weak<CoordinatorCore>) {
             }
         }
 
-        if !any_due || soonest > Instant::now() {
+        if (!any_due || soonest > Instant::now())
+            && !coord.frame_wake.load(Ordering::Acquire)
+            && !coord.input_wake.load(Ordering::Acquire)
+        {
             let wait_dur = soonest
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(50));
             if !wait_dur.is_zero() {
                 let st = coord.state.lock().expect("coord lock");
-                let _ = coord.capture_condvar.wait_timeout(st, wait_dur);
+                if !coord.frame_wake.load(Ordering::Acquire)
+                    && !coord.input_wake.load(Ordering::Acquire)
+                {
+                    let _ = coord.capture_condvar.wait_timeout(st, wait_dur);
+                }
             }
         }
     }
@@ -837,6 +931,7 @@ fn capture_coordinator_loop(weak_coord: Weak<CoordinatorCore>) {
 enum CaptureIteration {
     Captured {
         effective_display_id: String,
+        frame: Arc<RawFrame>,
         dirty_rects: Vec<DirtyRect>,
     },
     Unchanged {
@@ -846,7 +941,7 @@ enum CaptureIteration {
 }
 
 fn capture_for_display(
-    coord: &CoordinatorCore,
+    coord: &Arc<CoordinatorCore>,
     requested_display_id: &str,
     buf: &mut RawFrame,
 ) -> CaptureIteration {
@@ -869,27 +964,34 @@ fn capture_for_display(
 
     let mut effective_id = requested_display_id.to_string();
     if just_initialized {
+        coord.register_capturer_wakeup(cap.as_mut());
         let displays = cap.displays();
         if !displays.is_empty() {
             if let Ok(mut cached) = coord.cached_displays.lock() {
                 *cached = displays.clone();
             }
             coord.input_executor.update_displays(displays.clone());
-            if select_display(&displays, Some(&effective_id)).is_none() {
-                if let Some(fallback) = select_display(&displays, None).cloned() {
-                    effective_id = fallback.id.clone();
-                    migrate_display_subscriptions(coord, requested_display_id, displays, fallback);
-                }
+            if let Some(matched) = select_display(&displays, Some(&effective_id)).cloned() {
+                let _ = coord.hub_events_tx.send(HostHubEvent::DisplaysMigrated {
+                    displays,
+                    fallback: matched,
+                });
+            } else if let Some(fallback) = select_display(&displays, None).cloned() {
+                effective_id = fallback.id.clone();
+                migrate_display_subscriptions(coord, requested_display_id, displays, fallback);
             }
         }
     }
 
-    match cap.capture_into(Some(&effective_id), buf) {
-        Ok(CaptureStatus::Captured { dirty_rects, .. }) => CaptureIteration::Captured {
+    match cap.capture_arc(Some(&effective_id), buf) {
+        Ok(CaptureArcStatus::Captured {
+            frame, dirty_rects, ..
+        }) => CaptureIteration::Captured {
             effective_display_id: effective_id,
+            frame,
             dirty_rects,
         },
-        Ok(CaptureStatus::Unchanged) => CaptureIteration::Unchanged {
+        Ok(CaptureArcStatus::Unchanged) => CaptureIteration::Unchanged {
             effective_display_id: effective_id,
         },
         Err(CaptureError::InvalidDisplay(_)) => {
@@ -902,14 +1004,17 @@ fn capture_for_display(
                 if let Some(fallback) = select_display(&displays, None).cloned() {
                     let next_id = fallback.id.clone();
                     migrate_display_subscriptions(coord, &effective_id, displays, fallback);
-                    match cap.capture_into(Some(&next_id), buf) {
-                        Ok(CaptureStatus::Captured { dirty_rects, .. }) => {
+                    match cap.capture_arc(Some(&next_id), buf) {
+                        Ok(CaptureArcStatus::Captured {
+                            frame, dirty_rects, ..
+                        }) => {
                             return CaptureIteration::Captured {
                                 effective_display_id: next_id,
+                                frame,
                                 dirty_rects,
                             };
                         }
-                        Ok(CaptureStatus::Unchanged) => {
+                        Ok(CaptureArcStatus::Unchanged) => {
                             return CaptureIteration::Unchanged {
                                 effective_display_id: next_id,
                             };
@@ -1038,6 +1143,8 @@ pub struct RemoteHub {
     clipboard: Arc<dyn ClipboardProvider>,
     sessions: Arc<Mutex<HashMap<String, ViewerSessionInternal>>>,
     policy_state: Mutex<PolicyState>,
+    shutdown_notify: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl Drop for RemoteHub {
@@ -1142,6 +1249,8 @@ impl RemoteHub {
                 next_sub_id: 0,
             }),
             capture_condvar: Condvar::new(),
+            input_wake: AtomicBool::new(false),
+            frame_wake: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             capture_thread: Mutex::new(None),
             capture_count: AtomicU64::new(0),
@@ -1152,6 +1261,12 @@ impl RemoteHub {
             hub_events_tx,
             sessions_ref: Mutex::new(Arc::downgrade(&sessions)),
         });
+
+        if let Ok(mut guard) = coord.capturer.lock() {
+            if let Some(cap) = guard.as_mut() {
+                coord.register_capturer_wakeup(cap.as_mut());
+            }
+        }
 
         Self {
             store,
@@ -1164,6 +1279,8 @@ impl RemoteHub {
                 lock_holder: None,
                 host_priority_until: None,
             }),
+            shutdown_notify: Arc::new(Notify::new()),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1459,6 +1576,30 @@ impl RemoteHub {
         true
     }
 
+    /// Gracefully signals all active remote/control WebSocket sessions to flush close frames
+    /// and release any held remote inputs before the HTTP/TLS server shuts down.
+    pub fn shutdown_all_sessions(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+
+        let (handles, to_release) = {
+            let mut sessions = self.sessions.lock().expect("sessions lock");
+            let mut handles = Vec::with_capacity(sessions.len());
+            let mut release = Vec::new();
+            for sess in sessions.values_mut() {
+                handles.push((Arc::clone(&sess.stopped), Arc::clone(&sess.abort_notify)));
+                release.extend(drain_session_held_inputs(sess));
+            }
+            (handles, release)
+        };
+
+        for (stopped, abort_notify) in handles {
+            stopped.store(true, Ordering::SeqCst);
+            abort_notify.notify_waiters();
+        }
+        self.inject_release_events(&to_release);
+    }
+
     pub fn sessions_summary(&self) -> HostSessionSummary {
         let ps = self.policy_state.lock().expect("policy lock");
         let sessions = self.sessions.lock().expect("sessions lock");
@@ -1512,65 +1653,63 @@ impl RemoteHub {
         self.coord.injected_input_count.load(Ordering::Relaxed)
     }
 
-    pub fn inject_input_for(&self, session_id: &str, ev: &InputEvent) -> bool {
+    fn authorize_and_record_input(&self, session_id: &str, ev: &InputEvent) -> Option<u64> {
         if !self.store.permissions().allow_remote {
-            return false;
+            return None;
         }
 
-        let allowed = {
-            let mut sessions = self.sessions.lock().expect("sessions lock");
-            let ps = self.policy_state.lock().expect("policy lock");
+        let mut sessions = self.sessions.lock().expect("sessions lock");
+        let ps = self.policy_state.lock().expect("policy lock");
 
-            if ps.policy == ArbitrationPolicy::HostPriority {
-                if let Some(until) = ps.host_priority_until {
-                    if Instant::now() < until {
-                        return false;
-                    }
+        if ps.policy == ArbitrationPolicy::HostPriority {
+            if let Some(until) = ps.host_priority_until {
+                if Instant::now() < until {
+                    return None;
                 }
             }
+        }
 
-            let Some(sess) = sessions.get_mut(session_id) else {
-                return false;
-            };
-            if sess.info.role == InputRole::ViewOnly {
-                return false;
-            }
-            if ps.policy == ArbitrationPolicy::SingleLock
-                && ps.lock_holder.as_deref() != Some(session_id)
-            {
-                return false;
-            }
+        let sess = sessions.get_mut(session_id)?;
+        if sess.info.role == InputRole::ViewOnly {
+            return None;
+        }
+        if ps.policy == ArbitrationPolicy::SingleLock
+            && ps.lock_holder.as_deref() != Some(session_id)
+        {
+            return None;
+        }
 
-            sess.info.last_input_at = Some(Utc::now().timestamp());
-            match ev {
-                InputEvent::Key {
-                    code,
-                    key,
-                    down,
-                    modifiers,
-                } => {
-                    if *down {
-                        sess.held_keys
-                            .insert(code.clone(), (key.clone(), *modifiers));
-                    } else {
-                        sess.held_keys.remove(code);
-                    }
+        sess.info.last_input_at = Some(Utc::now().timestamp());
+        match ev {
+            InputEvent::Key {
+                code,
+                key,
+                down,
+                modifiers,
+            } => {
+                if *down {
+                    sess.held_keys
+                        .insert(code.clone(), (key.clone(), *modifiers));
+                } else {
+                    sess.held_keys.remove(code);
                 }
-                InputEvent::MouseButton { button, down } => {
-                    if *down {
-                        if !sess.held_buttons.contains(button) {
-                            sess.held_buttons.push(*button);
-                        }
-                    } else {
-                        sess.held_buttons.retain(|b| b != button);
-                    }
-                }
-                _ => {}
             }
-            true
-        };
+            InputEvent::MouseButton { button, down } => {
+                if *down {
+                    if !sess.held_buttons.contains(button) {
+                        sess.held_buttons.push(*button);
+                    }
+                } else {
+                    sess.held_buttons.retain(|b| b != button);
+                }
+            }
+            _ => {}
+        }
+        Some(self.coord.control_epoch.load(Ordering::Acquire))
+    }
 
-        if !allowed {
+    pub fn inject_input_for(&self, session_id: &str, ev: &InputEvent) -> bool {
+        if self.authorize_and_record_input(session_id, ev).is_none() {
             return false;
         }
 
@@ -1578,6 +1717,100 @@ impl RemoteHub {
             .injected_input_count
             .fetch_add(1, Ordering::Relaxed);
         self.coord.input_executor.submit_sync_event(ev);
+        true
+    }
+
+    pub fn inject_input_async(&self, session_id: &str, ev: &InputEvent) -> bool {
+        let Some(epoch) = self.authorize_and_record_input(session_id, ev) else {
+            return false;
+        };
+
+        self.coord
+            .injected_input_count
+            .fetch_add(1, Ordering::Relaxed);
+        match ev {
+            InputEvent::MouseMoveAbs { x, y, display_id } => {
+                self.coord.input_executor.submit_move(
+                    epoch,
+                    0,
+                    0,
+                    *x,
+                    *y,
+                    display_id.clone(),
+                    None,
+                );
+            }
+            InputEvent::MouseMoveRel { dx, dy } => {
+                let _ = self.coord.input_executor.submit_reliable(
+                    epoch,
+                    0,
+                    0,
+                    ExecutorPayload::MouseMoveRel { dx: *dx, dy: *dy },
+                    None,
+                );
+            }
+            InputEvent::MouseButton { button, down } => {
+                let _ = self.coord.input_executor.submit_reliable(
+                    epoch,
+                    0,
+                    0,
+                    ExecutorPayload::MouseButtonWithPos {
+                        button: *button,
+                        down: *down,
+                        pos: None,
+                        display_id: None,
+                    },
+                    None,
+                );
+            }
+            InputEvent::MouseScroll { dx, dy } => {
+                let _ = self.coord.input_executor.submit_reliable(
+                    epoch,
+                    0,
+                    0,
+                    ExecutorPayload::MouseScroll { dx: *dx, dy: *dy },
+                    None,
+                );
+            }
+            InputEvent::Key {
+                code,
+                key,
+                down,
+                modifiers,
+            } => {
+                let _ = self.coord.input_executor.submit_reliable(
+                    epoch,
+                    0,
+                    0,
+                    ExecutorPayload::Key {
+                        code: code.clone(),
+                        key: key.clone(),
+                        down: *down,
+                        modifiers: *modifiers,
+                    },
+                    None,
+                );
+            }
+            InputEvent::Text { text } => {
+                let _ = self.coord.input_executor.submit_reliable(
+                    epoch,
+                    0,
+                    0,
+                    ExecutorPayload::Text { text: text.clone() },
+                    None,
+                );
+            }
+            InputEvent::ImeToggle => {
+                let _ = self.coord.input_executor.submit_reliable(
+                    epoch,
+                    0,
+                    0,
+                    ExecutorPayload::ImeToggle,
+                    None,
+                );
+            }
+        }
+        self.coord.notify_input_activity();
         true
     }
 
@@ -2460,6 +2693,7 @@ pub async fn handle_webrtc_offer_with_auth(
             let mut last_encode_ms = 0.0f32;
             let mut last_backend = String::from("openh264");
             let mut ping_seq = 1u64;
+            let mut last_sample_at: Option<Instant> = None;
 
             while !stop_vid.load(Ordering::Relaxed) {
                 tokio::select! {
@@ -2511,9 +2745,21 @@ pub async fn handle_webrtc_offer_with_auth(
                                 }
                                 if let EncodedPayload::H264 { annex_b, .. } = &pkt.payload {
                                     let fps = qual_vid.lock().map(|q| q.fps.max(1)).unwrap_or(60);
+                                    let now = Instant::now();
+                                    let duration = last_sample_at
+                                        .map(|t| {
+                                            now.duration_since(t).clamp(
+                                                Duration::from_millis(1),
+                                                Duration::from_millis(500),
+                                            )
+                                        })
+                                        .unwrap_or_else(|| {
+                                            Duration::from_millis((1000 / fps) as u64)
+                                        });
+                                    last_sample_at = Some(now);
                                     let sample = Sample {
                                         data: annex_b.clone(),
-                                        duration: Duration::from_millis((1000 / fps) as u64),
+                                        duration,
                                         ..Default::default()
                                     };
                                     if track.write_sample(&sample).await.is_err() {
@@ -2606,9 +2852,17 @@ pub async fn ws_control_handler(
     Query(query): Query<ControlWsQuery>,
     State(state): State<AppState>,
     auth_ctx: Option<Extension<AuthContext>>,
-) -> impl IntoResponse {
+) -> Response {
+    if !state.store.permissions().allow_remote {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Remote control is disabled by host permissions" })),
+        )
+            .into_response();
+    }
     let ctx = auth_ctx.map(|e| e.0);
     ws.on_upgrade(move |socket| handle_ws_control(socket, state, ctx, query.session_id))
+        .into_response()
 }
 
 async fn handle_ws_control(
@@ -2625,11 +2879,22 @@ async fn handle_ws_control(
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (ack_tx, mut ack_rx) = mpsc::channel::<BinaryInputAck>(256);
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    let (ws_raw_tx, mut ws_raw_rx) = mpsc::unbounded_channel::<Message>();
 
     let writer = tokio::spawn(async move {
         loop {
             tokio::select! {
                 biased;
+                maybe_raw = ws_raw_rx.recv() => {
+                    match maybe_raw {
+                        Some(msg) => {
+                            if ws_tx.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
                 maybe_ack = ack_rx.recv() => {
                     match maybe_ack {
                         Some(ack) => {
@@ -2655,6 +2920,12 @@ async fn handle_ws_control(
                 }
             }
         }
+        let _ = ws_tx
+            .send(Message::Close(Some(CloseFrame {
+                code: close_code::AWAY,
+                reason: Cow::Borrowed("session closed"),
+            })))
+            .await;
         let _ = ws_tx.close().await;
     });
 
@@ -2691,7 +2962,34 @@ async fn handle_ws_control(
         }
     };
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    let mut ws_ping_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        Duration::from_secs(10),
+    );
+    ws_ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        if hub.shutting_down.load(Ordering::Relaxed) {
+            break;
+        }
+        let msg = tokio::select! {
+            biased;
+            _ = hub.shutdown_notify.notified() => break,
+            _ = ws_ping_interval.tick() => {
+                let _ = ws_raw_tx.send(Message::Ping(Vec::new()));
+                continue;
+            }
+            maybe_msg = ws_rx.next() => {
+                match maybe_msg {
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) => {
+                        tracing::warn!(session_id = %session_id, error = %e, "ws/control stream read error");
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        };
         match msg {
             Message::Binary(bin) if bin.first() == Some(&INPUT_WIRE_MAGIC) => {
                 let Some(frame) = decode_binary_input(&bin) else {
@@ -2803,6 +3101,7 @@ async fn handle_ws_control(
                         );
                     }
                 }
+                hub.coord.notify_input_activity();
             }
             Message::Text(txt) => {
                 let Ok(ctrl) = serde_json::from_str::<ControlMessage>(&txt) else {
@@ -2813,10 +3112,10 @@ async fn handle_ws_control(
                         let _ = ctrl_tx.send(ControlMessage::Pong { ts });
                     }
                     ControlMessage::Input(ev) => {
-                        hub.inject_input_for(&session_id, &ev);
+                        hub.inject_input_async(&session_id, &ev);
                     }
                     ControlMessage::ToggleIme => {
-                        hub.inject_input_for(&session_id, &InputEvent::ImeToggle);
+                        hub.inject_input_async(&session_id, &InputEvent::ImeToggle);
                     }
                     ControlMessage::RequestInputControl => {
                         hub.request_input_lock(&session_id);
@@ -2845,18 +3144,35 @@ async fn handle_ws_control(
         };
         hub.inject_release_events(&release);
     }
+    drop(ws_raw_tx);
     drop(ack_tx);
     drop(ctrl_tx);
     let _ = tokio::time::timeout(Duration::from_millis(150), writer).await;
+    let _ = tokio::time::timeout(Duration::from_millis(100), async {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 pub async fn ws_remote_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     auth_ctx: Option<Extension<AuthContext>>,
-) -> impl IntoResponse {
+) -> Response {
+    if !state.store.permissions().allow_remote {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Remote control is disabled by host permissions" })),
+        )
+            .into_response();
+    }
     let ctx = auth_ctx.map(|e| e.0);
     ws.on_upgrade(move |socket| handle_ws_remote(socket, state, ctx))
+        .into_response()
 }
 
 async fn recv_optional_pkt(
@@ -2884,6 +3200,7 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    let (ws_raw_tx, mut ws_raw_rx) = mpsc::unbounded_channel::<Message>();
     let (audio_pkt_tx, mut audio_pkt_rx) = mpsc::channel::<Message>(8);
     let (video_tx, mut video_rx) = mpsc::channel::<Message>(WS_VIDEO_QUEUE_CAP);
 
@@ -2891,6 +3208,16 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
         loop {
             tokio::select! {
                 biased;
+                maybe_raw = ws_raw_rx.recv() => {
+                    match maybe_raw {
+                        Some(msg) => {
+                            if ws_tx.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
                 maybe_ctrl = ctrl_rx.recv() => {
                     match maybe_ctrl {
                         Some(msg) => {
@@ -2904,10 +3231,13 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                     }
                 }
                 maybe_aud = audio_pkt_rx.recv() => {
-                    if let Some(msg) = maybe_aud {
-                        if ws_tx.send(msg).await.is_err() {
-                            break;
+                    match maybe_aud {
+                        Some(msg) => {
+                            if ws_tx.send(msg).await.is_err() {
+                                break;
+                            }
                         }
+                        None => break,
                     }
                 }
                 maybe_vid = video_rx.recv() => {
@@ -2922,6 +3252,12 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                 }
             }
         }
+        let _ = ws_tx
+            .send(Message::Close(Some(CloseFrame {
+                code: close_code::AWAY,
+                reason: Cow::Borrowed("session closed"),
+            })))
+            .await;
         let _ = ws_tx.close().await;
     });
 
@@ -2977,7 +3313,7 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
     let legacy_fallback = tokio::time::sleep(Duration::from_millis(200));
     tokio::pin!(legacy_fallback);
     let mut last_kf_req = Instant::now() - Duration::from_secs(5);
-    const KF_REQ_COOLDOWN: Duration = Duration::from_millis(750);
+    const KF_REQ_COOLDOWN: Duration = Duration::from_millis(150);
 
     let audio_info = hub.subscribe_audio();
     let (audio_rate, audio_ch, mut audio_rx) = match audio_info {
@@ -2993,6 +3329,11 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
         Duration::from_secs(2),
     );
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ws_ping_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        Duration::from_secs(10),
+    );
+    ws_ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut last_stats = Instant::now();
     let mut frames = 0u64;
@@ -3006,13 +3347,17 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
     let mut budget_gov = VideoBudgetGovernor::new(StreamQualitySettings::default().fps);
 
     loop {
-        if stopped.load(Ordering::Relaxed) {
+        if stopped.load(Ordering::Relaxed) || hub.shutting_down.load(Ordering::Relaxed) {
             break;
         }
 
         tokio::select! {
             biased;
             _ = abort_notify.notified() => break,
+            _ = hub.shutdown_notify.notified() => break,
+            _ = ws_ping_interval.tick() => {
+                let _ = ws_raw_tx.send(Message::Ping(Vec::new()));
+            }
             maybe_msg = ws_rx.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(txt))) => {
@@ -3084,6 +3429,12 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                 if let Some(st) = hub.build_session_state(&session_id) {
                                     let _ = ctrl_tx.send(st);
                                 }
+                                let current_displays = hub.displays();
+                                if !current_displays.is_empty() {
+                                    let _ = ctrl_tx.send(ControlMessage::DisplaysUpdated {
+                                        displays: current_displays,
+                                    });
+                                }
                                 let summary = hub.sessions_summary();
                                 let _ = ctrl_tx.send(ControlMessage::ViewersUpdated { summary });
                             }
@@ -3153,22 +3504,35 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                             .lock()
                                             .map(|q| q.preset == QualityPreset::Auto)
                                             .unwrap_or(false);
-                                        if is_auto
-                                            && budget_gov.on_rtt_sample(rtt_ms, Instant::now())
-                                                == BudgetAction::BucketChanged
-                                            && video_enabled
-                                        {
-                                            let d =
-                                                selected_display.lock().expect("disp lock").clone();
-                                            let base_b = quality
-                                                .lock()
-                                                .expect("qual lock")
-                                                .bucket_for(active_codec);
-                                            let eff_b = budget_gov.effective_bucket(base_b);
-                                            video_sub =
-                                                Some(hub.coord.subscribe(d, active_codec, eff_b));
-                                            resync_keyframe = true;
-                                            last_tile_seq = None;
+                                        if is_auto {
+                                            match budget_gov.on_rtt_sample(rtt_ms, Instant::now()) {
+                                                BudgetAction::BucketChanged if video_enabled => {
+                                                    let d = selected_display
+                                                        .lock()
+                                                        .expect("disp lock")
+                                                        .clone();
+                                                    let base_b = quality
+                                                        .lock()
+                                                        .expect("qual lock")
+                                                        .bucket_for(active_codec);
+                                                    let eff_b = budget_gov.effective_bucket(base_b);
+                                                    let sub = hub.coord.subscribe(
+                                                        d,
+                                                        active_codec,
+                                                        eff_b,
+                                                    );
+                                                    sub.set_pacing_fps(budget_gov.target_fps());
+                                                    video_sub = Some(sub);
+                                                    resync_keyframe = true;
+                                                    last_tile_seq = None;
+                                                }
+                                                BudgetAction::PacingAdjusted if video_enabled => {
+                                                    if let Some(sub) = &video_sub {
+                                                        sub.set_pacing_fps(budget_gov.target_fps());
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
                                         }
                                     }
                                 }
@@ -3190,7 +3554,13 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
-                    _ => {}
+                    Some(Err(e)) => {
+                        tracing::warn!(session_id = %session_id, error = %e, "ws/remote stream read error");
+                        break;
+                    }
+                    Some(Ok(Message::Ping(_)))
+                    | Some(Ok(Message::Pong(_)))
+                    | Some(Ok(Message::Binary(_))) => {}
                 }
             }
             _ = &mut legacy_fallback, if legacy_armed => {
@@ -3284,11 +3654,6 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                             .lock()
                             .map(|q| q.preset == QualityPreset::Auto)
                             .unwrap_or(false);
-                        if is_auto_preset
-                            && !budget_gov.should_send_frame(Instant::now(), pkt.is_keyframe)
-                        {
-                            continue;
-                        }
 
                         if let Some((payload, next_tile_seq)) = binary_msg {
                             let len = payload.len() as u64;
@@ -3308,19 +3673,44 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                 Err(mpsc::error::TrySendError::Full(_)) => {
                                     dropped_frames = dropped_frames.saturating_add(1);
                                     resync_keyframe = true;
-                                    if is_auto_preset
-                                        && budget_gov.on_video_drop(Instant::now())
-                                            == BudgetAction::BucketChanged
-                                    {
-                                        let d = selected_display.lock().expect("disp lock").clone();
-                                        let base_b = quality
-                                            .lock()
-                                            .expect("qual lock")
-                                            .bucket_for(active_codec);
-                                        let eff_b = budget_gov.effective_bucket(base_b);
-                                        video_sub =
-                                            Some(hub.coord.subscribe(d, active_codec, eff_b));
-                                        last_tile_seq = None;
+                                    if is_auto_preset {
+                                        match budget_gov.on_video_drop(Instant::now()) {
+                                            BudgetAction::BucketChanged => {
+                                                let d = selected_display
+                                                    .lock()
+                                                    .expect("disp lock")
+                                                    .clone();
+                                                let base_b = quality
+                                                    .lock()
+                                                    .expect("qual lock")
+                                                    .bucket_for(active_codec);
+                                                let eff_b = budget_gov.effective_bucket(base_b);
+                                                let sub =
+                                                    hub.coord.subscribe(d, active_codec, eff_b);
+                                                sub.set_pacing_fps(budget_gov.target_fps());
+                                                video_sub = Some(sub);
+                                                last_tile_seq = None;
+                                            }
+                                            BudgetAction::PacingAdjusted => {
+                                                if let Some(sub) = &video_sub {
+                                                    sub.set_pacing_fps(budget_gov.target_fps());
+                                                }
+                                                if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
+                                                    if let Some(sub) = &video_sub {
+                                                        sub.request_keyframe();
+                                                    }
+                                                    last_kf_req = Instant::now();
+                                                }
+                                            }
+                                            BudgetAction::None => {
+                                                if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
+                                                    if let Some(sub) = &video_sub {
+                                                        sub.request_keyframe();
+                                                    }
+                                                    last_kf_req = Instant::now();
+                                                }
+                                            }
+                                        }
                                     } else if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
                                         if let Some(sub) = &video_sub {
                                             sub.request_keyframe();
@@ -3411,10 +3801,19 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
     drop(video_sub);
     stopped.store(true, Ordering::SeqCst);
     hub.unregister_session(&session_id);
+    drop(ws_raw_tx);
     drop(ctrl_tx);
     drop(audio_pkt_tx);
     drop(video_tx);
-    let _ = tokio::time::timeout(Duration::from_millis(200), writer).await;
+    let _ = tokio::time::timeout(Duration::from_millis(250), writer).await;
+    let _ = tokio::time::timeout(Duration::from_millis(150), async {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 fn resolve_ws_transport_with_hw(
@@ -3490,7 +3889,7 @@ fn handle_control_message(ctx: &mut ControlCtx<'_>, ctrl: ControlMessage) -> Con
             }
         }
         ControlMessage::Input(ev) => {
-            ctx.hub.inject_input_for(ctx.session_id, &ev);
+            ctx.hub.inject_input_async(ctx.session_id, &ev);
         }
         ControlMessage::SelectDisplay { id } => {
             let displays = ctx.hub.refresh_displays();
@@ -3553,7 +3952,7 @@ fn handle_control_message(ctx: &mut ControlCtx<'_>, ctrl: ControlMessage) -> Con
         }
         ControlMessage::ToggleIme => {
             ctx.hub
-                .inject_input_for(ctx.session_id, &InputEvent::ImeToggle);
+                .inject_input_async(ctx.session_id, &InputEvent::ImeToggle);
         }
         ControlMessage::Ping { ts } => {
             out.replies.push(ControlMessage::Pong { ts });
@@ -3661,7 +4060,50 @@ pub async fn run_relay_bridge(
 mod tests {
     use super::*;
     use link_capture::headless::{HeadlessCapturer, MockInputInjector};
-    use link_capture::PixelFormat;
+    use link_capture::{CaptureStatus, PixelFormat};
+
+    fn captured_with(rects: Vec<DirtyRect>) -> CapturedFrame {
+        CapturedFrame {
+            display_id: "d".into(),
+            frame: Arc::new(RawFrame {
+                width: 640,
+                height: 480,
+                stride: 640 * 4,
+                format: PixelFormat::Bgra,
+                data: Vec::new(),
+                timestamp_ms: 0,
+            }),
+            dirty_rects: rects,
+            seq: 1,
+            timestamp_ms: 0,
+        }
+    }
+
+    #[test]
+    fn accumulate_damage_keeps_skipped_frame_regions() {
+        let a = DirtyRect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        let b = DirtyRect {
+            x: 100,
+            y: 100,
+            width: 20,
+            height: 20,
+        };
+        // No carried damage: frame damage passes through unchanged.
+        assert_eq!(accumulate_damage(None, &captured_with(vec![b])), vec![b]);
+        // Carried damage from a paced-out frame is unioned with the encoded frame's damage.
+        assert_eq!(
+            accumulate_damage(Some(vec![a]), &captured_with(vec![b])),
+            vec![a, b]
+        );
+        // Full-frame (empty list) on either side absorbs everything.
+        assert!(accumulate_damage(Some(Vec::new()), &captured_with(vec![b])).is_empty());
+        assert!(accumulate_damage(Some(vec![a]), &captured_with(Vec::new())).is_empty());
+    }
 
     fn test_hub_with_mock_injector() -> (
         tempfile::TempDir,

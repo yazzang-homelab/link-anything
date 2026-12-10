@@ -1,4 +1,5 @@
 export type InputMode = 'trackpad' | 'direct' | 'mouse';
+export type ScaleMode = 'fit' | 'fill' | 'stretch';
 
 export interface KeyModifiers {
   ctrl: boolean;
@@ -10,7 +11,14 @@ export interface KeyModifiers {
 export type InputEventMsg =
   | { kind: 'mouse_move_abs'; x: number; y: number; display_id?: string }
   | { kind: 'mouse_move_rel'; dx: number; dy: number }
-  | { kind: 'mouse_button'; button: 'left' | 'right' | 'middle'; down: boolean }
+  | {
+      kind: 'mouse_button';
+      button: 'left' | 'right' | 'middle';
+      down: boolean;
+      x?: number;
+      y?: number;
+      display_id?: string;
+    }
   | { kind: 'mouse_scroll'; dx: number; dy: number }
   | { kind: 'key'; code: string; key: string; down: boolean; modifiers: KeyModifiers }
   | { kind: 'text'; text: string }
@@ -20,6 +28,7 @@ export type SendControlFn = (msg: { type: string; [key: string]: unknown }) => v
 
 export class InputController {
   private mode: InputMode = 'trackpad';
+  private scaleMode: ScaleMode = 'fit';
   private sensitivity = 1.4;
   private displayId: string | undefined;
   private enabled = true;
@@ -43,6 +52,13 @@ export class InputController {
   private draggingLeft = false;
   private disposed = false;
 
+  // Leading-edge + 8ms trailing coalescing for high-frequency pointer/scroll events
+  private lastMoveSentMs = 0;
+  private pendingAbsMove: { x: number; y: number; display_id?: string } | null = null;
+  private pendingRelMove: { dx: number; dy: number } | null = null;
+  private pendingScroll: { dx: number; dy: number } | null = null;
+  private coalesceTimer: number | null = null;
+
   private readonly onWindowBlur = () => {
     this.releaseAllHeldKeys();
   };
@@ -60,6 +76,11 @@ export class InputController {
 
   setMode(mode: InputMode): void {
     this.mode = mode;
+    this.updateCursorUi();
+  }
+
+  setScaleMode(mode: ScaleMode): void {
+    this.scaleMode = mode;
     this.updateCursorUi();
   }
 
@@ -129,11 +150,82 @@ export class InputController {
     this.heldKeys.clear();
   }
 
+  private renderedMediaRect(): { left: number; top: number; width: number; height: number } | null {
+    const target = this.mediaEl() || this.stageEl;
+    const rect = target.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    let intrinsicW = 0;
+    let intrinsicH = 0;
+    if (target instanceof HTMLVideoElement) {
+      intrinsicW = target.videoWidth;
+      intrinsicH = target.videoHeight;
+    } else if (target instanceof HTMLCanvasElement) {
+      intrinsicW = target.width;
+      intrinsicH = target.height;
+    }
+
+    if (intrinsicW <= 0 || intrinsicH <= 0 || this.scaleMode === 'stretch') {
+      return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+    }
+
+    const mediaAspect = intrinsicW / intrinsicH;
+    const boxAspect = rect.width / rect.height;
+
+    if (this.scaleMode === 'fit') {
+      if (boxAspect > mediaAspect) {
+        const paintedW = rect.height * mediaAspect;
+        return {
+          left: rect.left + (rect.width - paintedW) / 2,
+          top: rect.top,
+          width: paintedW,
+          height: rect.height,
+        };
+      }
+      const paintedH = rect.width / mediaAspect;
+      return {
+        left: rect.left,
+        top: rect.top + (rect.height - paintedH) / 2,
+        width: rect.width,
+        height: paintedH,
+      };
+    }
+
+    // 'fill' (object-fit: cover)
+    if (boxAspect > mediaAspect) {
+      const paintedH = rect.width / mediaAspect;
+      return {
+        left: rect.left,
+        top: rect.top + (rect.height - paintedH) / 2,
+        width: rect.width,
+        height: paintedH,
+      };
+    }
+    const paintedW = rect.height * mediaAspect;
+    return {
+      left: rect.left + (rect.width - paintedW) / 2,
+      top: rect.top,
+      width: paintedW,
+      height: rect.height,
+    };
+  }
+
   private updateCursorUi(): void {
     if (this.mode === 'trackpad' && this.enabled) {
       this.cursorEl.style.display = 'block';
-      this.cursorEl.style.left = `${this.cursorX * 100}%`;
-      this.cursorEl.style.top = `${this.cursorY * 100}%`;
+      const stageRect = this.stageEl.getBoundingClientRect();
+      const mediaRect = this.renderedMediaRect();
+      if (mediaRect && stageRect.width > 0 && stageRect.height > 0) {
+        const px = mediaRect.left - stageRect.left + this.cursorX * mediaRect.width;
+        const py = mediaRect.top - stageRect.top + this.cursorY * mediaRect.height;
+        this.cursorEl.style.left = '0px';
+        this.cursorEl.style.top = '0px';
+        this.cursorEl.style.transform = `translate3d(${px}px, ${py}px, 0)`;
+      } else {
+        this.cursorEl.style.transform = '';
+        this.cursorEl.style.left = `${this.cursorX * 100}%`;
+        this.cursorEl.style.top = `${this.cursorY * 100}%`;
+      }
     } else {
       this.cursorEl.style.display = 'none';
     }
@@ -143,17 +235,122 @@ export class InputController {
     const el = this.mediaEl();
     if (!el) return;
     el.style.transform = `translate(${this.panX}px, ${this.panY}px) scale(${this.zoom})`;
+    this.updateCursorUi();
+  }
+
+  private clearCoalesceTimer(): void {
+    if (this.coalesceTimer !== null) {
+      window.clearTimeout(this.coalesceTimer);
+      this.coalesceTimer = null;
+    }
+  }
+
+  private flushCoalescedMoves(sendAbs: boolean): void {
+    this.clearCoalesceTimer();
+    const abs = this.pendingAbsMove;
+    const rel = this.pendingRelMove;
+    const scr = this.pendingScroll;
+    this.pendingAbsMove = null;
+    this.pendingRelMove = null;
+    this.pendingScroll = null;
+    if (abs && sendAbs) {
+      this.send({ type: 'input', kind: 'mouse_move_abs', ...abs });
+    }
+    if (rel && (rel.dx !== 0 || rel.dy !== 0)) {
+      this.send({ type: 'input', kind: 'mouse_move_rel', dx: rel.dx, dy: rel.dy });
+    }
+    if (scr && (scr.dx !== 0 || scr.dy !== 0)) {
+      this.send({ type: 'input', kind: 'mouse_scroll', dx: scr.dx, dy: scr.dy });
+    }
+    this.lastMoveSentMs = performance.now();
+  }
+
+  private scheduleCoalesceFlush(): void {
+    if (this.coalesceTimer !== null) return;
+    const elapsed = performance.now() - this.lastMoveSentMs;
+    const delay = Math.max(1, 8 - elapsed);
+    this.coalesceTimer = window.setTimeout(() => {
+      this.coalesceTimer = null;
+      if (!this.enabled || this.disposed) return;
+      this.flushCoalescedMoves(true);
+    }, delay);
   }
 
   private emitInput(event: InputEventMsg): void {
     if (!this.enabled || this.disposed) return;
+    const now = performance.now();
+
+    if (event.kind === 'mouse_move_abs') {
+      if (now - this.lastMoveSentMs >= 8 && this.coalesceTimer === null) {
+        this.lastMoveSentMs = now;
+        this.pendingAbsMove = null;
+        this.send({ type: 'input', ...event });
+      } else {
+        this.pendingAbsMove = { x: event.x, y: event.y, display_id: event.display_id };
+        this.scheduleCoalesceFlush();
+      }
+      return;
+    }
+
+    if (event.kind === 'mouse_move_rel') {
+      if (now - this.lastMoveSentMs >= 8 && this.coalesceTimer === null) {
+        this.lastMoveSentMs = now;
+        this.send({ type: 'input', ...event });
+      } else {
+        if (this.pendingRelMove) {
+          this.pendingRelMove.dx += event.dx;
+          this.pendingRelMove.dy += event.dy;
+        } else {
+          this.pendingRelMove = { dx: event.dx, dy: event.dy };
+        }
+        this.scheduleCoalesceFlush();
+      }
+      return;
+    }
+
+    if (event.kind === 'mouse_scroll') {
+      if (now - this.lastMoveSentMs >= 8 && this.coalesceTimer === null) {
+        this.lastMoveSentMs = now;
+        this.send({ type: 'input', ...event });
+      } else {
+        if (this.pendingScroll) {
+          this.pendingScroll.dx += event.dx;
+          this.pendingScroll.dy += event.dy;
+        } else {
+          this.pendingScroll = { dx: event.dx, dy: event.dy };
+        }
+        this.scheduleCoalesceFlush();
+      }
+      return;
+    }
+
+    if (event.kind === 'mouse_button') {
+      // Atomic motion barrier: fold pending abs move directly into the click packet when present.
+      const hasExplicitPos = typeof event.x === 'number' && typeof event.y === 'number';
+      const pending = this.pendingAbsMove;
+      this.flushCoalescedMoves(false);
+      if (!hasExplicitPos && pending) {
+        this.send({
+          type: 'input',
+          ...event,
+          x: pending.x,
+          y: pending.y,
+          display_id: pending.display_id ?? this.displayId,
+        });
+      } else {
+        this.send({ type: 'input', ...event });
+      }
+      return;
+    }
+
+    // Discrete key/text/ime events flush any pending pointer state first.
+    this.flushCoalescedMoves(true);
     this.send({ type: 'input', ...event });
   }
 
   private normalizedCoords(clientX: number, clientY: number): { x: number; y: number } | null {
-    const target = this.mediaEl() || this.stageEl;
-    const rect = target.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
+    const rect = this.renderedMediaRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
     const x = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     const y = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
     return { x, y };
@@ -186,23 +383,32 @@ export class InputController {
       if (this.mode === 'mouse' && document.pointerLockElement !== this.stageEl) {
         this.stageEl.requestPointerLock?.();
       }
-      const pos = this.normalizedCoords(e.clientX, e.clientY);
-      if (pos && document.pointerLockElement !== this.stageEl) {
-        this.emitInput({
-          kind: 'mouse_move_abs',
-          x: pos.x,
-          y: pos.y,
-          display_id: this.displayId,
-        });
-      }
       const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
-      this.emitInput({ kind: 'mouse_button', button, down: true });
+      const pos =
+        document.pointerLockElement !== this.stageEl
+          ? this.normalizedCoords(e.clientX, e.clientY)
+          : null;
+      this.emitInput({
+        kind: 'mouse_button',
+        button,
+        down: true,
+        ...(pos ? { x: pos.x, y: pos.y, display_id: this.displayId } : {}),
+      });
     });
 
     this.stageEl.addEventListener('mouseup', (e) => {
       if (!this.enabled) return;
       const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
-      this.emitInput({ kind: 'mouse_button', button, down: false });
+      const pos =
+        document.pointerLockElement !== this.stageEl
+          ? this.normalizedCoords(e.clientX, e.clientY)
+          : null;
+      this.emitInput({
+        kind: 'mouse_button',
+        button,
+        down: false,
+        ...(pos ? { x: pos.x, y: pos.y, display_id: this.displayId } : {}),
+      });
     });
 
     this.stageEl.addEventListener(
@@ -351,7 +557,14 @@ export class InputController {
 
       if (this.draggingLeft && this.activeTouches.size === 0) {
         this.draggingLeft = false;
-        this.emitInput({ kind: 'mouse_button', button: 'left', down: false });
+        this.emitInput({
+          kind: 'mouse_button',
+          button: 'left',
+          down: false,
+          ...(this.mode === 'trackpad'
+            ? { x: this.cursorX, y: this.cursorY, display_id: this.displayId }
+            : {}),
+        });
         return;
       }
 
@@ -360,14 +573,22 @@ export class InputController {
       const elapsed = performance.now() - this.touchStartTime;
       if (this.twoFingerTap && this.activeTouches.size === 0 && elapsed < 350) {
         this.twoFingerTap = false;
-        this.emitInput({ kind: 'mouse_button', button: 'right', down: true });
-        this.emitInput({ kind: 'mouse_button', button: 'right', down: false });
+        const pos =
+          this.mode === 'trackpad'
+            ? { x: this.cursorX, y: this.cursorY, display_id: this.displayId }
+            : {};
+        this.emitInput({ kind: 'mouse_button', button: 'right', down: true, ...pos });
+        this.emitInput({ kind: 'mouse_button', button: 'right', down: false, ...pos });
         return;
       }
 
       if (!this.touchMoved && this.activeTouches.size === 0 && elapsed < 260) {
-        this.emitInput({ kind: 'mouse_button', button: 'left', down: true });
-        this.emitInput({ kind: 'mouse_button', button: 'left', down: false });
+        const pos =
+          this.mode === 'trackpad'
+            ? { x: this.cursorX, y: this.cursorY, display_id: this.displayId }
+            : {};
+        this.emitInput({ kind: 'mouse_button', button: 'left', down: true, ...pos });
+        this.emitInput({ kind: 'mouse_button', button: 'left', down: false, ...pos });
       }
     };
 
@@ -384,6 +605,7 @@ export class InputController {
 
   handleKeyEvent(e: KeyboardEvent, down: boolean): void {
     if (this.disposed || !this.enabled) return;
+    if (e.isComposing || e.key === 'Process' || e.key === 'Unidentified') return;
     if (
       e.key === 'HangulMode' ||
       e.code === 'HangulMode' ||
@@ -452,6 +674,10 @@ export class InputController {
   dispose(): void {
     this.disposed = true;
     this.clearLongPress();
+    this.clearCoalesceTimer();
+    this.pendingAbsMove = null;
+    this.pendingRelMove = null;
+    this.pendingScroll = null;
     window.removeEventListener('blur', this.onWindowBlur);
     this.releaseAllHeldKeys();
   }

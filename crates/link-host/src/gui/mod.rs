@@ -152,6 +152,7 @@ pub(crate) struct RunningHost {
 
 impl RunningHost {
     fn stop(&mut self) {
+        self.state.remote.shutdown_all_sessions();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -638,8 +639,7 @@ impl LinkAnythingApp {
             let handle = axum_server::Handle::new();
             tls_handle = Some(handle.clone());
             self.rt.spawn(async move {
-                let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls_cfg)
-                    .acceptor(axum_server::accept::NoDelayAcceptor::new());
+                let acceptor = crate::tls::build_tls_acceptor(tls_cfg);
                 if let Err(e) = axum_server::bind(addr)
                     .acceptor(acceptor)
                     .handle(handle)

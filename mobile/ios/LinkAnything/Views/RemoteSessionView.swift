@@ -11,6 +11,7 @@ struct RemoteSessionView: View {
 
     @StateObject private var controller = WebSessionController()
     @State private var isImmersive = false
+    @State private var pillDimmed = false
     @State private var shareFileItem: DownloadedFileItem?
 
     var body: some View {
@@ -66,10 +67,14 @@ struct RemoteSessionView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             isImmersive = startImmersive
+            schedulePillDim()
             configureAudioSession()
             if keepScreenAwake {
                 UIApplication.shared.isIdleTimerDisabled = true
             }
+        }
+        .onChange(of: isImmersive) { _ in
+            schedulePillDim()
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -184,38 +189,51 @@ struct RemoteSessionView: View {
     }
 
     private var immersiveRestorePill: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Button {
+                pillDimmed = false
                 withAnimation(.easeInOut(duration: 0.2)) {
                     isImmersive = false
                 }
             } label: {
                 Image(systemName: "arrow.down.right.and.arrow.up.left")
-                    .font(.caption.weight(.semibold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white)
-                    .padding(8)
+                    .padding(6)
             }
             .accessibilityLabel("Show Toolbar")
 
             Divider()
-                .frame(height: 14)
+                .frame(height: 12)
                 .overlay(Color.white.opacity(0.25))
 
             Button {
                 onExit()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption.weight(.semibold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white)
-                    .padding(8)
+                    .padding(6)
             }
             .accessibilityLabel("Disconnect")
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 5)
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
-        .padding(.leading, 12)
-        .padding(.top, 10)
+        .opacity(pillDimmed ? 0.35 : 0.92)
+        .animation(.easeInOut(duration: 0.25), value: pillDimmed)
+        .padding(.leading, 10)
+        .padding(.top, 6)
+    }
+
+    private func schedulePillDim() {
+        pillDimmed = false
+        guard isImmersive else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+            if isImmersive {
+                pillDimmed = true
+            }
+        }
     }
 
     private func loadErrorOverlay(message: String) -> some View {

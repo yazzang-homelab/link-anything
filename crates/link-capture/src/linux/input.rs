@@ -7,7 +7,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use link_protocol::{DisplayInfo, InputEvent, MouseBtn};
 
@@ -31,12 +32,18 @@ const ABS_Y: u16 = 0x01;
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
+const BTN_TOUCH: u16 = 0x14a;
+const KEY_LEFTSHIFT: u16 = 42;
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_V: u16 = 47;
 const KEY_HANGEUL: u16 = 122;
 
 const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564;
 const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565;
 const UI_SET_RELBIT: libc::c_ulong = 0x4004_5566;
 const UI_SET_ABSBIT: libc::c_ulong = 0x4004_5567;
+const UI_SET_PROPBIT: libc::c_ulong = 0x4004_556e;
+const INPUT_PROP_DIRECT: libc::c_int = 0x01;
 const UI_DEV_CREATE: libc::c_ulong = 0x5501;
 const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
 const UI_DEV_SETUP: libc::c_ulong = 0x405c_5503;
@@ -83,116 +90,211 @@ struct UinputAbsSetup {
     absinfo: InputAbsinfo,
 }
 
-/// Virtual keyboard + pointer created via `/dev/uinput`.
+/// Virtual keyboard/relative-mouse + dedicated `INPUT_PROP_DIRECT` absolute pointer via `/dev/uinput`.
+/// Splitting absolute and relative pointer capabilities onto separate uinput devices ensures Wayland
+/// `libinput` maps absolute coordinates 1:1 across the desktop while preserving native mouse/keyboard.
 pub struct UInputInjector {
-    file: File,
+    abs_dev: File,
+    kbd_rel_dev: File,
     displays: Vec<DisplayInfo>,
+    last_pointer_abs: bool,
+}
+
+fn open_uinput_file() -> Result<File, CaptureError> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/uinput")
+        .map_err(|e| CaptureError::PermissionDenied(format!("/dev/uinput: {e}")))
+}
+
+unsafe fn ioctl_checked(
+    fd: libc::c_int,
+    req: libc::c_ulong,
+    val: libc::c_int,
+) -> Result<(), CaptureError> {
+    if libc::ioctl(fd, req, val) < 0 {
+        Err(CaptureError::Io(std::io::Error::last_os_error()))
+    } else {
+        Ok(())
+    }
+}
+
+fn create_uinput_abs_tablet() -> Result<File, CaptureError> {
+    let file = open_uinput_file()?;
+    let fd = file.as_raw_fd();
+    unsafe {
+        ioctl_checked(fd, UI_SET_EVBIT, EV_KEY as i32)?;
+        ioctl_checked(fd, UI_SET_EVBIT, EV_ABS as i32)?;
+        let _ = libc::ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
+
+        for abs in [ABS_X, ABS_Y] {
+            ioctl_checked(fd, UI_SET_ABSBIT, abs as i32)?;
+            let setup = UinputAbsSetup {
+                code: abs,
+                _pad: 0,
+                absinfo: InputAbsinfo {
+                    value: 0,
+                    minimum: 0,
+                    maximum: 65535,
+                    fuzz: 0,
+                    flat: 0,
+                    resolution: 0,
+                },
+            };
+            if libc::ioctl(fd, UI_ABS_SETUP, &setup) < 0 {
+                return Err(CaptureError::Io(std::io::Error::last_os_error()));
+            }
+        }
+        for btn in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_TOUCH] {
+            ioctl_checked(fd, UI_SET_KEYBIT, btn as i32)?;
+        }
+
+        let mut name = [0u8; 80];
+        let label = b"link-anything virtual tablet";
+        name[..label.len()].copy_from_slice(label);
+        let setup = UinputSetup {
+            id: InputId {
+                bustype: 0x03, // BUS_USB
+                vendor: 0x1209,
+                product: 0x4C41,
+                version: 1,
+            },
+            name,
+            ff_effects_max: 0,
+        };
+        if libc::ioctl(fd, UI_DEV_SETUP, &setup) < 0 {
+            return Err(CaptureError::Io(std::io::Error::last_os_error()));
+        }
+        if libc::ioctl(fd, UI_DEV_CREATE) < 0 {
+            return Err(CaptureError::Io(std::io::Error::last_os_error()));
+        }
+    }
+    Ok(file)
+}
+
+fn create_uinput_kbd_rel() -> Result<File, CaptureError> {
+    let file = open_uinput_file()?;
+    let fd = file.as_raw_fd();
+    unsafe {
+        ioctl_checked(fd, UI_SET_EVBIT, EV_KEY as i32)?;
+        ioctl_checked(fd, UI_SET_EVBIT, EV_REL as i32)?;
+
+        for rel in [REL_X, REL_Y, REL_WHEEL, REL_HWHEEL] {
+            ioctl_checked(fd, UI_SET_RELBIT, rel as i32)?;
+        }
+        for btn in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+            ioctl_checked(fd, UI_SET_KEYBIT, btn as i32)?;
+        }
+        for kc in 1u16..=248u16 {
+            let _ = libc::ioctl(fd, UI_SET_KEYBIT, kc as libc::c_int);
+        }
+
+        let mut name = [0u8; 80];
+        let label = b"link-anything virtual kbd-mouse";
+        name[..label.len()].copy_from_slice(label);
+        let setup = UinputSetup {
+            id: InputId {
+                bustype: 0x03, // BUS_USB
+                vendor: 0x1209,
+                product: 0x4C42,
+                version: 1,
+            },
+            name,
+            ff_effects_max: 0,
+        };
+        if libc::ioctl(fd, UI_DEV_SETUP, &setup) < 0 {
+            return Err(CaptureError::Io(std::io::Error::last_os_error()));
+        }
+        if libc::ioctl(fd, UI_DEV_CREATE) < 0 {
+            return Err(CaptureError::Io(std::io::Error::last_os_error()));
+        }
+    }
+    Ok(file)
+}
+
+fn emit_to_file(file: &mut File, type_: u16, code: u16, value: i32) -> Result<(), CaptureError> {
+    let ev = InputEventC {
+        tv_sec: 0,
+        tv_usec: 0,
+        type_,
+        code,
+        value,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&ev as *const InputEventC).cast::<u8>(),
+            std::mem::size_of::<InputEventC>(),
+        )
+    };
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+fn syn_file(file: &mut File) -> Result<(), CaptureError> {
+    emit_to_file(file, EV_SYN, SYN_REPORT, 0)
 }
 
 impl UInputInjector {
     pub fn open() -> Result<Self, CaptureError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/uinput")
-            .map_err(|e| CaptureError::PermissionDenied(format!("/dev/uinput: {e}")))?;
-
-        let fd = file.as_raw_fd();
-        unsafe {
-            let ioctl_ok = |req: libc::c_ulong, val: libc::c_int| -> Result<(), CaptureError> {
-                if libc::ioctl(fd, req, val) < 0 {
-                    Err(CaptureError::Io(std::io::Error::last_os_error()))
-                } else {
-                    Ok(())
-                }
-            };
-
-            ioctl_ok(UI_SET_EVBIT, EV_KEY as i32)?;
-            ioctl_ok(UI_SET_EVBIT, EV_REL as i32)?;
-            ioctl_ok(UI_SET_EVBIT, EV_ABS as i32)?;
-
-            for rel in [REL_X, REL_Y, REL_WHEEL, REL_HWHEEL] {
-                ioctl_ok(UI_SET_RELBIT, rel as i32)?;
-            }
-            for abs in [ABS_X, ABS_Y] {
-                ioctl_ok(UI_SET_ABSBIT, abs as i32)?;
-                let setup = UinputAbsSetup {
-                    code: abs,
-                    _pad: 0,
-                    absinfo: InputAbsinfo {
-                        value: 0,
-                        minimum: 0,
-                        maximum: 65535,
-                        fuzz: 0,
-                        flat: 0,
-                        resolution: 0,
-                    },
-                };
-                if libc::ioctl(fd, UI_ABS_SETUP, &setup) < 0 {
-                    return Err(CaptureError::Io(std::io::Error::last_os_error()));
-                }
-            }
-            for btn in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
-                ioctl_ok(UI_SET_KEYBIT, btn as i32)?;
-            }
-            for kc in 1u16..=248u16 {
-                let _ = libc::ioctl(fd, UI_SET_KEYBIT, kc as libc::c_int);
-            }
-
-            let mut name = [0u8; 80];
-            let label = b"link-anything virtual input";
-            name[..label.len()].copy_from_slice(label);
-            let setup = UinputSetup {
-                id: InputId {
-                    bustype: 0x03, // BUS_USB
-                    vendor: 0x1209,
-                    product: 0x4C41,
-                    version: 1,
-                },
-                name,
-                ff_effects_max: 0,
-            };
-            if libc::ioctl(fd, UI_DEV_SETUP, &setup) < 0 {
-                return Err(CaptureError::Io(std::io::Error::last_os_error()));
-            }
-            if libc::ioctl(fd, UI_DEV_CREATE) < 0 {
-                return Err(CaptureError::Io(std::io::Error::last_os_error()));
-            }
-        }
-
+        let abs_dev = create_uinput_abs_tablet()?;
+        let kbd_rel_dev = create_uinput_kbd_rel()?;
+        tracing::info!("Linux uinput virtual tablet + keyboard/mouse active");
         Ok(Self {
-            file,
+            abs_dev,
+            kbd_rel_dev,
             displays: Vec::new(),
+            last_pointer_abs: true,
         })
     }
 
-    fn emit(&mut self, type_: u16, code: u16, value: i32) -> Result<(), CaptureError> {
-        let ev = InputEventC {
-            tv_sec: 0,
-            tv_usec: 0,
-            type_,
-            code,
-            value,
-        };
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                (&ev as *const InputEventC).cast::<u8>(),
-                std::mem::size_of::<InputEventC>(),
-            )
-        };
-        self.file.write_all(bytes)?;
+    fn tap_key(&mut self, kc: u16, shift: bool) -> Result<(), CaptureError> {
+        if shift {
+            emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_LEFTSHIFT, 1)?;
+            syn_file(&mut self.kbd_rel_dev)?;
+        }
+        emit_to_file(&mut self.kbd_rel_dev, EV_KEY, kc, 1)?;
+        syn_file(&mut self.kbd_rel_dev)?;
+        emit_to_file(&mut self.kbd_rel_dev, EV_KEY, kc, 0)?;
+        syn_file(&mut self.kbd_rel_dev)?;
+        if shift {
+            emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_LEFTSHIFT, 0)?;
+            syn_file(&mut self.kbd_rel_dev)?;
+        }
         Ok(())
     }
 
-    fn syn(&mut self) -> Result<(), CaptureError> {
-        self.emit(EV_SYN, SYN_REPORT, 0)
+    fn paste_unicode_via_wayland_clipboard(&mut self, text: &str) -> Result<(), CaptureError> {
+        if command_exists("wl-copy") {
+            if let Ok(mut child) = Command::new("wl-copy")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_LEFTCTRL, 1)?;
+                syn_file(&mut self.kbd_rel_dev)?;
+                emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_V, 1)?;
+                syn_file(&mut self.kbd_rel_dev)?;
+                emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_V, 0)?;
+                syn_file(&mut self.kbd_rel_dev)?;
+                emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_LEFTCTRL, 0)?;
+                syn_file(&mut self.kbd_rel_dev)?;
+            }
+        }
+        Ok(())
     }
 }
 
 impl Drop for UInputInjector {
     fn drop(&mut self) {
         unsafe {
-            let _ = libc::ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY);
+            let _ = libc::ioctl(self.abs_dev.as_raw_fd(), UI_DEV_DESTROY);
+            let _ = libc::ioctl(self.kbd_rel_dev.as_raw_fd(), UI_DEV_DESTROY);
         }
     }
 }
@@ -207,22 +309,24 @@ impl InputInjector for UInputInjector {
     fn inject(&mut self, event: &InputEvent) -> Result<(), CaptureError> {
         match event {
             InputEvent::MouseMoveAbs { x, y, display_id } => {
+                self.last_pointer_abs = true;
                 let (ax, ay) =
                     map_normalized_to_u16_virtual(&self.displays, display_id.as_deref(), *x, *y);
-                self.emit(EV_ABS, ABS_X, ax)?;
-                self.emit(EV_ABS, ABS_Y, ay)?;
-                self.syn()?;
+                emit_to_file(&mut self.abs_dev, EV_ABS, ABS_X, ax)?;
+                emit_to_file(&mut self.abs_dev, EV_ABS, ABS_Y, ay)?;
+                syn_file(&mut self.abs_dev)?;
             }
             InputEvent::MouseMoveRel { dx, dy } => {
+                self.last_pointer_abs = false;
                 let rx = dx.round() as i32;
                 let ry = dy.round() as i32;
                 if rx != 0 {
-                    self.emit(EV_REL, REL_X, rx)?;
+                    emit_to_file(&mut self.kbd_rel_dev, EV_REL, REL_X, rx)?;
                 }
                 if ry != 0 {
-                    self.emit(EV_REL, REL_Y, ry)?;
+                    emit_to_file(&mut self.kbd_rel_dev, EV_REL, REL_Y, ry)?;
                 }
-                self.syn()?;
+                syn_file(&mut self.kbd_rel_dev)?;
             }
             InputEvent::MouseButton { button, down } => {
                 let btn = match button {
@@ -230,33 +334,59 @@ impl InputInjector for UInputInjector {
                     MouseBtn::Right => BTN_RIGHT,
                     MouseBtn::Middle => BTN_MIDDLE,
                 };
-                self.emit(EV_KEY, btn, i32::from(*down))?;
-                self.syn()?;
+                let dev = if self.last_pointer_abs {
+                    &mut self.abs_dev
+                } else {
+                    &mut self.kbd_rel_dev
+                };
+                emit_to_file(dev, EV_KEY, btn, i32::from(*down))?;
+                syn_file(dev)?;
             }
             InputEvent::MouseScroll { dx, dy } => {
-                let vy = (-dy / 40.0).round() as i32;
-                let vx = (dx / 40.0).round() as i32;
+                let mut vy = (-dy / 40.0).round() as i32;
+                let mut vx = (dx / 40.0).round() as i32;
+                if vy == 0 && dy.abs() >= 4.0 {
+                    vy = if *dy > 0.0 { -1 } else { 1 };
+                }
+                if vx == 0 && dx.abs() >= 4.0 {
+                    vx = if *dx > 0.0 { 1 } else { -1 };
+                }
                 if vy != 0 {
-                    self.emit(EV_REL, REL_WHEEL, vy)?;
+                    emit_to_file(&mut self.kbd_rel_dev, EV_REL, REL_WHEEL, vy)?;
                 }
                 if vx != 0 {
-                    self.emit(EV_REL, REL_HWHEEL, vx)?;
+                    emit_to_file(&mut self.kbd_rel_dev, EV_REL, REL_HWHEEL, vx)?;
                 }
-                self.syn()?;
+                if vy != 0 || vx != 0 {
+                    syn_file(&mut self.kbd_rel_dev)?;
+                }
             }
             InputEvent::Key { code, down, .. } => {
                 if let Some(kc) = web_code_to_evdev(code) {
-                    self.emit(EV_KEY, kc, i32::from(*down))?;
-                    self.syn()?;
+                    emit_to_file(&mut self.kbd_rel_dev, EV_KEY, kc, i32::from(*down))?;
+                    syn_file(&mut self.kbd_rel_dev)?;
                 }
             }
             InputEvent::ImeToggle => {
-                self.emit(EV_KEY, KEY_HANGEUL, 1)?;
-                self.syn()?;
-                self.emit(EV_KEY, KEY_HANGEUL, 0)?;
-                self.syn()?;
+                emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_HANGEUL, 1)?;
+                syn_file(&mut self.kbd_rel_dev)?;
+                emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_HANGEUL, 0)?;
+                syn_file(&mut self.kbd_rel_dev)?;
             }
-            InputEvent::Text { .. } => {}
+            InputEvent::Text { text } => {
+                if text.is_empty() {
+                    return Ok(());
+                }
+                let mapped: Option<Vec<(u16, bool)>> =
+                    text.chars().map(ascii_char_to_evdev).collect();
+                if let Some(keys) = mapped {
+                    for (kc, shift) in keys {
+                        self.tap_key(kc, shift)?;
+                    }
+                } else {
+                    self.paste_unicode_via_wayland_clipboard(text)?;
+                }
+            }
         }
         Ok(())
     }
@@ -264,6 +394,89 @@ impl InputInjector for UInputInjector {
     fn backend_name(&self) -> &'static str {
         "uinput"
     }
+}
+
+/// Maps printable US ASCII characters (plus newline/tab) to `(evdev_keycode, needs_shift)`.
+pub(crate) fn ascii_char_to_evdev(ch: char) -> Option<(u16, bool)> {
+    let pair = match ch {
+        'a' => (30, false),
+        'b' => (48, false),
+        'c' => (46, false),
+        'd' => (32, false),
+        'e' => (18, false),
+        'f' => (33, false),
+        'g' => (34, false),
+        'h' => (35, false),
+        'i' => (23, false),
+        'j' => (36, false),
+        'k' => (37, false),
+        'l' => (38, false),
+        'm' => (50, false),
+        'n' => (49, false),
+        'o' => (24, false),
+        'p' => (25, false),
+        'q' => (16, false),
+        'r' => (19, false),
+        's' => (31, false),
+        't' => (20, false),
+        'u' => (22, false),
+        'v' => (47, false),
+        'w' => (17, false),
+        'x' => (45, false),
+        'y' => (21, false),
+        'z' => (44, false),
+        'A'..='Z' => {
+            let (kc, _) = ascii_char_to_evdev(ch.to_ascii_lowercase())?;
+            (kc, true)
+        }
+        '1' => (2, false),
+        '2' => (3, false),
+        '3' => (4, false),
+        '4' => (5, false),
+        '5' => (6, false),
+        '6' => (7, false),
+        '7' => (8, false),
+        '8' => (9, false),
+        '9' => (10, false),
+        '0' => (11, false),
+        '!' => (2, true),
+        '@' => (3, true),
+        '#' => (4, true),
+        '$' => (5, true),
+        '%' => (6, true),
+        '^' => (7, true),
+        '&' => (8, true),
+        '*' => (9, true),
+        '(' => (10, true),
+        ')' => (11, true),
+        '-' => (12, false),
+        '_' => (12, true),
+        '=' => (13, false),
+        '+' => (13, true),
+        '\t' => (15, false),
+        '[' => (26, false),
+        '{' => (26, true),
+        ']' => (27, false),
+        '}' => (27, true),
+        '\n' | '\r' => (28, false),
+        ';' => (39, false),
+        ':' => (39, true),
+        '\'' => (40, false),
+        '"' => (40, true),
+        '`' => (41, false),
+        '~' => (41, true),
+        '\\' => (43, false),
+        '|' => (43, true),
+        ',' => (51, false),
+        '<' => (51, true),
+        '.' => (52, false),
+        '>' => (52, true),
+        '/' => (53, false),
+        '?' => (53, true),
+        ' ' => (57, false),
+        _ => return None,
+    };
+    Some(pair)
 }
 
 impl InputInjector for X11InputInjector {
@@ -553,7 +766,7 @@ pub fn web_key_to_x11_keysym(code: &str, key: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{web_code_to_evdev, web_key_to_x11_keysym};
+    use super::{ascii_char_to_evdev, web_code_to_evdev, web_key_to_x11_keysym};
 
     #[test]
     fn x11_keysym_resolves_binary_control_wire_key_codes() {
@@ -575,5 +788,18 @@ mod tests {
         assert_eq!(web_code_to_evdev("ControlLeft"), Some(29));
         assert_eq!(web_code_to_evdev("KeyC"), Some(46));
         assert_eq!(web_code_to_evdev("KeyV"), Some(47));
+    }
+
+    #[test]
+    fn ascii_char_to_evdev_maps_printable_and_rejects_unicode() {
+        assert_eq!(ascii_char_to_evdev('a'), Some((30, false)));
+        assert_eq!(ascii_char_to_evdev('A'), Some((30, true)));
+        assert_eq!(ascii_char_to_evdev('0'), Some((11, false)));
+        assert_eq!(ascii_char_to_evdev('!'), Some((2, true)));
+        assert_eq!(ascii_char_to_evdev('.'), Some((52, false)));
+        assert_eq!(ascii_char_to_evdev('\n'), Some((28, false)));
+        assert_eq!(ascii_char_to_evdev('\t'), Some((15, false)));
+        assert_eq!(ascii_char_to_evdev(' '), Some((57, false)));
+        assert_eq!(ascii_char_to_evdev('한'), None);
     }
 }

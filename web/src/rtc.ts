@@ -20,6 +20,9 @@ export interface StreamStats {
   width: number;
   height: number;
   rtt_ms?: number | null;
+  input_rtt_ms?: number | null;
+  host_exec_ms?: number | null;
+  decode_ms?: number | null;
   dropped_frames: number;
   codec?: string | null;
   encoder_backend?: string | null;
@@ -76,6 +79,7 @@ export class RemoteStreamClient {
   private controlWs: WebSocket | null = null;
   private controlSeq = 1;
   private controlStartMs = performance.now();
+  private readonly te = new TextEncoder();
   private audioWs: WebSocket | null = null;
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
@@ -89,8 +93,12 @@ export class RemoteStreamClient {
   private rttTimer: number | null = null;
   private rtcVideoWatchdog: number | null = null;
   private lastRttMs: number | undefined;
+  private lastInputRttMs: number | undefined;
+  private lastHostExecMs: number | undefined;
+  private lastDecodeMs: number | undefined;
   private initialDisplayId: string | undefined;
   private webCodecsSupported = false;
+  private canvasCtx: CanvasRenderingContext2D | null = null;
 
   // WebCodecs (0x03) state
   private videoDecoder: VideoDecoder | null = null;
@@ -101,11 +109,13 @@ export class RemoteStreamClient {
   private lastH264Seq: number | null = null;
   private lastKeyframeReqMs = 0;
   private h264FallbackTriggered = false;
+  private lastH264FeedMs = 0;
 
-  // Dirty-tile (0x04) state
+  // Dirty-tile (0x04) state — direct zero-blit bounded compositor
   private lastTileSeq: number | null = null;
-  private tileCanvas: HTMLCanvasElement | null = null;
   private tileQueue: Promise<void> = Promise.resolve();
+  private tileEpoch = 0;
+  private pendingTileFrames = 0;
 
   // MJPEG (0x01) busy guard to avoid decoding stale backlogged frames
   private mjpegDecoding = false;
@@ -147,13 +157,16 @@ export class RemoteStreamClient {
       return;
     }
 
-    if (mode === 'web-rtc' || mode === 'auto') {
+    if (mode === 'auto') {
+      // Direct WSS in Auto mode eliminates 1.5s ICE gathering and Safari/WKWebView's
+      // 80-250ms WebRTC <video> jitter buffer while letting the host pick optimal ws-h264 or ws-tile.
+      this.connectWs('auto', gen);
+      return;
+    }
+
+    if (mode === 'web-rtc') {
       if (typeof RTCPeerConnection === 'undefined') {
-        if (mode === 'auto') {
-          this.connectWs(this.webCodecsSupported ? 'ws-h264' : 'ws-tile', gen);
-        } else {
-          this.callbacks.onState('disconnected', 'WebRTC unsupported');
-        }
+        this.callbacks.onState('disconnected', 'WebRTC unsupported');
         return;
       }
 
@@ -161,12 +174,7 @@ export class RemoteStreamClient {
         await this.connectWebRtc(gen);
       } catch (err) {
         if (this.closed || gen !== this.connGen) return;
-        if (mode === 'auto') {
-          const fallbackMode: TransportMode = this.webCodecsSupported ? 'ws-h264' : 'ws-tile';
-          this.connectWs(fallbackMode, gen);
-        } else {
-          this.callbacks.onState('disconnected', String(err));
-        }
+        this.callbacks.onState('disconnected', String(err));
       }
     }
   }
@@ -304,16 +312,18 @@ export class RemoteStreamClient {
     this.canvasEl.style.display = 'block';
 
     const modeLabel =
-      gatedMode === 'ws-h264'
-        ? 'WS H.264'
-        : gatedMode === 'ws-tile'
-          ? 'WS Tile'
-          : 'WS MJPEG';
+      gatedMode === 'auto'
+        ? 'WS Auto'
+        : gatedMode === 'ws-h264'
+          ? 'WS H.264'
+          : gatedMode === 'ws-tile'
+            ? 'WS Tile'
+            : 'WS MJPEG';
 
     ws.onopen = () => {
       if (this.closed || gen !== this.connGen) return;
       this.callbacks.onState(
-        gatedMode === 'ws-h264' ? 'connected' : 'fallback',
+        gatedMode === 'ws-mjpeg' ? 'fallback' : 'connected',
         modeLabel,
       );
       this.sendHello(ws, gatedMode, false);
@@ -372,13 +382,24 @@ export class RemoteStreamClient {
       const msg = JSON.parse(raw);
       switch (msg.type) {
         case 'stats': {
+          const transportStr = String(msg.transport || '');
+          if (
+            transportStr === 'ws-h264' ||
+            transportStr === 'ws-tile' ||
+            transportStr === 'ws-mjpeg'
+          ) {
+            this.activeWsMode = transportStr;
+          }
           const stats: StreamStats = {
-            transport: String(msg.transport || ''),
+            transport: transportStr,
             fps: Number(msg.fps || 0),
             bitrate_kbps: Number(msg.bitrate_kbps || 0),
             width: Number(msg.width || 0),
             height: Number(msg.height || 0),
-            rtt_ms: msg.rtt_ms ?? this.lastRttMs,
+            rtt_ms: msg.rtt_ms ?? this.lastInputRttMs ?? this.lastRttMs,
+            input_rtt_ms: this.lastInputRttMs ?? null,
+            host_exec_ms: this.lastHostExecMs ?? null,
+            decode_ms: this.lastDecodeMs ?? null,
             dropped_frames: Number(msg.dropped_frames || 0),
             codec: msg.codec ?? null,
             encoder_backend: msg.encoder_backend ?? null,
@@ -402,7 +423,7 @@ export class RemoteStreamClient {
           break;
         case 'session_state': {
           const sid = String(msg.session_id || '');
-          if (sid && !this.pc && !this.controlWs && !this.closed) {
+          if (sid && !this.controlWs && !this.closed) {
             this.connectControlWs(sid);
           }
           this.callbacks.onSessionState?.({
@@ -461,9 +482,20 @@ export class RemoteStreamClient {
     }
   }
 
+  private getCanvasCtx(): CanvasRenderingContext2D | null {
+    if (!this.canvasCtx) {
+      this.canvasCtx = this.canvasEl.getContext('2d', {
+        alpha: false,
+        desynchronized: true,
+      } as CanvasRenderingContext2DSettings);
+    }
+    return this.canvasCtx;
+  }
+
   private handleMjpegFrame(buf: ArrayBuffer, gen: number): void {
     if (this.mjpegDecoding) return;
     this.mjpegDecoding = true;
+    const t0 = performance.now();
     const jpegSlice = new Uint8Array(buf, 13);
     const blob = new Blob([jpegSlice], { type: 'image/jpeg' });
     createImageBitmap(blob)
@@ -475,7 +507,8 @@ export class RemoteStreamClient {
             this.canvasEl.width = bmp.width;
             this.canvasEl.height = bmp.height;
           }
-          this.canvasEl.getContext('2d')?.drawImage(bmp, 0, 0);
+          this.getCanvasCtx()?.drawImage(bmp, 0, 0);
+          this.lastDecodeMs = Math.round((performance.now() - t0) * 10) / 10;
         } finally {
           bmp.close();
         }
@@ -552,6 +585,7 @@ export class RemoteStreamClient {
         timestamp: tsMs * 1000,
         data: annexB,
       });
+      this.lastH264FeedMs = performance.now();
       decoder.decode(chunk);
       this.lastH264Seq = seq;
     } catch {
@@ -573,8 +607,10 @@ export class RemoteStreamClient {
               this.canvasEl.width = frame.displayWidth;
               this.canvasEl.height = frame.displayHeight;
             }
-            const ctx = this.canvasEl.getContext('2d');
-            ctx?.drawImage(frame, 0, 0);
+            this.getCanvasCtx()?.drawImage(frame, 0, 0);
+            if (this.lastH264FeedMs > 0) {
+              this.lastDecodeMs = Math.round((performance.now() - this.lastH264FeedMs) * 10) / 10;
+            }
           } finally {
             frame.close();
           }
@@ -603,6 +639,7 @@ export class RemoteStreamClient {
         codec,
         codedWidth: width,
         codedHeight: height,
+        hardwareAcceleration: 'prefer-hardware',
         optimizeForLatency: true,
       });
     } catch {
@@ -674,31 +711,29 @@ export class RemoteStreamClient {
       offset += payloadLen;
     }
 
+    if (isFullReset) {
+      this.tileEpoch++;
+    } else if (this.pendingTileFrames > 4) {
+      this.lastTileSeq = null;
+      this.requestKeyframeThrottled();
+      return;
+    }
+
+    const frameEpoch = this.tileEpoch;
+    const t0 = performance.now();
+    this.pendingTileFrames++;
+
     this.tileQueue = this.tileQueue
       .then(async () => {
-        if (this.closed || gen !== this.connGen) return;
-
-        if (!this.tileCanvas) {
-          this.tileCanvas = document.createElement('canvas');
-        }
-        if (this.tileCanvas.width !== fbW || this.tileCanvas.height !== fbH) {
-          this.tileCanvas.width = fbW;
-          this.tileCanvas.height = fbH;
-        }
-        const offCtx = this.tileCanvas.getContext('2d');
-        if (!offCtx) return;
-
-        if (isFullReset && tiles.length === 0) {
-          offCtx.clearRect(0, 0, fbW, fbH);
-        }
+        if (this.closed || gen !== this.connGen || frameEpoch !== this.tileEpoch) return;
 
         const decodedBitmaps = await Promise.all(
           tiles.map(async (tile) => {
             if (tile.codec === 1 || tile.codec === 2) {
               const mime = tile.codec === 1 ? 'image/png' : 'image/jpeg';
-              const copy = new Uint8Array(tile.payload.byteLength);
-              copy.set(tile.payload);
-              const bmp = await createImageBitmap(new Blob([copy], { type: mime }));
+              const bmp = await createImageBitmap(
+                new Blob([tile.payload.slice()], { type: mime }),
+              );
               return bmp;
             }
             return null;
@@ -706,7 +741,19 @@ export class RemoteStreamClient {
         );
 
         try {
-          if (this.closed || gen !== this.connGen) return;
+          if (this.closed || gen !== this.connGen || frameEpoch !== this.tileEpoch) return;
+          this.showCanvas();
+          if (this.canvasEl.width !== fbW || this.canvasEl.height !== fbH) {
+            this.canvasEl.width = fbW;
+            this.canvasEl.height = fbH;
+          }
+          const ctx = this.getCanvasCtx();
+          if (!ctx) return;
+
+          if (isFullReset && tiles.length === 0) {
+            ctx.clearRect(0, 0, fbW, fbH);
+          }
+
           for (let i = 0; i < tiles.length; i++) {
             const tile = tiles[i];
             const bmp = decodedBitmaps[i];
@@ -716,19 +763,13 @@ export class RemoteStreamClient {
                 const rgba = new Uint8ClampedArray(expected);
                 rgba.set(tile.payload.subarray(0, expected));
                 const imgData = new ImageData(rgba, tile.w, tile.h);
-                offCtx.putImageData(imgData, tile.x, tile.y);
+                ctx.putImageData(imgData, tile.x, tile.y);
               }
             } else if (bmp) {
-              offCtx.drawImage(bmp, tile.x, tile.y);
+              ctx.drawImage(bmp, tile.x, tile.y);
             }
           }
-
-          this.showCanvas();
-          if (this.canvasEl.width !== fbW || this.canvasEl.height !== fbH) {
-            this.canvasEl.width = fbW;
-            this.canvasEl.height = fbH;
-          }
-          this.canvasEl.getContext('2d')?.drawImage(this.tileCanvas, 0, 0);
+          this.lastDecodeMs = Math.round((performance.now() - t0) * 10) / 10;
         } finally {
           for (const bmp of decodedBitmaps) {
             bmp?.close();
@@ -738,6 +779,9 @@ export class RemoteStreamClient {
       .catch(() => {
         this.lastTileSeq = null;
         this.requestKeyframeThrottled();
+      })
+      .finally(() => {
+        this.pendingTileFrames = Math.max(0, this.pendingTileFrames - 1);
       });
   }
 
@@ -752,7 +796,7 @@ export class RemoteStreamClient {
 
   private requestKeyframeThrottled(): void {
     const now = performance.now();
-    if (now - this.lastKeyframeReqMs < 400) return;
+    if (now - this.lastKeyframeReqMs < 150) return;
     this.lastKeyframeReqMs = now;
     this.sendControl({ type: 'request_keyframe' });
   }
@@ -843,11 +887,14 @@ export class RemoteStreamClient {
         const view = new DataView(ev.data);
         if (view.getUint8(0) === 0x06) {
           const sentTs = view.getUint32(6, false);
+          const hostExecUs = view.getUint32(10, false);
           const nowTs = Math.round(performance.now() - this.controlStartMs) >>> 0;
           const rtt = (nowTs - sentTs) >>> 0;
           if (rtt < 10000) {
             this.lastRttMs = rtt;
+            this.lastInputRttMs = rtt;
           }
+          this.lastHostExecMs = Math.round((hostExecUs / 1000) * 100) / 100;
         }
       }
     };
@@ -866,12 +913,13 @@ export class RemoteStreamClient {
   private encodeBinaryControlInput(msg: { type: string; [key: string]: unknown }): Uint8Array | null {
     if (msg.type !== 'input') return null;
     const ev = msg as { kind?: string; [k: string]: unknown };
-    const seq = (this.controlSeq++ >>> 0);
+    const seq = this.controlSeq++ >>> 0;
     const ts = Math.round(performance.now() - this.controlStartMs) >>> 0;
-    const te = new TextEncoder();
+    const te = this.te;
 
     if (ev.kind === 'mouse_move_abs') {
-      const disp = typeof ev.display_id === 'string' ? te.encode(ev.display_id).slice(0, 255) : new Uint8Array(0);
+      const disp =
+        typeof ev.display_id === 'string' ? te.encode(ev.display_id).slice(0, 255) : new Uint8Array(0);
       const buf = new ArrayBuffer(15 + disp.byteLength);
       const v = new DataView(buf);
       v.setUint8(0, 0x05);
@@ -882,6 +930,46 @@ export class RemoteStreamClient {
       v.setUint16(12, Math.round(Math.max(0, Math.min(1, Number(ev.y || 0))) * 65535), false);
       v.setUint8(14, disp.byteLength);
       new Uint8Array(buf, 15).set(disp);
+      return new Uint8Array(buf);
+    }
+    if (ev.kind === 'mouse_move_rel') {
+      const buf = new ArrayBuffer(18);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x05);
+      v.setUint8(1, 2);
+      v.setUint32(2, seq, false);
+      v.setUint32(6, ts, false);
+      v.setFloat32(10, Number(ev.dx || 0), false);
+      v.setFloat32(14, Number(ev.dy || 0), false);
+      return new Uint8Array(buf);
+    }
+    if (ev.kind === 'mouse_button') {
+      const btn = ev.button === 'right' ? 1 : ev.button === 'middle' ? 2 : 0;
+      const down = ev.down ? 1 : 0;
+      const hasPos = typeof ev.x === 'number' && typeof ev.y === 'number';
+      const disp =
+        typeof ev.display_id === 'string' ? te.encode(ev.display_id).slice(0, 255) : new Uint8Array(0);
+      const buf = new ArrayBuffer(18 + disp.byteLength);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x05);
+      v.setUint8(1, 3);
+      v.setUint32(2, seq, false);
+      v.setUint32(6, ts, false);
+      v.setUint8(10, btn);
+      v.setUint8(11, down);
+      v.setUint8(12, hasPos ? 1 : 0);
+      v.setUint16(
+        13,
+        hasPos ? Math.round(Math.max(0, Math.min(1, Number(ev.x))) * 65535) : 0,
+        false,
+      );
+      v.setUint16(
+        15,
+        hasPos ? Math.round(Math.max(0, Math.min(1, Number(ev.y))) * 65535) : 0,
+        false,
+      );
+      v.setUint8(17, disp.byteLength);
+      new Uint8Array(buf, 18).set(disp);
       return new Uint8Array(buf);
     }
     if (ev.kind === 'mouse_scroll') {
@@ -895,6 +983,32 @@ export class RemoteStreamClient {
       v.setFloat32(14, Number(ev.dy || 0), false);
       return new Uint8Array(buf);
     }
+    if (ev.kind === 'key') {
+      const codeStr = typeof ev.code === 'string' ? ev.code : '';
+      const codeBytes = te.encode(codeStr).slice(0, 255);
+      const mods = (ev.modifiers || {}) as {
+        ctrl?: boolean;
+        alt?: boolean;
+        shift?: boolean;
+        meta?: boolean;
+      };
+      let modBits = 0;
+      if (mods.ctrl) modBits |= 0x01;
+      if (mods.alt) modBits |= 0x02;
+      if (mods.shift) modBits |= 0x04;
+      if (mods.meta) modBits |= 0x08;
+      const buf = new ArrayBuffer(13 + codeBytes.byteLength);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x05);
+      v.setUint8(1, 5);
+      v.setUint32(2, seq, false);
+      v.setUint32(6, ts, false);
+      v.setUint8(10, ev.down ? 1 : 0);
+      v.setUint8(11, modBits);
+      v.setUint8(12, codeBytes.byteLength);
+      new Uint8Array(buf, 13).set(codeBytes);
+      return new Uint8Array(buf);
+    }
     if (ev.kind === 'ime_toggle') {
       const buf = new ArrayBuffer(10);
       const v = new DataView(buf);
@@ -904,14 +1018,22 @@ export class RemoteStreamClient {
       v.setUint32(6, ts, false);
       return new Uint8Array(buf);
     }
+    if (ev.kind === 'text') {
+      const textBytes = te.encode(typeof ev.text === 'string' ? ev.text : '').slice(0, 65535);
+      const buf = new ArrayBuffer(12 + textBytes.byteLength);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x05);
+      v.setUint8(1, 7);
+      v.setUint32(2, seq, false);
+      v.setUint32(6, ts, false);
+      v.setUint16(10, textBytes.byteLength, false);
+      new Uint8Array(buf, 12).set(textBytes);
+      return new Uint8Array(buf);
+    }
     return null;
   }
 
   sendControl = (msg: { type: string; [key: string]: unknown }): void => {
-    if (this.dc && this.dc.readyState === 'open') {
-      this.dc.send(JSON.stringify(msg));
-      return;
-    }
     if (this.controlWs && this.controlWs.readyState === WebSocket.OPEN && msg.type === 'input') {
       const bin = this.encodeBinaryControlInput(msg);
       if (bin) {
@@ -919,6 +1041,10 @@ export class RemoteStreamClient {
         return;
       }
       this.controlWs.send(JSON.stringify(msg));
+      return;
+    }
+    if (this.dc && this.dc.readyState === 'open') {
+      this.dc.send(JSON.stringify(msg));
       return;
     }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -977,6 +1103,8 @@ export class RemoteStreamClient {
     this.closeVideoDecoder();
     this.lastTileSeq = null;
     this.mjpegDecoding = false;
+    this.tileEpoch++;
+    this.pendingTileFrames = 0;
     this.tileQueue = Promise.resolve();
   }
 

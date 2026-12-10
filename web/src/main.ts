@@ -258,6 +258,7 @@ function renderShell() {
   };
 
   (document.getElementById('logout-btn') as HTMLButtonElement).onclick = () => {
+    document.body.classList.remove('mobile-immersive');
     setSavedToken(null);
     hostInfo = null;
     renderAuthGate();
@@ -267,10 +268,14 @@ function renderShell() {
     cleanupCurrentView();
     cleanupCurrentView = null;
   }
+  document.body.classList.remove('mobile-immersive');
 
   const root = document.getElementById('tab-root') as HTMLElement;
   if (activeTab === 'remote') {
-    const h = mountRemoteView(root, hostInfo, lang);
+    const h = mountRemoteView(root, hostInfo, lang, (nextTab) => {
+      activeTab = nextTab;
+      renderShell();
+    });
     cleanupCurrentView = h.dispose;
   } else if (activeTab === 'files') {
     cleanupCurrentView = mountFilesView(root, hostInfo, lang);

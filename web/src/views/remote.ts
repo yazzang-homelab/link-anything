@@ -8,7 +8,7 @@ import {
 } from '../api';
 import { Lang, t } from '../i18n';
 import { icon } from '../icons';
-import { InputController, InputMode } from '../input';
+import { InputController, InputMode, ScaleMode } from '../input';
 import { openTextDialog } from '../modal';
 import {
   isWebCodecsH264Supported,
@@ -72,10 +72,13 @@ function buildSparklineSvg(values: number[], color: string, maxFloor = 10): stri
   </svg>`;
 }
 
+export type RemoteSwitchableTab = 'remote' | 'files' | 'video' | 'devices' | 'settings';
+
 export function mountRemoteView(
   container: HTMLElement,
   host: HostInfo,
   lang: Lang,
+  onSwitchTab?: (tab: RemoteSwitchableTab) => void,
 ): RemoteViewHandle {
   const tr = t(lang);
   if (!host.permissions.allow_remote) {
@@ -107,6 +110,17 @@ export function mountRemoteView(
   const savedQuality = localStorage.getItem('link_default_quality') || 'auto';
   const initialQuality = QUALITY_PRESETS[savedQuality] ? savedQuality : 'auto';
   const isTouchDevice = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+  const isMobileCompact = () =>
+    isTouchDevice && (window.innerWidth <= 960 || window.innerHeight <= 540);
+  let mobileImmersiveForcedOff = false;
+  let mobileImmersive = isMobileCompact();
+  let mobileSheetOpen = false;
+  let pillDimTimer: number | null = null;
+  const savedScale = localStorage.getItem('link_view_scale');
+  let scaleMode: ScaleMode =
+    savedScale === 'fill' || savedScale === 'stretch' || savedScale === 'fit' ? savedScale : 'fit';
+  let kbComposing = false;
+  let lastKbSpecialKeyAt = 0;
 
   const renderDisplayOptions = (displays: DisplayInfo[], activeId: string) =>
     displays
@@ -138,8 +152,8 @@ export function mountRemoteView(
         </div>
         <div class="remote-controls-group" id="rm-controls-group">
           <div class="remote-display-wrap">
-            <div class="monitor-chips desktop-only" id="rm-disp-chips">${renderMonitorChipsHtml(currentDisplays, selectedDisplayId)}</div>
-            <button type="button" class="btn sm icon-btn desktop-only" id="rm-disp-map-btn" title="${escapeHtml(tr.monitorMap)}" aria-label="${escapeHtml(tr.monitorMap)}">${icon('multi-monitor', 14)}</button>
+            <div class="monitor-chips" id="rm-disp-chips">${renderMonitorChipsHtml(currentDisplays, selectedDisplayId)}</div>
+            <button type="button" class="btn sm icon-btn" id="rm-disp-map-btn" title="${escapeHtml(tr.monitorMap)}" aria-label="${escapeHtml(tr.monitorMap)}">${icon('multi-monitor', 14)}</button>
             <select id="rm-display" aria-label="${escapeHtml(tr.displayLabel)}">
               ${renderDisplayOptions(currentDisplays, selectedDisplayId)}
             </select>
@@ -162,6 +176,11 @@ export function mountRemoteView(
             <option value="trackpad">${escapeHtml(tr.modeTrackpad)}</option>
             <option value="direct">${escapeHtml(tr.modeDirect)}</option>
             <option value="mouse">${escapeHtml(tr.modeMouse)}</option>
+          </select>
+          <select id="rm-scale" aria-label="Screen scale">
+            <option value="fit">Fit</option>
+            <option value="fill">Fill</option>
+            <option value="stretch">Stretch</option>
           </select>
           <button type="button" class="btn sm" id="rm-ime">${icon('globe', 13)} ${escapeHtml(tr.imeToggle)}</button>
           <button type="button" class="btn sm" id="rm-kb" title="${escapeHtml(tr.keyboardBtn)}">${icon('keyboard', 14)} ${escapeHtml(tr.keyboardBtn)}</button>
@@ -208,6 +227,69 @@ export function mountRemoteView(
         <button type="button" class="btn sm primary" id="hud-exit-fs">${icon('minimize', 14)} ${escapeHtml(tr.exitFullscreen)}</button>
       </div>
 
+      <div class="mobile-pill" id="rm-mobile-pill" style="display:none">
+        <span class="mp-dot warn" id="mp-dot"></span>
+        <span class="mp-fps" id="mp-fps">--</span>
+        <div class="monitor-chips mp-chips" id="mp-disp-chips" style="display:none">${renderMonitorChipsHtml(currentDisplays, selectedDisplayId)}</div>
+        <button type="button" class="mp-btn mp-scale-btn" id="mp-scale" title="Scale: Fit / Fill / Stretch">Fit</button>
+        <button type="button" class="mp-btn" id="mp-kb" title="${escapeHtml(tr.keyboardBtn)}" aria-label="${escapeHtml(tr.keyboardBtn)}">${icon('keyboard', 13)}</button>
+        <button type="button" class="mp-btn" id="mp-menu" title="${escapeHtml(tr.controlsBtn)}" aria-label="${escapeHtml(tr.controlsBtn)}" aria-expanded="false">${icon('sliders', 13)}</button>
+      </div>
+
+      <div class="mobile-sheet" id="rm-mobile-sheet" style="display:none" role="dialog" aria-label="${escapeHtml(tr.controlsBtn)}">
+        <div class="ms-head">
+          <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px">${icon('monitor', 14)} ${escapeHtml(host.name)}</strong>
+          <div style="display:flex;align-items:center;gap:6px">
+            <button type="button" class="btn sm" id="ms-show-bar" title="${escapeHtml(tr.exitFullscreen)}">${icon('minimize', 13)}</button>
+            <button type="button" class="btn sm icon-btn" id="ms-close" aria-label="${escapeHtml(tr.close)}">${icon('x', 14)}</button>
+          </div>
+        </div>
+        <div class="ms-tabs" id="ms-tabs">
+          <button type="button" class="btn sm primary" data-ms-tab="remote">${icon('monitor', 13)} ${escapeHtml(tr.tabRemote)}</button>
+          <button type="button" class="btn sm" data-ms-tab="files">${icon('folder', 13)} ${escapeHtml(tr.tabFiles)}</button>
+          <button type="button" class="btn sm" data-ms-tab="video">${icon('video', 13)} ${escapeHtml(tr.tabVideo)}</button>
+          <button type="button" class="btn sm" data-ms-tab="devices">${icon('users', 13)} ${escapeHtml(tr.tabDevices)}</button>
+          <button type="button" class="btn sm" data-ms-tab="settings">${icon('settings', 13)} ${escapeHtml(tr.tabSettings)}</button>
+        </div>
+        <div class="ms-row">
+          <select id="ms-display" aria-label="${escapeHtml(tr.displayLabel)}">${renderDisplayOptions(currentDisplays, selectedDisplayId)}</select>
+          <button type="button" class="btn sm icon-btn" id="ms-disp-map" title="${escapeHtml(tr.monitorMap)}" aria-label="${escapeHtml(tr.monitorMap)}">${icon('multi-monitor', 14)}</button>
+          <button type="button" class="btn sm icon-btn" id="ms-refresh-disp" title="${escapeHtml(tr.refreshDisplays)}" aria-label="${escapeHtml(tr.refreshDisplays)}">${icon('refresh', 14)}</button>
+        </div>
+        <div class="ms-row">
+          <select id="ms-mode" aria-label="Input mode">
+            <option value="trackpad">${escapeHtml(tr.modeTrackpad)}</option>
+            <option value="direct">${escapeHtml(tr.modeDirect)}</option>
+            <option value="mouse">${escapeHtml(tr.modeMouse)}</option>
+          </select>
+          <select id="ms-scale" aria-label="Screen scale">
+            <option value="fit">Fit</option>
+            <option value="fill">Fill</option>
+            <option value="stretch">Stretch</option>
+          </select>
+          <select id="ms-quality" aria-label="Quality">
+            <option value="auto">${escapeHtml(tr.qualityAuto)}</option>
+            <option value="crisp">${escapeHtml(tr.qualityCrisp)}</option>
+            <option value="balanced">${escapeHtml(tr.qualityBalanced)}</option>
+            <option value="low">${escapeHtml(tr.qualityLow)}</option>
+          </select>
+          <select id="ms-transport" aria-label="Transport">
+            <option value="auto">${escapeHtml(tr.transportAuto)}</option>
+            <option value="web-rtc">${escapeHtml(tr.transportWebrtc)}</option>
+            <option value="ws-h264" id="ms-opt-wsh264">${escapeHtml(tr.transportWsH264)}</option>
+            <option value="ws-tile">${escapeHtml(tr.transportWsTile)}</option>
+            <option value="ws-mjpeg">${escapeHtml(tr.transportWsMjpeg)}</option>
+          </select>
+        </div>
+        <div class="ms-actions">
+          <button type="button" class="btn sm" id="ms-ime">${icon('globe', 13)} ${escapeHtml(tr.imeToggle)}</button>
+          <button type="button" class="btn sm" id="ms-clip">${icon('clipboard', 13)} ${escapeHtml(tr.clipboardBtn)}</button>
+          <button type="button" class="btn sm" id="ms-audio">${icon('volume-x', 13)} <span>${escapeHtml(tr.audioOff)}</span></button>
+          <button type="button" class="btn sm primary" id="ms-reconnect">${icon('refresh', 13)} ${escapeHtml(tr.reconnect)}</button>
+        </div>
+        <div class="ms-shortcuts" id="ms-shortcuts"></div>
+      </div>
+
       <div class="remote-stage" id="rm-stage">
         <video id="rm-video" autoplay playsinline muted></video>
         <canvas id="rm-canvas" style="display:none"></canvas>
@@ -238,6 +320,21 @@ export function mountRemoteView(
 
   const dispChipsEl = container.querySelector('#rm-disp-chips') as HTMLElement;
   const hudDispChipsEl = container.querySelector('#hud-disp-chips') as HTMLElement;
+  const mpDispChipsEl = container.querySelector('#mp-disp-chips') as HTMLElement;
+  const mobilePillEl = container.querySelector('#rm-mobile-pill') as HTMLElement;
+  const mpDotEl = container.querySelector('#mp-dot') as HTMLElement;
+  const mpFpsEl = container.querySelector('#mp-fps') as HTMLElement;
+  const mpScaleBtn = container.querySelector('#mp-scale') as HTMLButtonElement;
+  const mpKbBtn = container.querySelector('#mp-kb') as HTMLButtonElement;
+  const mpMenuBtn = container.querySelector('#mp-menu') as HTMLButtonElement;
+  const mobileSheetEl = container.querySelector('#rm-mobile-sheet') as HTMLElement;
+  const msDisplaySel = container.querySelector('#ms-display') as HTMLSelectElement;
+  const msModeSel = container.querySelector('#ms-mode') as HTMLSelectElement;
+  const msScaleSel = container.querySelector('#ms-scale') as HTMLSelectElement;
+  const msQualitySel = container.querySelector('#ms-quality') as HTMLSelectElement;
+  const msTransportSel = container.querySelector('#ms-transport') as HTMLSelectElement;
+  const msAudioBtn = container.querySelector('#ms-audio') as HTMLButtonElement;
+  const msShortcutsEl = container.querySelector('#ms-shortcuts') as HTMLElement;
   const dispMapBtn = container.querySelector('#rm-disp-map-btn') as HTMLButtonElement;
   const hudDispMapBtn = container.querySelector('#hud-disp-map-btn') as HTMLButtonElement;
   const displaySel = container.querySelector('#rm-display') as HTMLSelectElement;
@@ -245,6 +342,7 @@ export function mountRemoteView(
   const transportSel = container.querySelector('#rm-transport') as HTMLSelectElement;
   const qualitySel = container.querySelector('#rm-quality') as HTMLSelectElement;
   const modeSel = container.querySelector('#rm-mode') as HTMLSelectElement;
+  const scaleSel = container.querySelector('#rm-scale') as HTMLSelectElement;
   const audioBtn = container.querySelector('#rm-audio') as HTMLButtonElement;
   const fsBtn = container.querySelector('#rm-fs') as HTMLButtonElement;
   const fsMobileBtn = container.querySelector('#rm-fs-mobile') as HTMLButtonElement;
@@ -266,21 +364,56 @@ export function mountRemoteView(
 
   qualitySel.value = initialQuality;
   hudQualitySel.value = initialQuality;
+  msQualitySel.value = initialQuality;
   modeSel.value = isTouchDevice ? 'trackpad' : 'mouse';
+  msModeSel.value = modeSel.value;
+
+  const schedulePillDim = () => {
+    if (pillDimTimer !== null) {
+      window.clearTimeout(pillDimTimer);
+      pillDimTimer = null;
+    }
+    mobilePillEl.classList.remove('is-dimmed');
+    if (!mobileImmersive || mobileSheetOpen) return;
+    pillDimTimer = window.setTimeout(() => {
+      mobilePillEl.classList.add('is-dimmed');
+    }, 2500);
+  };
+
+  const applyMobileImmersive = (active: boolean) => {
+    mobileImmersive = active;
+    document.body.classList.toggle('mobile-immersive', active);
+    shell.classList.toggle('is-mobile-immersive', active);
+    mobilePillEl.style.display = active && !isFullscreen ? 'inline-flex' : 'none';
+    if (!active) {
+      mobileSheetOpen = false;
+      mobileSheetEl.style.display = 'none';
+      mpMenuBtn.setAttribute('aria-expanded', 'false');
+    }
+    schedulePillDim();
+  };
+  applyMobileImmersive(mobileImmersive);
+
+  const onViewportResize = () => {
+    if (!mobileImmersiveForcedOff) {
+      applyMobileImmersive(isMobileCompact());
+    }
+  };
+  window.addEventListener('resize', onViewportResize);
+  window.addEventListener('orientationchange', onViewportResize);
 
   // Gate WsH264 option cleanly on secure-context WebCodecs availability
   isWebCodecsH264Supported().then((supported) => {
     const optMain = container.querySelector('#rm-opt-wsh264') as HTMLOptionElement | null;
     const optHud = container.querySelector('#hud-opt-wsh264') as HTMLOptionElement | null;
+    const optMs = container.querySelector('#ms-opt-wsh264') as HTMLOptionElement | null;
     if (!supported) {
-      if (optMain) {
-        optMain.disabled = true;
-        optMain.textContent = tr.transportWsH264SecureNote;
-      }
-      if (optHud) {
-        optHud.disabled = true;
-        optHud.textContent = tr.transportWsH264SecureNote;
-      }
+      [optMain, optHud, optMs].forEach((opt) => {
+        if (opt) {
+          opt.disabled = true;
+          opt.textContent = tr.transportWsH264SecureNote;
+        }
+      });
     }
   });
 
@@ -347,11 +480,14 @@ export function mountRemoteView(
     const html = renderMonitorChipsHtml(currentDisplays, selectedDisplayId);
     dispChipsEl.innerHTML = html;
     hudDispChipsEl.innerHTML = html;
-    [dispChipsEl, hudDispChipsEl].forEach((wrap) => {
+    mpDispChipsEl.innerHTML = html;
+    mpDispChipsEl.style.display = currentDisplays.length > 1 ? 'inline-flex' : 'none';
+    [dispChipsEl, hudDispChipsEl, mpDispChipsEl].forEach((wrap) => {
       wrap.querySelectorAll<HTMLButtonElement>('[data-disp-chip]').forEach((btn) => {
         btn.onclick = () => {
           const id = btn.dataset.dispChip || '';
           if (id) onDisplayChange(id);
+          schedulePillDim();
         };
       });
     });
@@ -499,9 +635,11 @@ export function mountRemoteView(
     const optsHtml = renderDisplayOptions(displays, nextId);
     displaySel.innerHTML = optsHtml;
     hudDisplaySel.innerHTML = optsHtml;
+    msDisplaySel.innerHTML = optsHtml;
     if (nextId) {
       displaySel.value = nextId;
       hudDisplaySel.value = nextId;
+      msDisplaySel.value = nextId;
     }
     syncMonitorChips();
 
@@ -528,6 +666,7 @@ export function mountRemoteView(
       statusEl.textContent = text;
       hudStatusEl.className = cls;
       hudStatusEl.textContent = text;
+      mpDotEl.className = 'mp-dot ' + (st === 'connected' ? 'ok' : st === 'disconnected' ? 'err' : 'warn');
 
       if ((st === 'connected' || st === 'fallback') && initialQuality !== 'auto') {
         const cfg = QUALITY_PRESETS[qualitySel.value] || QUALITY_PRESETS.auto;
@@ -538,14 +677,23 @@ export function mountRemoteView(
       lastStats = stats;
       fpsHistory.push(stats.fps);
       if (fpsHistory.length > 40) fpsHistory.shift();
-      if (stats.rtt_ms != null) {
-        rttHistory.push(stats.rtt_ms);
+      const effRtt = stats.input_rtt_ms ?? stats.rtt_ms;
+      if (effRtt != null) {
+        rttHistory.push(effRtt);
         if (rttHistory.length > 40) rttHistory.shift();
       }
-      const rtt = stats.rtt_ms !== undefined && stats.rtt_ms !== null ? ` · ${stats.rtt_ms}ms` : '';
-      const text = `${stats.width}×${stats.height} · ${Math.round(stats.fps)} fps · ${stats.bitrate_kbps} kbps${rtt}`;
+      const rtt = effRtt !== undefined && effRtt !== null ? ` · ${effRtt}ms` : '';
+      const enc =
+        stats.encode_ms !== undefined && stats.encode_ms !== null
+          ? ` · enc ${stats.encode_ms.toFixed(1)}ms`
+          : '';
+      const text = `${stats.width}×${stats.height} · ${Math.round(stats.fps)} fps · ${stats.bitrate_kbps} kbps${rtt}${enc}`;
       statsEl.textContent = text;
       hudStatsEl.textContent = text;
+      mpFpsEl.textContent =
+        effRtt !== undefined && effRtt !== null
+          ? `${Math.round(stats.fps)}fps ${effRtt}ms`
+          : `${Math.round(stats.fps)}fps`;
       if (diagOpen) renderDiagnostics();
     },
     onClipboard: (text: string) => {
@@ -563,16 +711,25 @@ export function mountRemoteView(
       if (currentDisplays.some((d) => d.id === sel.id)) {
         displaySel.value = sel.id;
         hudDisplaySel.value = sel.id;
+        msDisplaySel.value = sel.id;
       }
       syncMonitorChips();
       inputCtrl.setDisplayId(sel.id);
       client.setInitialDisplay(sel.id);
     },
     onSessionState: (state) => {
+      if (currentDisplays.length === 0) {
+        fetchRemoteDisplays()
+          .then((fresh) => {
+            if (fresh.length > 0) applyDisplaysList(fresh, false);
+          })
+          .catch(() => {});
+      }
       if (state.active_display && currentDisplays.some((d) => d.id === state.active_display)) {
         selectedDisplayId = state.active_display;
         displaySel.value = state.active_display;
         hudDisplaySel.value = state.active_display;
+        msDisplaySel.value = state.active_display;
         syncMonitorChips();
         inputCtrl.setDisplayId(state.active_display);
       }
@@ -592,14 +749,40 @@ export function mountRemoteView(
   inputCtrl.setDisplayId(selectedDisplayId || undefined);
   client.setInitialDisplay(selectedDisplayId || undefined);
 
-  const renderShortcuts = () => {
-    shortcutBarEl.innerHTML =
-      shortcuts
-        .map((sc) => `<button type="button" class="btn sm" data-sc="${escapeHtml(sc)}">${escapeHtml(sc)}</button>`)
-        .join('') + `<button type="button" class="btn sm" id="rm-add-sc">${icon('plus', 13)} ${escapeHtml(tr.shortcutAdd.replace(/^\+\s*/, ''))}</button>`;
+  const scaleLabel = (m: ScaleMode) => (m === 'fill' ? 'Fill' : m === 'stretch' ? '100%' : 'Fit');
+  const applyScaleMode = (next: ScaleMode) => {
+    scaleMode = next;
+    localStorage.setItem('link_view_scale', next);
+    stage.classList.remove('scale-fit', 'scale-fill', 'scale-stretch');
+    stage.classList.add(`scale-${next}`);
+    scaleSel.value = next;
+    msScaleSel.value = next;
+    mpScaleBtn.textContent = scaleLabel(next);
+    inputCtrl.setScaleMode(next);
+    inputCtrl.resetZoom();
+  };
+  applyScaleMode(scaleMode);
+  scaleSel.onchange = () => applyScaleMode(scaleSel.value as ScaleMode);
+  msScaleSel.onchange = () => applyScaleMode(msScaleSel.value as ScaleMode);
+  mpScaleBtn.onclick = () => {
+    const order: ScaleMode[] = ['fit', 'fill', 'stretch'];
+    const next = order[(order.indexOf(scaleMode) + 1) % order.length];
+    applyScaleMode(next);
+    schedulePillDim();
+  };
 
-    shortcutBarEl.querySelectorAll<HTMLButtonElement>('[data-sc]').forEach((btn) => {
-      btn.onclick = () => inputCtrl.sendShortcut(btn.dataset.sc || '');
+  const renderShortcuts = () => {
+    const scButtons = shortcuts
+      .map((sc) => `<button type="button" class="btn sm" data-sc="${escapeHtml(sc)}">${escapeHtml(sc)}</button>`)
+      .join('');
+    shortcutBarEl.innerHTML =
+      scButtons + `<button type="button" class="btn sm" id="rm-add-sc">${icon('plus', 13)} ${escapeHtml(tr.shortcutAdd.replace(/^\+\s*/, ''))}</button>`;
+    msShortcutsEl.innerHTML = scButtons;
+
+    [shortcutBarEl, msShortcutsEl].forEach((bar) => {
+      bar.querySelectorAll<HTMLButtonElement>('[data-sc]').forEach((btn) => {
+        btn.onclick = () => inputCtrl.sendShortcut(btn.dataset.sc || '');
+      });
     });
     const addBtn = shortcutBarEl.querySelector('#rm-add-sc') as HTMLButtonElement | null;
     if (addBtn) {
@@ -627,6 +810,7 @@ export function mountRemoteView(
     selectedDisplayId = id;
     displaySel.value = id;
     hudDisplaySel.value = id;
+    msDisplaySel.value = id;
     syncMonitorChips();
     inputCtrl.setDisplayId(id);
     client.setInitialDisplay(id);
@@ -636,6 +820,7 @@ export function mountRemoteView(
   };
   displaySel.onchange = () => onDisplayChange(displaySel.value);
   hudDisplaySel.onchange = () => onDisplayChange(hudDisplaySel.value);
+  msDisplaySel.onchange = () => onDisplayChange(msDisplaySel.value);
   syncMonitorChips();
 
   const toggleMap = () => {
@@ -666,21 +851,31 @@ export function mountRemoteView(
   const onTransportChange = (mode: TransportMode) => {
     transportSel.value = mode;
     hudTransportSel.value = mode;
+    msTransportSel.value = mode;
     client.connect(mode, selectedDisplayId || undefined);
   };
   transportSel.onchange = () => onTransportChange(transportSel.value as TransportMode);
   hudTransportSel.onchange = () => onTransportChange(hudTransportSel.value as TransportMode);
+  msTransportSel.onchange = () => onTransportChange(msTransportSel.value as TransportMode);
 
   const onQualityChange = (preset: string) => {
     qualitySel.value = preset;
     hudQualitySel.value = preset;
+    msQualitySel.value = preset;
     const cfg = QUALITY_PRESETS[preset] || QUALITY_PRESETS.auto;
     client.sendControl({ type: 'set_quality', preset, ...cfg });
   };
   qualitySel.onchange = () => onQualityChange(qualitySel.value);
   hudQualitySel.onchange = () => onQualityChange(hudQualitySel.value);
+  msQualitySel.onchange = () => onQualityChange(msQualitySel.value);
 
-  modeSel.onchange = () => inputCtrl.setMode(modeSel.value as InputMode);
+  const onModeChange = (mode: InputMode) => {
+    modeSel.value = mode;
+    msModeSel.value = mode;
+    inputCtrl.setMode(mode);
+  };
+  modeSel.onchange = () => onModeChange(modeSel.value as InputMode);
+  msModeSel.onchange = () => onModeChange(msModeSel.value as InputMode);
 
   const toggleControlLock = () => {
     if (!lastSessionState || lastSessionState.policy !== 'single_lock') return;
@@ -715,11 +910,51 @@ export function mountRemoteView(
     client.sendControl({ type: 'toggle_ime' });
   };
 
-  (container.querySelector('#rm-kb') as HTMLButtonElement).onclick = () => {
-    kbInput.focus();
+  const toggleSoftKeyboard = () => {
+    if (document.activeElement === kbInput) {
+      kbInput.blur();
+    } else {
+      kbInput.focus({ preventScroll: true });
+    }
   };
 
+  (container.querySelector('#rm-kb') as HTMLButtonElement).onclick = toggleSoftKeyboard;
+
+  const sendSpecialKey = (code: string) => {
+    const emptyMods = { ctrl: false, alt: false, shift: false, meta: false };
+    client.sendControl({ type: 'input', kind: 'key', code, key: code, down: true, modifiers: emptyMods });
+    client.sendControl({ type: 'input', kind: 'key', code, key: code, down: false, modifiers: emptyMods });
+  };
+
+  kbInput.addEventListener('compositionstart', () => {
+    kbComposing = true;
+  });
+  kbInput.addEventListener('compositionend', () => {
+    kbComposing = false;
+    const val = kbInput.value;
+    if (val) {
+      client.sendControl({ type: 'input', kind: 'text', text: val });
+      kbInput.value = '';
+    }
+  });
+  kbInput.addEventListener('beforeinput', (e) => {
+    const ie = e as InputEvent;
+    if (ie.inputType === 'deleteContentBackward' && !kbComposing && kbInput.value.length === 0) {
+      if (performance.now() - lastKbSpecialKeyAt > 40) {
+        lastKbSpecialKeyAt = performance.now();
+        sendSpecialKey('Backspace');
+      }
+      e.preventDefault();
+    } else if (ie.inputType === 'insertLineBreak' && !kbComposing) {
+      if (performance.now() - lastKbSpecialKeyAt > 40) {
+        lastKbSpecialKeyAt = performance.now();
+        sendSpecialKey('Enter');
+      }
+      e.preventDefault();
+    }
+  });
   kbInput.addEventListener('input', () => {
+    if (kbComposing) return;
     const val = kbInput.value;
     if (val) {
       client.sendControl({ type: 'input', kind: 'text', text: val });
@@ -735,10 +970,57 @@ export function mountRemoteView(
     audioBtn.classList.toggle('primary', audioOn);
     hudAudioBtn.innerHTML = html;
     hudAudioBtn.classList.toggle('primary', audioOn);
+    msAudioBtn.innerHTML = html;
+    msAudioBtn.classList.toggle('primary', audioOn);
     client.setAudio(audioOn);
   };
   audioBtn.onclick = toggleAudio;
   hudAudioBtn.onclick = toggleAudio;
+  msAudioBtn.onclick = toggleAudio;
+
+  const setMobileSheet = (open: boolean) => {
+    mobileSheetOpen = open;
+    mobileSheetEl.style.display = open ? 'flex' : 'none';
+    mpMenuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    mpMenuBtn.classList.toggle('active', open);
+    schedulePillDim();
+  };
+  mpMenuBtn.onclick = () => setMobileSheet(!mobileSheetOpen);
+  mpKbBtn.onclick = () => {
+    schedulePillDim();
+    toggleSoftKeyboard();
+  };
+  mobilePillEl.addEventListener('pointerdown', () => schedulePillDim());
+  (container.querySelector('#ms-close') as HTMLButtonElement).onclick = () => setMobileSheet(false);
+  (container.querySelector('#ms-show-bar') as HTMLButtonElement).onclick = () => {
+    mobileImmersiveForcedOff = true;
+    applyMobileImmersive(false);
+  };
+  (container.querySelector('#ms-disp-map') as HTMLButtonElement).onclick = () => {
+    setMobileSheet(false);
+    toggleMap();
+  };
+  (container.querySelector('#ms-refresh-disp') as HTMLButtonElement).onclick = () => {
+    refreshDispBtn.click();
+  };
+  (container.querySelector('#ms-ime') as HTMLButtonElement).onclick = () => {
+    client.sendControl({ type: 'toggle_ime' });
+  };
+  (container.querySelector('#ms-reconnect') as HTMLButtonElement).onclick = () => {
+    setMobileSheet(false);
+    inputCtrl.resetZoom();
+    showToast(tr.reconnecting, 'info');
+    client.connect(transportSel.value as TransportMode, selectedDisplayId || undefined);
+  };
+  mobileSheetEl.querySelectorAll<HTMLButtonElement>('[data-ms-tab]').forEach((btn) => {
+    btn.onclick = () => {
+      const target = btn.dataset.msTab as RemoteSwitchableTab | undefined;
+      setMobileSheet(false);
+      if (target && target !== 'remote' && onSwitchTab) {
+        onSwitchTab(target);
+      }
+    };
+  });
 
   // Fullscreen & Auto-Hide Dynamic Island HUD Logic
   const clearHudTimer = () => {
@@ -945,6 +1227,10 @@ export function mountRemoteView(
 
   (container.querySelector('#rm-clip') as HTMLButtonElement).onclick = openClipboardModal;
   (container.querySelector('#hud-clip') as HTMLButtonElement).onclick = openClipboardModal;
+  (container.querySelector('#ms-clip') as HTMLButtonElement).onclick = () => {
+    setMobileSheet(false);
+    openClipboardModal();
+  };
 
   const isFullscreenHotkey = (e: KeyboardEvent): boolean =>
     e.code === 'F11' ||
@@ -973,6 +1259,24 @@ export function mountRemoteView(
       ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
     ) {
       if (document.activeElement !== kbInput) return;
+      if (kbComposing || e.isComposing || e.key === 'Unidentified' || e.key === 'Process') {
+        return;
+      }
+      if (
+        ['Backspace', 'Enter', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(
+          e.key,
+        )
+      ) {
+        if (e.key === 'Backspace' || e.key === 'Enter') {
+          if (performance.now() - lastKbSpecialKeyAt <= 40) {
+            e.preventDefault();
+            return;
+          }
+          lastKbSpecialKeyAt = performance.now();
+        }
+        inputCtrl.handleKeyEvent(e, true);
+      }
+      return;
     }
     inputCtrl.handleKeyEvent(e, true);
   };
@@ -992,6 +1296,17 @@ export function mountRemoteView(
       ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
     ) {
       if (document.activeElement !== kbInput) return;
+      if (kbComposing || e.isComposing || e.key === 'Unidentified' || e.key === 'Process') {
+        return;
+      }
+      if (
+        ['Backspace', 'Enter', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(
+          e.key,
+        )
+      ) {
+        inputCtrl.handleKeyEvent(e, false);
+      }
+      return;
     }
     inputCtrl.handleKeyEvent(e, false);
   };
@@ -1004,6 +1319,13 @@ export function mountRemoteView(
   return {
     dispose: () => {
       clearHudTimer();
+      if (pillDimTimer !== null) {
+        window.clearTimeout(pillDimTimer);
+        pillDimTimer = null;
+      }
+      document.body.classList.remove('mobile-immersive');
+      window.removeEventListener('resize', onViewportResize);
+      window.removeEventListener('orientationchange', onViewportResize);
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('keyup', onKeyUp, true);
       document.removeEventListener('fullscreenchange', onFullscreenChange);
