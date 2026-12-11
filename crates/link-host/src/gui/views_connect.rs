@@ -4,13 +4,13 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Order, Pos2, RichText, Stroke};
 use link_protocol::{
-    ArbitrationPolicy, ControlMessage, InputRole, MouseBtn, OsKind, QualityPreset, StreamStats,
-    TransportMode,
+    ArbitrationPolicy, InputRole, MouseBtn, OsKind, QualityPreset, StreamStats, TransportMode,
 };
 
 use super::gl_video::YuvColorSpace;
 use super::hud::{format_telemetry_pill, render_diagnostics_details, transport_label};
 use super::icons::{draw_icon, os_icon, Icon};
+use super::ime_toggle_key::IME_TOGGLE_SENTINEL;
 use super::peers::PeerSource;
 use super::theme::{self, semibold_family, ThemePalette};
 use super::viewer::{
@@ -854,9 +854,7 @@ impl LinkAnythingApp {
                                     .clicked()
                                 {
                                     if let Some(s) = &self.session {
-                                        s.send_control(ControlMessage::ClipboardSet {
-                                            text: self.clipboard_draft.clone(),
-                                        });
+                                        s.send_clipboard_set(self.clipboard_draft.clone());
                                         self.push_toast(
                                             ToastKind::Success,
                                             "클립보드 텍스트를 전송했습니다.",
@@ -872,7 +870,7 @@ impl LinkAnythingApp {
                                 .clicked()
                                 {
                                     if let Some(s) = &self.session {
-                                        s.send_control(ControlMessage::ClipboardGet);
+                                        s.request_clipboard_readback();
                                         self.push_toast(
                                             ToastKind::Info,
                                             "호스트 클립보드를 요청했습니다.",
@@ -947,7 +945,7 @@ impl LinkAnythingApp {
         let hud_rect = self.hud.hud_rect;
         let popover_rect = self.popover_rect;
         let palette_open = self.command_palette.open;
-        let any_popup_open = ui.ctx().memory(|m| m.any_popup_open());
+        let any_popup_open = egui::Popup::is_any_open(ui.ctx());
         let popover_open_at_start = self.active_popover.is_some();
         let is_over_hud_or_pop = |pos: Pos2| -> bool {
             let over_hud = hud_visible
@@ -1193,9 +1191,19 @@ impl LinkAnythingApp {
                     key,
                     physical_key,
                     pressed,
+                    repeat,
                     modifiers,
-                    ..
                 } => {
+                    if kb_active && key == IME_TOGGLE_SENTINEL {
+                        // 한/영 rewritten by the native key tap: toggle the host IME once per
+                        // physical press instead of forwarding a key the host cannot map.
+                        if pressed && !repeat {
+                            if let Some(s) = self.session.as_ref() {
+                                s.send_ime_toggle();
+                            }
+                        }
+                        continue;
+                    }
                     if kb_active {
                         if !pressed {
                             if consume_synthesized_clipboard_key(
@@ -1300,7 +1308,7 @@ impl LinkAnythingApp {
                         s.send_text(text);
                     }
                 }
-                egui::Event::Paste(_) if kb_active => {
+                egui::Event::Paste(text) if kb_active => {
                     if let Some(s) = self.session.as_ref() {
                         let peeked = peek_clipboard_release_modifiers(
                             remaining_events,
@@ -1310,6 +1318,11 @@ impl LinkAnythingApp {
                         );
                         let chord_mods =
                             effective_clipboard_chord_mods(peeked, cur_mods, self.prev_modifiers);
+                        // Publish the viewer clipboard ahead of the forwarded shortcut in the same
+                        // ordered input stream so the host pastes exactly this text.
+                        if !text.is_empty() {
+                            s.send_clipboard_set(text);
+                        }
                         send_clipboard_shortcut(
                             s,
                             &mut self.prev_modifiers,
@@ -1360,6 +1373,7 @@ impl LinkAnythingApp {
                             "KeyC",
                             "C",
                         );
+                        s.request_clipboard_readback();
                         record_synthesized_clipboard_keys(
                             &mut self.synthesized_clipboard_keys,
                             egui::Key::C,
@@ -1396,6 +1410,7 @@ impl LinkAnythingApp {
                             s.send_key("Delete".into(), "Delete".into(), false, wire_mods);
                             sync_modifier_diff(s, &mut self.prev_modifiers, cur_mods);
                             self.synthesized_clipboard_keys.insert(egui::Key::Delete);
+                            s.request_clipboard_readback();
                         } else {
                             send_clipboard_shortcut(
                                 s,
@@ -1406,6 +1421,7 @@ impl LinkAnythingApp {
                                 "KeyX",
                                 "X",
                             );
+                            s.request_clipboard_readback();
                             record_synthesized_clipboard_keys(
                                 &mut self.synthesized_clipboard_keys,
                                 egui::Key::X,
@@ -1654,7 +1670,7 @@ mod tests {
     use tempfile::tempdir;
     use tokio::sync::mpsc;
 
-    use super::{should_forward_text_event, REMOTE_CANVAS_ID};
+    use super::{should_forward_text_event, IME_TOGGLE_SENTINEL, REMOTE_CANVAS_ID};
     use crate::gui::gl_video::VideoFrameData;
     use crate::gui::viewer::{resolve_egui_key_code, DecodedFrame, RemoteSessionHandle};
     use crate::gui::{ActiveTab, LinkAnythingApp, StudioPopover};
@@ -1704,7 +1720,7 @@ mod tests {
             RemoteSessionHandle::dummy_connected_with_ctrl_rx_for_test(test_host_info(os));
         if let Ok(mut g) = sess.latest_frame.lock() {
             *g = Some(DecodedFrame {
-                data: VideoFrameData::Rgba(Arc::new(egui::ColorImage::new(
+                data: VideoFrameData::Rgba(Arc::new(egui::ColorImage::filled(
                     [640, 360],
                     egui::Color32::from_rgb(20, 24, 32),
                 ))),
@@ -2137,6 +2153,150 @@ mod tests {
                 ("ControlLeft", false, false, false),
             ]
         );
+    }
+
+    #[test]
+    fn paste_publishes_viewer_clipboard_before_ctrl_v_and_copy_reads_back_after_ctrl_c() {
+        let (_dir, ctx, mut app, _ctrl_rx) = connected_app_for_test(OsKind::Linux);
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+
+        run_frame(
+            &ctx,
+            &mut app,
+            ctrl,
+            vec![egui::Event::Paste("뷰어 클립보드".into())],
+            true,
+        );
+        let paste = drain_inputs(&app);
+        let set_idx = paste
+            .iter()
+            .position(|p| matches!(p, BinaryInputPayload::ClipboardSet { text } if text == "뷰어 클립보드"))
+            .expect("paste must publish the viewer clipboard");
+        let v_down_idx = paste
+            .iter()
+            .position(
+                |p| matches!(p, BinaryInputPayload::Key { code, down: true, .. } if code == "KeyV"),
+            )
+            .expect("paste must forward Ctrl+V");
+        assert!(
+            set_idx < v_down_idx,
+            "ClipboardSet must precede Ctrl+V in the ordered stream: {paste:?}"
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            egui::Modifiers::NONE,
+            vec![key_ev(egui::Key::V, Some(egui::Key::V), false, ctrl)],
+            true,
+        );
+        let _ = drain_inputs(&app);
+
+        run_frame(&ctx, &mut app, ctrl, vec![egui::Event::Copy], true);
+        let copy = drain_inputs(&app);
+        let c_up_idx = copy
+            .iter()
+            .position(|p| matches!(p, BinaryInputPayload::Key { code, down: false, .. } if code == "KeyC"))
+            .expect("copy must forward Ctrl+C");
+        let readback_idx = copy
+            .iter()
+            .position(|p| matches!(p, BinaryInputPayload::ClipboardReadback))
+            .expect("copy must request a host clipboard readback");
+        assert!(
+            c_up_idx < readback_idx,
+            "readback must follow the forwarded Ctrl+C: {copy:?}"
+        );
+        assert!(!copy
+            .iter()
+            .any(|p| matches!(p, BinaryInputPayload::ClipboardSet { .. })));
+
+        // Host replies with clipboard_data: the local clipboard is updated silently.
+        if let Some(s) = app.session.as_ref() {
+            *s.clipboard_from_host.lock().expect("clip") = Some("호스트 텍스트".into());
+        }
+        run_frame(&ctx, &mut app, egui::Modifiers::NONE, vec![], true);
+        assert_eq!(app.clipboard_draft, "호스트 텍스트");
+        // An empty readback (image selection / clipboard disabled) keeps the previous text.
+        if let Some(s) = app.session.as_ref() {
+            *s.clipboard_from_host.lock().expect("clip") = Some(String::new());
+        }
+        run_frame(&ctx, &mut app, egui::Modifiers::NONE, vec![], true);
+        assert_eq!(app.clipboard_draft, "호스트 텍스트");
+    }
+
+    #[test]
+    fn native_hangul_key_sentinel_sends_one_ordered_ime_toggle_and_never_leaks_a_key() {
+        let (_dir, ctx, mut app, _ctrl_rx) = connected_app_for_test(OsKind::Linux);
+        let sentinel = IME_TOGGLE_SENTINEL;
+        run_frame(
+            &ctx,
+            &mut app,
+            egui::Modifiers::NONE,
+            vec![
+                key_ev(
+                    egui::Key::A,
+                    Some(egui::Key::A),
+                    true,
+                    egui::Modifiers::NONE,
+                ),
+                key_ev(
+                    egui::Key::A,
+                    Some(egui::Key::A),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+                key_ev(sentinel, Some(sentinel), true, egui::Modifiers::NONE),
+                key_ev(sentinel, Some(sentinel), false, egui::Modifiers::NONE),
+                key_ev(
+                    egui::Key::B,
+                    Some(egui::Key::B),
+                    true,
+                    egui::Modifiers::NONE,
+                ),
+            ],
+            true,
+        );
+        let inputs = drain_inputs(&app);
+        let toggles: Vec<usize> = inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| matches!(p, BinaryInputPayload::ImeToggle))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(toggles.len(), 1, "exactly one toggle per press: {inputs:?}");
+        let pos = |c: &str| {
+            inputs
+                .iter()
+                .position(
+                    |p| matches!(p, BinaryInputPayload::Key { code, down: true, .. } if code == c),
+                )
+                .expect(c)
+        };
+        assert!(pos("KeyA") < toggles[0] && toggles[0] < pos("KeyB"));
+        assert!(!inputs.iter().any(
+            |p| matches!(p, BinaryInputPayload::Key { code, .. } if code == "F35" || code.is_empty())
+        ));
+
+        // Without keyboard capture the sentinel is ignored like any other key.
+        app.capture_keyboard = false;
+        run_frame(
+            &ctx,
+            &mut app,
+            egui::Modifiers::NONE,
+            vec![key_ev(
+                sentinel,
+                Some(sentinel),
+                true,
+                egui::Modifiers::NONE,
+            )],
+            true,
+        );
+        assert!(!drain_inputs(&app)
+            .iter()
+            .any(|p| matches!(p, BinaryInputPayload::ImeToggle)));
     }
 
     #[test]

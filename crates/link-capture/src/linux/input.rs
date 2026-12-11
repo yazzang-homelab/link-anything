@@ -7,8 +7,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::Command;
 
 use link_protocol::{DisplayInfo, InputEvent, MouseBtn};
 
@@ -265,27 +264,22 @@ impl UInputInjector {
     }
 
     fn paste_unicode_via_wayland_clipboard(&mut self, text: &str) -> Result<(), CaptureError> {
-        if command_exists("wl-copy") {
-            if let Ok(mut child) = Command::new("wl-copy")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
-                }
-                std::thread::sleep(Duration::from_millis(20));
-                emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_LEFTCTRL, 1)?;
-                syn_file(&mut self.kbd_rel_dev)?;
-                emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_V, 1)?;
-                syn_file(&mut self.kbd_rel_dev)?;
-                emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_V, 0)?;
-                syn_file(&mut self.kbd_rel_dev)?;
-                emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_LEFTCTRL, 0)?;
-                syn_file(&mut self.kbd_rel_dev)?;
-            }
+        if !command_exists("wl-copy") {
+            return Err(CaptureError::Unavailable(
+                "wl-copy is required to type non-ASCII text through uinput".into(),
+            ));
         }
+        // Ctrl+V must only be injected once wl-copy owns the selection and the compositor has
+        // returned keyboard focus to the target app; otherwise the paste reads stale contents.
+        super::clipboard::wayland_copy_text(text)?;
+        emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_LEFTCTRL, 1)?;
+        syn_file(&mut self.kbd_rel_dev)?;
+        emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_V, 1)?;
+        syn_file(&mut self.kbd_rel_dev)?;
+        emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_V, 0)?;
+        syn_file(&mut self.kbd_rel_dev)?;
+        emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_LEFTCTRL, 0)?;
+        syn_file(&mut self.kbd_rel_dev)?;
         Ok(())
     }
 }
@@ -368,6 +362,9 @@ impl InputInjector for UInputInjector {
                 }
             }
             InputEvent::ImeToggle => {
+                if super::ime::toggle_via_fcitx5() {
+                    return Ok(());
+                }
                 emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_HANGEUL, 1)?;
                 syn_file(&mut self.kbd_rel_dev)?;
                 emit_to_file(&mut self.kbd_rel_dev, EV_KEY, KEY_HANGEUL, 0)?;
@@ -516,6 +513,9 @@ impl InputInjector for X11InputInjector {
                 }
             }
             InputEvent::ImeToggle => {
+                if super::ime::toggle_via_fcitx5() {
+                    return Ok(());
+                }
                 // XK_Hangul (0xff31)
                 self.key_by_keysym(0xff31, true)?;
                 self.key_by_keysym(0xff31, false)?;
@@ -558,7 +558,7 @@ impl InputInjector for XdotoolInjector {
                 let cmd = if *down { "keydown" } else { "keyup" };
                 let _ = Command::new("xdotool").args([cmd, key]).status();
             }
-            InputEvent::ImeToggle => {
+            InputEvent::ImeToggle if !super::ime::toggle_via_fcitx5() => {
                 let _ = Command::new("xdotool").args(["key", "Hangul"]).status();
             }
             _ => {}

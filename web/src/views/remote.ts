@@ -698,9 +698,14 @@ export function mountRemoteView(
     },
     onClipboard: (text: string) => {
       const ta = modalHost.querySelector('#clip-text') as HTMLTextAreaElement | null;
-      if (ta) ta.value = text;
-      navigator.clipboard?.writeText(text).catch(() => {});
-      showToast(tr.clipboardSynced, 'success');
+      if (ta) {
+        // Explicit fetch from the clipboard modal.
+        ta.value = text;
+        showToast(tr.clipboardSynced, 'success');
+      }
+      // Copy auto-sync: an empty readback (image selection / clipboard disabled) must not wipe
+      // the local clipboard, and a toast per Ctrl+C would be noise.
+      if (text) navigator.clipboard?.writeText(text).catch(() => {});
     },
     onDisplays: (displays) => {
       applyDisplaysList(displays, true);
@@ -1204,21 +1209,25 @@ export function mountRemoteView(
     };
     (modalHost.querySelector('#clip-close') as HTMLButtonElement).onclick = closeClip;
     (modalHost.querySelector('#clip-get') as HTMLButtonElement).onclick = async () => {
-      client.sendControl({ type: 'clipboard_get' });
       try {
         const res = await apiFetch<{ text: string }>('/api/remote/clipboard');
         ta.value = res.text;
         showToast(tr.clipboardSynced, 'success');
       } catch {
-        // DataChannel will update asynchronously
+        // REST unavailable: the ordered readback fills the textarea via `clipboard_data`.
+        client.sendControl({ type: 'clipboard_get' });
       }
     };
     (modalHost.querySelector('#clip-send') as HTMLButtonElement).onclick = async () => {
-      client.sendControl({ type: 'clipboard_set', text: ta.value });
-      await apiFetch('/api/remote/clipboard', {
-        method: 'POST',
-        body: JSON.stringify({ text: ta.value }),
-      }).catch(() => {});
+      const text = ta.value;
+      try {
+        await apiFetch('/api/remote/clipboard', {
+          method: 'POST',
+          body: JSON.stringify({ text }),
+        });
+      } catch {
+        client.sendControl({ type: 'clipboard_set', text });
+      }
       showToast(tr.clipboardSynced, 'success');
       closeClip();
     };

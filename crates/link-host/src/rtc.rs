@@ -55,7 +55,7 @@ use webrtc::track::track_local::TrackLocal;
 use crate::auth::AuthContext;
 use crate::config::HostStore;
 use crate::files::{err, ApiErr};
-use crate::input_executor::{ExecutorPayload, InputExecutor};
+use crate::input_executor::{ClipboardReplyFn, ExecutorPayload, InputExecutor};
 use crate::server::AppState;
 use crate::video_budget::{BudgetAction, VideoBudgetGovernor};
 
@@ -1198,6 +1198,18 @@ impl RemoteHub {
         Self::build_with_parts(store, backend, capturer, injector, audio, clipboard)
     }
 
+    /// Like [`Self::with_components`] with an explicit clipboard provider.
+    pub fn with_clipboard(
+        store: Arc<HostStore>,
+        capturer: Option<Box<dyn ScreenCapturer>>,
+        injector: Box<dyn InputInjector>,
+        clipboard: Arc<dyn ClipboardProvider>,
+    ) -> Self {
+        let backend = store.capture_backend();
+        let audio = create_audio_capturer(backend);
+        Self::build_with_parts(store, backend, capturer, injector, audio, clipboard)
+    }
+
     fn build_with_parts(
         store: Arc<HostStore>,
         backend: CaptureBackend,
@@ -1233,7 +1245,8 @@ impl RemoteHub {
         let sessions = Arc::new(Mutex::new(HashMap::new()));
         let control_epoch = Arc::new(AtomicU64::new(1));
         let input_backend_name = injector.backend_name();
-        let input_executor = InputExecutor::new(injector, Arc::clone(&control_epoch));
+        let input_executor =
+            InputExecutor::new(injector, Arc::clone(&clipboard), Arc::clone(&control_epoch));
 
         let coord = Arc::new(CoordinatorCore {
             backend,
@@ -2213,6 +2226,85 @@ impl RemoteHub {
         let _ = self.clipboard.set_text(text);
     }
 
+    /// JSON `clipboard_set`: ordered after every input this viewer already sent, so a manual
+    /// "send clipboard" followed by a forwarded paste shortcut pastes the new text.
+    pub fn queue_clipboard_set(&self, session_id: &str, text: String) {
+        let Some(epoch) = self.authorize_clipboard_session(session_id) else {
+            return;
+        };
+        let _ = self.submit_clipboard_set(epoch, text, 0, 0, None);
+    }
+
+    /// JSON `clipboard_get`: replies with `clipboard_data` once earlier input was injected.
+    pub fn queue_clipboard_readback(
+        &self,
+        session_id: &str,
+        reply_tx: mpsc::UnboundedSender<ControlMessage>,
+    ) {
+        let Some(epoch) = self.authorize_clipboard_session(session_id) else {
+            return;
+        };
+        let _ = self.submit_clipboard_readback(epoch, reply_tx, 0, 0, None);
+    }
+
+    /// Clipboard sync requires clipboard permission and a session that may drive input
+    /// (view-only viewers and non-lock-holders must not read or replace the host clipboard).
+    fn authorize_clipboard_session(&self, session_id: &str) -> Option<u64> {
+        if !self.store.permissions().allow_clipboard {
+            return None;
+        }
+        self.authorize_and_record_binary_input(session_id, &BinaryInputPayload::ClipboardReadback)
+    }
+
+    /// Queues a clipboard write on the input executor so it completes before any input that
+    /// arrives later on the same control stream (e.g. the forwarded paste shortcut).
+    /// `epoch` must come from [`Self::authorize_and_record_binary_input`].
+    pub fn submit_clipboard_set(
+        &self,
+        epoch: u64,
+        text: String,
+        seq: u32,
+        client_ts_ms: u32,
+        ack_tx: Option<mpsc::Sender<BinaryInputAck>>,
+    ) -> bool {
+        if !self.store.permissions().allow_clipboard {
+            return false;
+        }
+        self.coord.input_executor.submit_reliable(
+            epoch,
+            seq,
+            client_ts_ms,
+            ExecutorPayload::ClipboardSet { text },
+            ack_tx,
+        )
+    }
+
+    /// Queues a clipboard read after every input already queued (e.g. a forwarded copy
+    /// shortcut) and replies with `clipboard_data` on `reply_tx`.
+    /// `epoch` must come from [`Self::authorize_and_record_binary_input`].
+    pub fn submit_clipboard_readback(
+        &self,
+        epoch: u64,
+        reply_tx: mpsc::UnboundedSender<ControlMessage>,
+        seq: u32,
+        client_ts_ms: u32,
+        ack_tx: Option<mpsc::Sender<BinaryInputAck>>,
+    ) -> bool {
+        if !self.store.permissions().allow_clipboard {
+            return false;
+        }
+        let reply: ClipboardReplyFn = Box::new(move |text| {
+            let _ = reply_tx.send(ControlMessage::ClipboardData { text });
+        });
+        self.coord.input_executor.submit_reliable(
+            epoch,
+            seq,
+            client_ts_ms,
+            ExecutorPayload::ClipboardReadback { reply },
+            ack_tx,
+        )
+    }
+
     pub fn subscribe_audio(&self) -> Option<(u32, u16, broadcast::Receiver<Vec<u8>>)> {
         if !self.store.permissions().allow_audio {
             return None;
@@ -2272,7 +2364,13 @@ pub async fn get_clipboard(
             "Clipboard sync disabled by host",
         ));
     }
-    Ok(Json(json!({ "text": state.remote.get_clipboard() })))
+    // Clipboard helpers spawn processes with a multi-second deadline; keep them off the
+    // async workers.
+    let remote = Arc::clone(&state.remote);
+    let text = tokio::task::spawn_blocking(move || remote.get_clipboard())
+        .await
+        .unwrap_or_default();
+    Ok(Json(json!({ "text": text })))
 }
 
 pub async fn set_clipboard(
@@ -2285,7 +2383,8 @@ pub async fn set_clipboard(
             "Clipboard sync disabled by host",
         ));
     }
-    state.remote.set_clipboard(&body.text);
+    let remote = Arc::clone(&state.remote);
+    let _ = tokio::task::spawn_blocking(move || remote.set_clipboard(&body.text)).await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -2565,6 +2664,7 @@ pub async fn handle_webrtc_offer_with_auth(
                             selected_display: &disp,
                             quality: &qual,
                             pending_ping: &pending_p,
+                            reply_tx: &out_tx,
                             is_webrtc: true,
                         };
                         let outcome = handle_control_message(&mut ctx, ctrl);
@@ -3100,6 +3200,38 @@ async fn handle_ws_control(
                             Some(ack_tx.clone()),
                         );
                     }
+                    BinaryInputPayload::ClipboardSet { text } => {
+                        if !hub.submit_clipboard_set(
+                            epoch,
+                            text,
+                            frame.seq,
+                            frame.client_ts_ms,
+                            Some(ack_tx.clone()),
+                        ) {
+                            let _ = ack_tx.try_send(BinaryInputAck {
+                                status: INPUT_ACK_DENIED,
+                                seq: frame.seq,
+                                client_ts_ms: frame.client_ts_ms,
+                                host_exec_us: 0,
+                            });
+                        }
+                    }
+                    BinaryInputPayload::ClipboardReadback => {
+                        if !hub.submit_clipboard_readback(
+                            epoch,
+                            ctrl_tx.clone(),
+                            frame.seq,
+                            frame.client_ts_ms,
+                            Some(ack_tx.clone()),
+                        ) {
+                            let _ = ack_tx.try_send(BinaryInputAck {
+                                status: INPUT_ACK_DENIED,
+                                seq: frame.seq,
+                                client_ts_ms: frame.client_ts_ms,
+                                host_exec_us: 0,
+                            });
+                        }
+                    }
                 }
                 hub.coord.notify_input_activity();
             }
@@ -3116,6 +3248,12 @@ async fn handle_ws_control(
                     }
                     ControlMessage::ToggleIme => {
                         hub.inject_input_async(&session_id, &InputEvent::ImeToggle);
+                    }
+                    ControlMessage::ClipboardSet { text } => {
+                        hub.queue_clipboard_set(&session_id, text);
+                    }
+                    ControlMessage::ClipboardGet => {
+                        hub.queue_clipboard_readback(&session_id, ctrl_tx.clone());
                     }
                     ControlMessage::RequestInputControl => {
                         hub.request_input_lock(&session_id);
@@ -3492,6 +3630,7 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                     selected_display: &selected_display,
                                     quality: &quality,
                                     pending_ping: &pending_ping,
+                                    reply_tx: &ctrl_tx,
                                     is_webrtc: false,
                                 };
                                 let outcome = handle_control_message(&mut ctx, other);
@@ -3855,6 +3994,9 @@ struct ControlCtx<'a> {
     selected_display: &'a Mutex<String>,
     quality: &'a Mutex<StreamQualitySettings>,
     pending_ping: &'a Mutex<Option<(u64, Instant)>>,
+    /// Channel back to the viewer that sent the message (asynchronous replies such as
+    /// ordered clipboard readbacks).
+    reply_tx: &'a mpsc::UnboundedSender<ControlMessage>,
     is_webrtc: bool,
 }
 
@@ -3943,12 +4085,11 @@ fn handle_control_message(ctx: &mut ControlCtx<'_>, ctrl: ControlMessage) -> Con
             out.request_keyframe = true;
         }
         ControlMessage::ClipboardSet { text } => {
-            ctx.hub.set_clipboard(&text);
+            ctx.hub.queue_clipboard_set(ctx.session_id, text);
         }
         ControlMessage::ClipboardGet => {
-            out.replies.push(ControlMessage::ClipboardData {
-                text: ctx.hub.get_clipboard(),
-            });
+            ctx.hub
+                .queue_clipboard_readback(ctx.session_id, ctx.reply_tx.clone());
         }
         ControlMessage::ToggleIme => {
             ctx.hub
@@ -4494,12 +4635,14 @@ mod tests {
         let disp = Mutex::new("headless-1".to_string());
         let qual = Mutex::new(StreamQualitySettings::default());
         let pending_ping = Mutex::new(Some((99u64, Instant::now() - Duration::from_millis(12))));
+        let (reply_tx, _reply_rx) = mpsc::unbounded_channel();
         let mut ctx = ControlCtx {
             hub: &hub,
             session_id: "v-1",
             selected_display: &disp,
             quality: &qual,
             pending_ping: &pending_ping,
+            reply_tx: &reply_tx,
             is_webrtc: false,
         };
         let _ = handle_control_message(&mut ctx, ControlMessage::Pong { ts: 99 });

@@ -88,6 +88,10 @@ enum ClientReliableInput {
         text: String,
     },
     ImeToggle,
+    ClipboardSet {
+        text: String,
+    },
+    ClipboardReadback,
 }
 
 pub struct ClientInputQueue {
@@ -165,6 +169,10 @@ impl ClientInputQueue {
                     },
                     ClientReliableInput::Text { text } => BinaryInputPayload::Text { text },
                     ClientReliableInput::ImeToggle => BinaryInputPayload::ImeToggle,
+                    ClientReliableInput::ClipboardSet { text } => {
+                        BinaryInputPayload::ClipboardSet { text }
+                    }
+                    ClientReliableInput::ClipboardReadback => BinaryInputPayload::ClipboardReadback,
                 });
             }
         }
@@ -295,6 +303,20 @@ impl RemoteSessionHandle {
     pub fn send_ime_toggle(&self) {
         self.input_queue
             .push_reliable(ClientReliableInput::ImeToggle);
+    }
+
+    /// Publishes viewer clipboard text to the host ahead of any later key in the same ordered
+    /// input stream, so a forwarded paste shortcut pastes exactly this text.
+    pub fn send_clipboard_set(&self, text: String) {
+        self.input_queue
+            .push_reliable(ClientReliableInput::ClipboardSet { text });
+    }
+
+    /// Requests the host clipboard after every earlier queued input (e.g. a forwarded copy
+    /// shortcut) was injected; the reply arrives as `clipboard_data`.
+    pub fn request_clipboard_readback(&self) {
+        self.input_queue
+            .push_reliable(ClientReliableInput::ClipboardReadback);
     }
 
     pub fn select_display(&self, id: String) {
@@ -829,6 +851,7 @@ pub fn connect_remote_session(
                 sid_rx,
                 Arc::clone(&input_queue),
                 Arc::clone(&control_telemetry),
+                Arc::clone(&clipboard_from_host),
                 video_out_tx.clone(),
                 Arc::clone(&shutdown),
                 Arc::clone(&notify_stop),
@@ -1073,6 +1096,7 @@ async fn run_control_island_loop(
     mut sid_rx: tokio::sync::watch::Receiver<Option<String>>,
     input_queue: Arc<ClientInputQueue>,
     telemetry: Arc<Mutex<ControlTelemetry>>,
+    clipboard_from_host: Arc<Mutex<Option<String>>>,
     fallback_video_tx: mpsc::UnboundedSender<TMsg>,
     shutdown: Arc<AtomicBool>,
     notify_stop: Arc<Notify>,
@@ -1106,6 +1130,7 @@ async fn run_control_island_loop(
                 let rtt_samples_rd = Arc::clone(&rtt_samples);
                 let tele_rd = Arc::clone(&telemetry);
                 let iq_rd = Arc::clone(&input_queue);
+                let clip_rd = Arc::clone(&clipboard_from_host);
                 let ctx_rd = ctx.clone();
 
                 let reader = tokio::spawn(async move {
@@ -1134,6 +1159,16 @@ async fn run_control_island_loop(
                                     t.coalesced_moves =
                                         iq_rd.coalesced_moves.load(Ordering::Relaxed);
                                     t.reliable_sent = iq_rd.reliable_sent.load(Ordering::Relaxed);
+                                }
+                                ctx_rd.request_repaint();
+                            }
+                        } else if let TMsg::Text(txt) = &msg {
+                            // Ordered clipboard readbacks reply on the control island itself.
+                            if let Ok(ControlMessage::ClipboardData { text }) =
+                                serde_json::from_str::<ControlMessage>(txt)
+                            {
+                                if let Ok(mut g) = clip_rd.lock() {
+                                    *g = Some(text);
                                 }
                                 ctx_rd.request_repaint();
                             }
@@ -1204,11 +1239,12 @@ async fn run_control_island_loop(
 }
 
 fn send_payload_via_legacy_text(tx: &mpsc::UnboundedSender<TMsg>, payload: BinaryInputPayload) {
-    let send_ev = |ev: InputEvent| {
-        if let Ok(txt) = serde_json::to_string(&ControlMessage::Input(ev)) {
+    let send_ctrl = |msg: ControlMessage| {
+        if let Ok(txt) = serde_json::to_string(&msg) {
             let _ = tx.send(TMsg::Text(txt));
         }
     };
+    let send_ev = |ev: InputEvent| send_ctrl(ControlMessage::Input(ev));
     match payload {
         BinaryInputPayload::MouseMoveAbs { x, y, display_id } => {
             send_ev(InputEvent::MouseMoveAbs { x, y, display_id });
@@ -1244,6 +1280,10 @@ fn send_payload_via_legacy_text(tx: &mpsc::UnboundedSender<TMsg>, payload: Binar
         }
         BinaryInputPayload::ImeToggle => send_ev(InputEvent::ImeToggle),
         BinaryInputPayload::Text { text } => send_ev(InputEvent::Text { text }),
+        BinaryInputPayload::ClipboardSet { text } => {
+            send_ctrl(ControlMessage::ClipboardSet { text })
+        }
+        BinaryInputPayload::ClipboardReadback => send_ctrl(ControlMessage::ClipboardGet),
     }
 }
 

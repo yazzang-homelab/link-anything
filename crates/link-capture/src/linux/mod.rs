@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod clipboard;
+mod ime;
 pub mod input;
 pub mod pipewire_dl;
 pub mod wayland_portal;

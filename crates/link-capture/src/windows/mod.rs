@@ -20,7 +20,7 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::SetProcessDPIAware;
-use windows_sys::Win32::Foundation::{BOOL as SYS_BOOL, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{GlobalFree, BOOL as SYS_BOOL, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
     GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -29,7 +29,12 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows_sys::Win32::UI::Input::Ime::{
+    ImmGetDefaultIMEWnd, IMC_SETCONVERSIONMODE, IME_CMODE_HANGUL,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
@@ -39,8 +44,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RSHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
+    GetWindowThreadProcessId, SendMessageTimeoutW, GUITHREADINFO, SMTO_ABORTIFHUNG,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_IME_CONTROL,
 };
 
 use self::dxgi::DxgiCapturer;
@@ -667,7 +673,11 @@ impl InputInjector for WindowsInputInjector {
             }
             InputEvent::Key { code, down, .. } => {
                 if let Some((vk, extended)) = web_code_to_win32_vk(code) {
-                    let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16;
+                    let scan = if vk == VK_HANGUL {
+                        HANGUL_KEY_SCAN
+                    } else {
+                        unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 }
+                    };
                     let mut flags = if *down { 0 } else { KEYEVENTF_KEYUP };
                     if extended {
                         flags |= KEYEVENTF_EXTENDEDKEY;
@@ -720,33 +730,10 @@ impl InputInjector for WindowsInputInjector {
                 }
             }
             InputEvent::ImeToggle => {
-                let inputs = [
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_HANGUL,
-                                wScan: 0,
-                                dwFlags: 0,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    },
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_HANGUL,
-                                wScan: 0,
-                                dwFlags: KEYEVENTF_KEYUP,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    },
-                ];
-                Self::send(&inputs);
+                if toggle_foreground_ime_conversion() {
+                    return Ok(());
+                }
+                Self::send(&hangul_key_tap());
             }
         }
         Ok(())
@@ -760,27 +747,63 @@ impl InputInjector for WindowsInputInjector {
 pub struct WindowsClipboard;
 
 const CF_UNICODETEXT_ID: u32 = 13;
+/// Another process (clipboard managers, RDP, Office) often holds the clipboard open for a few
+/// milliseconds right after a copy; retry instead of silently dropping the sync.
+const OPEN_CLIPBOARD_ATTEMPTS: u32 = 20;
+const OPEN_CLIPBOARD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+/// Same 4 MiB bound the wire protocol enforces, in UTF-16 units.
+const MAX_CLIPBOARD_UTF16_UNITS: usize = link_protocol::MAX_CLIPBOARD_BYTES;
+
+/// Owns an open clipboard and closes it on every exit path.
+struct OpenClipboardGuard;
+
+impl OpenClipboardGuard {
+    fn open() -> Result<Self, CaptureError> {
+        for attempt in 0..OPEN_CLIPBOARD_ATTEMPTS {
+            // SAFETY: OpenClipboard with a null owner is always valid; success is paired with
+            // CloseClipboard in Drop.
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
+                return Ok(Self);
+            }
+            if attempt + 1 < OPEN_CLIPBOARD_ATTEMPTS {
+                std::thread::sleep(OPEN_CLIPBOARD_RETRY_DELAY);
+            }
+        }
+        Err(CaptureError::Unavailable(format!(
+            "OpenClipboard failed after {OPEN_CLIPBOARD_ATTEMPTS} attempts (held by another process)"
+        )))
+    }
+}
+
+impl Drop for OpenClipboardGuard {
+    fn drop(&mut self) {
+        // SAFETY: only constructed after a successful OpenClipboard on this thread.
+        unsafe { CloseClipboard() };
+    }
+}
 
 impl ClipboardProvider for WindowsClipboard {
     fn get_text(&self) -> Result<String, CaptureError> {
+        let _open = OpenClipboardGuard::open()?;
+        // SAFETY: the clipboard is open; the handle is only read while locked and the clipboard
+        // keeps ownership of it.
         unsafe {
-            if OpenClipboard(null_mut()) == 0 {
+            let handle = GetClipboardData(CF_UNICODETEXT_ID);
+            if handle.is_null() {
+                // No text on the clipboard (e.g. an image): report an empty string, not stale data.
                 return Ok(String::new());
             }
-            let handle = GetClipboardData(CF_UNICODETEXT_ID);
-            let mut result = String::new();
-            if !handle.is_null() {
-                let ptr = GlobalLock(handle) as *const u16;
-                if !ptr.is_null() {
-                    let mut len = 0usize;
-                    while *ptr.add(len) != 0 && len < 1_048_576 {
-                        len += 1;
-                    }
-                    result = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
-                    GlobalUnlock(handle);
-                }
+            let ptr = GlobalLock(handle) as *const u16;
+            if ptr.is_null() {
+                return Ok(String::new());
             }
-            CloseClipboard();
+            let max_units = (GlobalSize(handle) / 2).min(MAX_CLIPBOARD_UTF16_UNITS);
+            let mut len = 0usize;
+            while len < max_units && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let result = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            GlobalUnlock(handle);
             Ok(result)
         }
     }
@@ -789,21 +812,28 @@ impl ClipboardProvider for WindowsClipboard {
         let mut utf16: Vec<u16> = text.encode_utf16().collect();
         utf16.push(0);
         let bytes_len = utf16.len() * 2;
+        let _open = OpenClipboardGuard::open()?;
+        // SAFETY: the clipboard is open; the allocation is either handed to the clipboard by a
+        // successful SetClipboardData or freed here.
         unsafe {
-            if OpenClipboard(null_mut()) == 0 {
-                return Err(CaptureError::Unavailable("OpenClipboard failed".into()));
+            if EmptyClipboard() == 0 {
+                return Err(CaptureError::Unavailable("EmptyClipboard failed".into()));
             }
-            EmptyClipboard();
             let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes_len);
-            if !hmem.is_null() {
-                let ptr = GlobalLock(hmem);
-                if !ptr.is_null() {
-                    copy_nonoverlapping(utf16.as_ptr().cast::<u8>(), ptr.cast::<u8>(), bytes_len);
-                    GlobalUnlock(hmem);
-                    SetClipboardData(CF_UNICODETEXT_ID, hmem);
-                }
+            if hmem.is_null() {
+                return Err(CaptureError::Unavailable("GlobalAlloc failed".into()));
             }
-            CloseClipboard();
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                return Err(CaptureError::Unavailable("GlobalLock failed".into()));
+            }
+            copy_nonoverlapping(utf16.as_ptr().cast::<u8>(), ptr.cast::<u8>(), bytes_len);
+            GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT_ID, hmem).is_null() {
+                GlobalFree(hmem);
+                return Err(CaptureError::Unavailable("SetClipboardData failed".into()));
+            }
         }
         Ok(())
     }
@@ -811,6 +841,86 @@ impl ClipboardProvider for WindowsClipboard {
     fn backend_name(&self) -> &'static str {
         "windows-clipboard"
     }
+}
+
+/// `IMC_GETCONVERSIONMODE` (imm.h); not exported by windows-sys 0.59.
+const IMC_GETCONVERSIONMODE: WPARAM = 0x0001;
+/// Bounds the cross-process IME query so a hung foreground app never stalls input injection.
+const IME_CONTROL_TIMEOUT_MS: u32 = 200;
+/// Make code of the dedicated 한/영 key (set 1 `E0 F2`); Windows sends it with the extended flag.
+const HANGUL_KEY_SCAN: u16 = 0xF2;
+
+/// Flips Hangul/alphanumeric conversion of the foreground window's IME through its default IME
+/// window, which works for IMM32 and the TSF Korean IME alike. Returns `false` when the focused
+/// window has no IME or does not answer, so the caller can fall back to a key tap.
+fn toggle_foreground_ime_conversion() -> bool {
+    // SAFETY: plain Win32 queries on window handles; every pointer argument is a local.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.is_null() {
+            return false;
+        }
+        let thread = GetWindowThreadProcessId(foreground, null_mut());
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..std::mem::zeroed()
+        };
+        let target = if GetGUIThreadInfo(thread, &mut gui) != 0 && !gui.hwndFocus.is_null() {
+            gui.hwndFocus
+        } else {
+            foreground
+        };
+        let ime_wnd = ImmGetDefaultIMEWnd(target);
+        if ime_wnd.is_null() {
+            return false;
+        }
+        let mut mode: usize = 0;
+        if SendMessageTimeoutW(
+            ime_wnd,
+            WM_IME_CONTROL,
+            IMC_GETCONVERSIONMODE,
+            0,
+            SMTO_ABORTIFHUNG,
+            IME_CONTROL_TIMEOUT_MS,
+            &mut mode,
+        ) == 0
+        {
+            return false;
+        }
+        let next = toggled_conversion_mode(mode as u32);
+        let mut ignored: usize = 0;
+        SendMessageTimeoutW(
+            ime_wnd,
+            WM_IME_CONTROL,
+            IMC_SETCONVERSIONMODE as WPARAM,
+            next as LPARAM,
+            SMTO_ABORTIFHUNG,
+            IME_CONTROL_TIMEOUT_MS,
+            &mut ignored,
+        ) != 0
+    }
+}
+
+fn toggled_conversion_mode(mode: u32) -> u32 {
+    mode ^ IME_CMODE_HANGUL
+}
+
+/// Physical-looking 한/영 tap (`VK_HANGUL` + extended scancode `E0 F2`) for hosts whose focused
+/// window exposes no IME window to toggle directly.
+fn hangul_key_tap() -> [INPUT; 2] {
+    let key = |up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_HANGUL,
+                wScan: HANGUL_KEY_SCAN,
+                dwFlags: KEYEVENTF_EXTENDEDKEY | if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    [key(false), key(true)]
 }
 
 pub fn create_capturer() -> Result<Box<dyn ScreenCapturer>, CaptureError> {
@@ -874,7 +984,8 @@ fn web_code_to_win32_vk(code: &str) -> Option<(u16, bool)> {
         "ControlLeft" => (VK_LCONTROL, false),
         "ControlRight" => (VK_RCONTROL, true),
         "AltLeft" => (VK_LMENU, false),
-        "AltRight" | "HangulMode" => (VK_HANGUL, false),
+        // 한/영 on a Korean layout is right Alt reporting VK_HANGUL; the dedicated key is E0 F2.
+        "AltRight" | "HangulMode" | "Lang1" => (VK_HANGUL, true),
         "CapsLock" => (0x14, false),
         "Escape" => (0x1B, false),
         "Space" => (0x20, false),
@@ -951,4 +1062,49 @@ fn web_code_to_win32_vk(code: &str) -> Option<(u16, bool)> {
         "Quote" => (0xDE, false),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversion_toggle_flips_only_the_hangul_bit() {
+        assert_eq!(toggled_conversion_mode(0), IME_CMODE_HANGUL);
+        assert_eq!(toggled_conversion_mode(IME_CMODE_HANGUL), 0);
+        // Full-shape (0x8) and other mode bits survive the toggle untouched.
+        assert_eq!(toggled_conversion_mode(0x8 | IME_CMODE_HANGUL), 0x8);
+        assert_eq!(toggled_conversion_mode(0x8), 0x8 | IME_CMODE_HANGUL);
+    }
+
+    #[test]
+    fn hangul_key_tap_uses_extended_e0f2_scancode() {
+        let [down, up] = hangul_key_tap();
+        // SAFETY: both inputs are keyboard inputs built by hangul_key_tap.
+        let (down, up) = unsafe { (down.Anonymous.ki, up.Anonymous.ki) };
+        assert_eq!(down.wVk, VK_HANGUL);
+        assert_eq!(down.wScan, HANGUL_KEY_SCAN);
+        assert_eq!(down.dwFlags, KEYEVENTF_EXTENDEDKEY);
+        assert_eq!(up.dwFlags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+    }
+
+    #[test]
+    fn hangul_web_codes_map_to_extended_vk_hangul() {
+        for code in ["AltRight", "HangulMode", "Lang1"] {
+            assert_eq!(
+                web_code_to_win32_vk(code),
+                Some((VK_HANGUL, true)),
+                "{code}"
+            );
+        }
+        assert_eq!(web_code_to_win32_vk("AltLeft"), Some((VK_LMENU, false)));
+    }
+
+    #[test]
+    fn clipboard_roundtrips_multiline_unicode_text() {
+        let clip = WindowsClipboard;
+        let text = "한글 clipboard\r\nline 2 ✓";
+        clip.set_text(text).expect("set_text");
+        assert_eq!(clip.get_text().expect("get_text"), text);
+    }
 }

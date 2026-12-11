@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use link_capture::InputInjector;
+use link_capture::{ClipboardProvider, InputInjector};
 use link_protocol::{
     BinaryInputAck, DisplayInfo, InputEvent, KeyModifiers, MouseBtn, INPUT_ACK_DENIED,
     INPUT_ACK_FAILED, INPUT_ACK_INJECTED,
@@ -24,7 +24,13 @@ use tokio::sync::mpsc;
 
 pub const RELIABLE_QUEUE_CAP: usize = 256;
 
-#[derive(Debug, Clone)]
+/// Time for the focused host app to publish its selection after a forwarded copy/cut shortcut
+/// before the clipboard is read back.
+const CLIPBOARD_READBACK_SETTLE: Duration = Duration::from_millis(120);
+
+/// Receives host clipboard text produced by an ordered [`ExecutorPayload::ClipboardReadback`].
+pub type ClipboardReplyFn = Box<dyn FnOnce(String) + Send>;
+
 pub enum ExecutorPayload {
     MouseButtonWithPos {
         button: MouseBtn,
@@ -52,6 +58,66 @@ pub enum ExecutorPayload {
     ImeToggle,
     RawEvent(InputEvent),
     UpdateDisplays(Vec<DisplayInfo>),
+    /// Ordered clipboard write: completes before any later queued input is injected, so a
+    /// following paste shortcut reads `text`.
+    ClipboardSet {
+        text: String,
+    },
+    /// Ordered clipboard read: runs after every earlier queued input (e.g. a forwarded copy
+    /// shortcut) and hands the host clipboard text to `reply`.
+    ClipboardReadback {
+        reply: ClipboardReplyFn,
+    },
+}
+
+impl std::fmt::Debug for ExecutorPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MouseButtonWithPos {
+                button,
+                down,
+                pos,
+                display_id,
+            } => f
+                .debug_struct("MouseButtonWithPos")
+                .field("button", button)
+                .field("down", down)
+                .field("pos", pos)
+                .field("display_id", display_id)
+                .finish(),
+            Self::MouseMoveRel { dx, dy } => f
+                .debug_struct("MouseMoveRel")
+                .field("dx", dx)
+                .field("dy", dy)
+                .finish(),
+            Self::MouseScroll { dx, dy } => f
+                .debug_struct("MouseScroll")
+                .field("dx", dx)
+                .field("dy", dy)
+                .finish(),
+            Self::Key {
+                code,
+                key,
+                down,
+                modifiers,
+            } => f
+                .debug_struct("Key")
+                .field("code", code)
+                .field("key", key)
+                .field("down", down)
+                .field("modifiers", modifiers)
+                .finish(),
+            Self::Text { text } => f.debug_struct("Text").field("len", &text.len()).finish(),
+            Self::ImeToggle => f.write_str("ImeToggle"),
+            Self::RawEvent(ev) => f.debug_tuple("RawEvent").field(ev).finish(),
+            Self::UpdateDisplays(d) => f.debug_tuple("UpdateDisplays").field(&d.len()).finish(),
+            Self::ClipboardSet { text } => f
+                .debug_struct("ClipboardSet")
+                .field("len", &text.len())
+                .finish(),
+            Self::ClipboardReadback { .. } => f.write_str("ClipboardReadback"),
+        }
+    }
 }
 
 struct QueuedReliable {
@@ -92,7 +158,11 @@ pub struct InputExecutor {
 }
 
 impl InputExecutor {
-    pub fn new(injector: Box<dyn InputInjector>, control_epoch: Arc<AtomicU64>) -> Self {
+    pub fn new(
+        injector: Box<dyn InputInjector>,
+        clipboard: Arc<dyn ClipboardProvider>,
+        control_epoch: Arc<AtomicU64>,
+    ) -> Self {
         let shared = Arc::new((
             Mutex::new(ExecutorQueueState {
                 reliable: VecDeque::with_capacity(64),
@@ -112,7 +182,7 @@ impl InputExecutor {
         let worker = std::thread::Builder::new()
             .name("link-input-island".into())
             .spawn(move || {
-                executor_thread_loop(injector, shared_bg, epoch_bg, injected_bg);
+                executor_thread_loop(injector, clipboard, shared_bg, epoch_bg, injected_bg);
             })
             .ok();
 
@@ -270,6 +340,7 @@ impl Drop for InputExecutor {
 
 fn executor_thread_loop(
     mut injector: Box<dyn InputInjector>,
+    clipboard: Arc<dyn ClipboardProvider>,
     shared: Arc<(Mutex<ExecutorQueueState>, Condvar)>,
     control_epoch: Arc<AtomicU64>,
     injected_count: Arc<AtomicU64>,
@@ -309,10 +380,20 @@ fn executor_thread_loop(
                 if req_epoch != control_epoch.load(Ordering::Acquire) {
                     INPUT_ACK_DENIED
                 } else {
-                    execute_reliable_payload(&mut *injector, &item.payload, &injected_count)
+                    execute_reliable_payload(
+                        &mut *injector,
+                        clipboard.as_ref(),
+                        item.payload,
+                        &injected_count,
+                    )
                 }
             } else {
-                execute_reliable_payload(&mut *injector, &item.payload, &injected_count)
+                execute_reliable_payload(
+                    &mut *injector,
+                    clipboard.as_ref(),
+                    item.payload,
+                    &injected_count,
+                )
             };
 
             if let Some(ack_tx) = item.ack_tx {
@@ -363,13 +444,34 @@ fn executor_thread_loop(
 
 fn execute_reliable_payload(
     injector: &mut dyn InputInjector,
-    payload: &ExecutorPayload,
+    clipboard: &dyn ClipboardProvider,
+    payload: ExecutorPayload,
     injected_count: &AtomicU64,
 ) -> u8 {
     match payload {
         ExecutorPayload::UpdateDisplays(displays) => {
-            injector.update_displays(displays);
+            injector.update_displays(&displays);
             INPUT_ACK_INJECTED
+        }
+        ExecutorPayload::ClipboardSet { text } => match clipboard.set_text(&text) {
+            Ok(()) => INPUT_ACK_INJECTED,
+            Err(e) => {
+                tracing::warn!(error = %e, "ordered clipboard set failed");
+                INPUT_ACK_FAILED
+            }
+        },
+        ExecutorPayload::ClipboardReadback { reply } => {
+            std::thread::sleep(CLIPBOARD_READBACK_SETTLE);
+            match clipboard.get_text() {
+                Ok(text) => {
+                    reply(text);
+                    INPUT_ACK_INJECTED
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "ordered clipboard readback failed");
+                    INPUT_ACK_FAILED
+                }
+            }
         }
         ExecutorPayload::MouseButtonWithPos {
             button,
@@ -378,16 +480,9 @@ fn execute_reliable_payload(
             display_id,
         } => {
             if let Some((x, y)) = pos {
-                let _ = injector.inject(&InputEvent::MouseMoveAbs {
-                    x: *x,
-                    y: *y,
-                    display_id: display_id.clone(),
-                });
+                let _ = injector.inject(&InputEvent::MouseMoveAbs { x, y, display_id });
             }
-            match injector.inject(&InputEvent::MouseButton {
-                button: *button,
-                down: *down,
-            }) {
+            match injector.inject(&InputEvent::MouseButton { button, down }) {
                 Ok(()) => {
                     injected_count.fetch_add(1, Ordering::Relaxed);
                     INPUT_ACK_INJECTED
@@ -396,7 +491,7 @@ fn execute_reliable_payload(
             }
         }
         ExecutorPayload::MouseMoveRel { dx, dy } => {
-            match injector.inject(&InputEvent::MouseMoveRel { dx: *dx, dy: *dy }) {
+            match injector.inject(&InputEvent::MouseMoveRel { dx, dy }) {
                 Ok(()) => {
                     injected_count.fetch_add(1, Ordering::Relaxed);
                     INPUT_ACK_INJECTED
@@ -405,7 +500,7 @@ fn execute_reliable_payload(
             }
         }
         ExecutorPayload::MouseScroll { dx, dy } => {
-            match injector.inject(&InputEvent::MouseScroll { dx: *dx, dy: *dy }) {
+            match injector.inject(&InputEvent::MouseScroll { dx, dy }) {
                 Ok(()) => {
                     injected_count.fetch_add(1, Ordering::Relaxed);
                     INPUT_ACK_INJECTED
@@ -420,10 +515,10 @@ fn execute_reliable_payload(
             modifiers,
         } => {
             match injector.inject(&InputEvent::Key {
-                code: code.clone(),
-                key: key.clone(),
-                down: *down,
-                modifiers: *modifiers,
+                code,
+                key,
+                down,
+                modifiers,
             }) {
                 Ok(()) => {
                     injected_count.fetch_add(1, Ordering::Relaxed);
@@ -432,15 +527,13 @@ fn execute_reliable_payload(
                 Err(_) => INPUT_ACK_FAILED,
             }
         }
-        ExecutorPayload::Text { text } => {
-            match injector.inject(&InputEvent::Text { text: text.clone() }) {
-                Ok(()) => {
-                    injected_count.fetch_add(1, Ordering::Relaxed);
-                    INPUT_ACK_INJECTED
-                }
-                Err(_) => INPUT_ACK_FAILED,
+        ExecutorPayload::Text { text } => match injector.inject(&InputEvent::Text { text }) {
+            Ok(()) => {
+                injected_count.fetch_add(1, Ordering::Relaxed);
+                INPUT_ACK_INJECTED
             }
-        }
+            Err(_) => INPUT_ACK_FAILED,
+        },
         ExecutorPayload::ImeToggle => match injector.inject(&InputEvent::ImeToggle) {
             Ok(()) => {
                 injected_count.fetch_add(1, Ordering::Relaxed);
@@ -448,7 +541,7 @@ fn execute_reliable_payload(
             }
             Err(_) => INPUT_ACK_FAILED,
         },
-        ExecutorPayload::RawEvent(ev) => match injector.inject(ev) {
+        ExecutorPayload::RawEvent(ev) => match injector.inject(&ev) {
             Ok(()) => {
                 injected_count.fetch_add(1, Ordering::Relaxed);
                 INPUT_ACK_INJECTED

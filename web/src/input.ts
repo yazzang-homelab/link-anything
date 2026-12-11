@@ -26,6 +26,38 @@ export type InputEventMsg =
 
 export type SendControlFn = (msg: { type: string; [key: string]: unknown }) => void;
 
+interface HeldKey {
+  code: string;
+  key: string;
+  modifiers: KeyModifiers;
+}
+
+/** Safety net for browsers that do not fire `paste` outside editable elements. */
+const PASTE_EVENT_WAIT_MS = 100;
+
+/** 한/영: `HangulMode` key, the dedicated key (`Lang1`), or right Alt on Korean layouts. */
+export function isImeToggleKey(e: Pick<KeyboardEvent, 'key' | 'code' | 'ctrlKey' | 'metaKey'>): boolean {
+  return (
+    e.key === 'HangulMode' ||
+    e.code === 'HangulMode' ||
+    e.code === 'Lang1' ||
+    (e.code === 'AltRight' && !e.ctrlKey && !e.metaKey)
+  );
+}
+
+export type ClipboardShortcut = 'copy' | 'cut' | 'paste';
+
+/** Ctrl/Cmd + C/X/V (Shift allowed for terminal-style chords); Alt combos are not clipboard ops. */
+export function clipboardShortcut(
+  e: Pick<KeyboardEvent, 'code' | 'ctrlKey' | 'metaKey' | 'altKey'>,
+): ClipboardShortcut | null {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return null;
+  if (e.code === 'KeyC') return 'copy';
+  if (e.code === 'KeyX') return 'cut';
+  if (e.code === 'KeyV') return 'paste';
+  return null;
+}
+
 export class InputController {
   private mode: InputMode = 'trackpad';
   private scaleMode: ScaleMode = 'fit';
@@ -39,7 +71,9 @@ export class InputController {
   private panY = 0;
 
   // Held key tracking so modifiers / keys never stick on fullscreen hotkeys or blur
-  private heldKeys = new Map<string, { code: string; key: string; modifiers: KeyModifiers }>();
+  private heldKeys = new Map<string, HeldKey>();
+  // Paste chord held back until the browser's `paste` event hands over the local clipboard
+  private pendingPaste: { key: HeldKey; queued: InputEventMsg[]; timer: number } | null = null;
 
   // Touch state
   private activeTouches = new Map<number, { x: number; y: number }>();
@@ -60,6 +94,7 @@ export class InputController {
   private coalesceTimer: number | null = null;
 
   private readonly onWindowBlur = () => {
+    this.finishOrderedPaste(null);
     this.releaseAllHeldKeys();
   };
 
@@ -72,6 +107,7 @@ export class InputController {
     this.bindEvents();
     this.updateCursorUi();
     window.addEventListener('blur', this.onWindowBlur);
+    window.addEventListener('paste', this.onPasteEvent, true);
   }
 
   setMode(mode: InputMode): void {
@@ -86,6 +122,7 @@ export class InputController {
 
   setEnabled(enabled: boolean): void {
     if (this.enabled && !enabled) {
+      this.finishOrderedPaste(null);
       this.releaseAllHeldKeys();
     }
     this.enabled = enabled;
@@ -605,37 +642,69 @@ export class InputController {
 
   handleKeyEvent(e: KeyboardEvent, down: boolean): void {
     if (this.disposed || !this.enabled) return;
-    if (e.isComposing || e.key === 'Process' || e.key === 'Unidentified') return;
-    if (
-      e.key === 'HangulMode' ||
-      e.code === 'HangulMode' ||
-      (e.code === 'AltRight' && !e.ctrlKey && !e.metaKey)
-    ) {
-      if (down) {
-        e.preventDefault();
+    // Checked before the composition guard: with a local Korean IME active the browser may report
+    // the 한/영 key itself as `Process`/composing, which used to swallow the toggle entirely.
+    if (isImeToggleKey(e)) {
+      e.preventDefault();
+      if (down && !e.repeat) {
         this.emitInput({ kind: 'ime_toggle' });
       }
       return;
     }
-    e.preventDefault();
+    if (e.isComposing || e.key === 'Process' || e.key === 'Unidentified') return;
     const modifiers: KeyModifiers = {
       ctrl: e.ctrlKey,
       alt: e.altKey,
       shift: e.shiftKey,
       meta: e.metaKey,
     };
+    const held: HeldKey = { code: e.code, key: e.key, modifiers };
     if (down) {
-      this.heldKeys.set(e.code, { code: e.code, key: e.key, modifiers });
+      this.heldKeys.set(e.code, held);
     } else {
       this.heldKeys.delete(e.code);
     }
-    this.emitInput({
-      kind: 'key',
-      code: e.code,
-      key: e.key,
-      down,
-      modifiers,
-    });
+    const op = down && !e.repeat ? clipboardShortcut(e) : null;
+    if (op === 'paste' && !this.pendingPaste) {
+      // Leave the default action alone so the browser fires `paste` with the local clipboard;
+      // the chord is forwarded once that text is queued ahead of it.
+      this.pendingPaste = {
+        key: held,
+        queued: [],
+        timer: window.setTimeout(() => this.finishOrderedPaste(null), PASTE_EVENT_WAIT_MS),
+      };
+      return;
+    }
+    e.preventDefault();
+    const ev: InputEventMsg = { kind: 'key', code: e.code, key: e.key, down, modifiers };
+    if (this.pendingPaste) {
+      // Keep every later key behind the deferred paste keydown.
+      this.pendingPaste.queued.push(ev);
+      return;
+    }
+    this.emitInput(ev);
+    if (op === 'copy' || op === 'cut') {
+      // Queued behind the forwarded chord on the host; the reply arrives as `clipboard_data`.
+      this.send({ type: 'clipboard_get' });
+    }
+  }
+
+  private readonly onPasteEvent = (e: ClipboardEvent): void => {
+    if (!this.pendingPaste) return;
+    e.preventDefault();
+    this.finishOrderedPaste(e.clipboardData?.getData('text/plain') ?? null);
+  };
+
+  private finishOrderedPaste(text: string | null): void {
+    const pending = this.pendingPaste;
+    if (!pending) return;
+    this.pendingPaste = null;
+    window.clearTimeout(pending.timer);
+    if (this.disposed || !this.enabled) return;
+    if (text) this.send({ type: 'clipboard_set', text });
+    const { code, key, modifiers } = pending.key;
+    this.emitInput({ kind: 'key', code, key, down: true, modifiers });
+    for (const ev of pending.queued) this.emitInput(ev);
   }
 
   sendShortcut(combo: string): void {
@@ -679,6 +748,8 @@ export class InputController {
     this.pendingRelMove = null;
     this.pendingScroll = null;
     window.removeEventListener('blur', this.onWindowBlur);
+    window.removeEventListener('paste', this.onPasteEvent, true);
+    this.finishOrderedPaste(null);
     this.releaseAllHeldKeys();
   }
 }

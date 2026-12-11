@@ -2,8 +2,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Context, CornerRadius, Id, Order, Pos2, Rect, RichText, Stroke};
 use link_protocol::{
-    ArbitrationPolicy, ControlMessage, DisplayInfo, InputRole, QualityPreset, StreamStats,
-    TransportMode,
+    ArbitrationPolicy, DisplayInfo, InputRole, QualityPreset, StreamStats, TransportMode,
 };
 
 use super::gl_video::YuvColorSpace;
@@ -149,7 +148,7 @@ pub fn render_fullscreen_hud(
     let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
     let now = Instant::now();
     let pointer_over_hud = hud.blocks_pointer(pointer_pos)
-        || ctx.memory(|m| m.any_popup_open())
+        || egui::Popup::is_any_open(ctx)
         || pointer_pos
             .and_then(|p| ctx.layer_id_at(p))
             .map(|l| l.order != Order::Background)
@@ -387,7 +386,7 @@ pub fn render_fullscreen_hud(
                     )
                     .clicked()
                     {
-                        sess.send_control(ControlMessage::ClipboardGet);
+                        sess.request_clipboard_readback();
                         actions.toast = Some("호스트 클립보드를 요청했습니다.".into());
                     }
 
@@ -530,7 +529,7 @@ pub fn render_fullscreen_hud(
         });
 
     hud.hud_rect = Some(area_resp.response.rect);
-    hud.any_dropdown_open = ctx.memory(|m| m.any_popup_open());
+    hud.any_dropdown_open = egui::Popup::is_any_open(ctx);
     actions
 }
 

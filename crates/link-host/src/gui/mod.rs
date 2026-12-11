@@ -4,6 +4,7 @@ pub mod gl_video;
 pub mod hud;
 pub mod icon;
 pub mod icons;
+mod ime_toggle_key;
 pub mod peers;
 pub mod theme;
 pub mod viewer;
@@ -24,8 +25,8 @@ use eframe::glow;
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use link_capture::{diagnose_system, DoctorReport};
 use link_protocol::{
-    ControlMessage, DisplayInfo, FileListResponse, HostPermissions, KeyModifiers, MouseBtn,
-    QualityPreset, TransportMode,
+    DisplayInfo, FileListResponse, HostPermissions, KeyModifiers, MouseBtn, QualityPreset,
+    TransportMode,
 };
 use qrcode::{Color as QrColor, QrCode};
 use tokio::sync::{mpsc, oneshot};
@@ -290,7 +291,10 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event()
+        .build()
+        .map_err(|e| anyhow::anyhow!("GUI event loop error: {e}"))?;
+    let app = eframe::create_native(
         "Link Anything",
         native_options,
         Box::new(move |cc| {
@@ -312,8 +316,12 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<()> {
                 palette,
             )))
         }),
-    )
-    .map_err(|e| anyhow::anyhow!("GUI runtime error: {e}"))?;
+        &event_loop,
+    );
+    // eframe-winit drops the 한/영 key; the tap turns it into an in-order IME toggle.
+    event_loop
+        .run_app(&mut ime_toggle_key::ImeToggleKeyTap::new(app))
+        .map_err(|e| anyhow::anyhow!("GUI runtime error: {e}"))?;
     Ok(())
 }
 
@@ -744,10 +752,7 @@ impl LinkAnythingApp {
                     }
                 }
             }
-            let img = egui::ColorImage {
-                size: [total, total],
-                pixels,
-            };
+            let img = egui::ColorImage::new([total, total], pixels);
             self.qr_texture = Some(self.ctx.load_texture(
                 "host_qr_code",
                 img,
@@ -1705,9 +1710,12 @@ impl LinkAnythingApp {
                 .and_then(|mut g| g.take());
         }
         if let Some(clip) = received_clipboard {
-            self.clipboard_draft = clip.clone();
-            ctx.copy_text(clip);
-            self.push_toast(ToastKind::Success, "호스트 클립보드를 가져왔습니다.");
+            // Empty readbacks (image-only selection, clipboard sync disabled on the host) must not
+            // wipe the local clipboard. Copies are synced silently; no toast per Ctrl+C.
+            if !clip.is_empty() {
+                self.clipboard_draft = clip.clone();
+                ctx.copy_text(clip);
+            }
         }
 
         let is_streaming = self.is_viewer_connected();
@@ -1740,7 +1748,7 @@ impl LinkAnythingApp {
         let lock_remote_canvas_focus = capturing_remote_kb
             && !self.command_palette.open
             && self.active_popover.is_none()
-            && !ctx.memory(|m| m.any_popup_open());
+            && !egui::Popup::is_any_open(ctx);
         ctx.options_mut(|o| {
             o.zoom_with_keyboard = !lock_remote_canvas_focus;
         });
@@ -1853,9 +1861,7 @@ impl LinkAnythingApp {
                 }
                 if acts.send_clipboard_text {
                     if let Some(s) = &self.session {
-                        s.send_control(ControlMessage::ClipboardSet {
-                            text: self.clipboard_draft.clone(),
-                        });
+                        s.send_clipboard_set(self.clipboard_draft.clone());
                     }
                     self.push_toast(ToastKind::Success, "클립보드 텍스트를 전송했습니다.");
                 }

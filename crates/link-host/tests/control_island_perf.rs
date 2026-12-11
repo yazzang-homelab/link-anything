@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use link_capture::{CaptureError, InputInjector};
+use link_capture::{CaptureError, ClipboardProvider, InputInjector};
 use link_host::config::HostStore;
 use link_host::input_executor::{ExecutorPayload, InputExecutor};
 use link_host::rtc::RemoteHub;
@@ -523,6 +523,7 @@ async fn input_executor_preempts_motion_flood_and_enforces_revocation_epoch() {
         Box::new(RecordingInjector {
             events: Arc::clone(&recorded),
         }),
+        Arc::new(link_capture::headless::MemoryClipboard::default()),
         Arc::clone(&epoch),
     );
 
@@ -558,4 +559,262 @@ async fn input_executor_preempts_motion_flood_and_enforces_revocation_epoch() {
         .expect("denied");
     assert_eq!(denied.seq, 1000);
     assert_eq!(denied.status, INPUT_ACK_DENIED);
+}
+
+/// Host-app model sharing one clipboard with the executor: `Ctrl+V` appends the current
+/// clipboard text to `pasted`, `Ctrl+C` copies `selection` into the clipboard.
+struct ClipboardAppInjector {
+    clipboard: Arc<link_capture::headless::MemoryClipboard>,
+    selection: String,
+    pasted: Arc<Mutex<Vec<String>>>,
+    ctrl_down: bool,
+}
+
+impl InputInjector for ClipboardAppInjector {
+    fn inject(&mut self, event: &InputEvent) -> Result<(), CaptureError> {
+        if let InputEvent::Key { code, down, .. } = event {
+            match (code.as_str(), *down) {
+                ("ControlLeft", d) => self.ctrl_down = d,
+                ("KeyV", true) if self.ctrl_down => {
+                    let text = self.clipboard.get_text()?;
+                    self.pasted.lock().expect("pasted").push(text);
+                }
+                ("KeyC", true) if self.ctrl_down => {
+                    self.clipboard.set_text(&self.selection)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "clipboard-app-mock"
+    }
+}
+
+fn key_frame(seq: u32, code: &str, down: bool, ctrl: bool) -> BinaryInputFrame {
+    BinaryInputFrame {
+        seq,
+        client_ts_ms: seq,
+        payload: BinaryInputPayload::Key {
+            code: code.into(),
+            down,
+            modifiers: KeyModifiers {
+                ctrl,
+                ..KeyModifiers::default()
+            },
+        },
+    }
+}
+
+#[tokio::test]
+async fn ordered_clipboard_set_precedes_paste_and_readback_follows_copy_over_ws_control() {
+    let cfg_dir = tempfile::tempdir().expect("cfg tempdir");
+    let store = HostStore::load_or_init(Some(cfg_dir.path().to_path_buf())).expect("init store");
+    store.config.write().expect("cfg").auto_approve = true;
+    let clipboard = Arc::new(link_capture::headless::MemoryClipboard::default());
+    clipboard.set_text("stale host clipboard").expect("seed");
+    let pasted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hub = Arc::new(RemoteHub::with_clipboard(
+        Arc::clone(&store),
+        Some(Box::new(link_capture::headless::HeadlessCapturer::default())),
+        Box::new(ClipboardAppInjector {
+            clipboard: Arc::clone(&clipboard),
+            selection: "호스트에서 복사한 텍스트".into(),
+            pasted: Arc::clone(&pasted),
+            ctrl_down: false,
+        }),
+        clipboard.clone() as Arc<dyn ClipboardProvider>,
+    ));
+    let state = AppState::with_remote(Arc::clone(&store), hub);
+    let code = state.auth.current_code();
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local_addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let pair: serde_json::Value = reqwest::Client::new()
+        .post(format!("http://{addr}/api/auth/pair"))
+        .json(&json!({
+            "code": code,
+            "device_id": "clipboard-sync",
+            "device_name": "Clipboard Sync",
+            "os": "linux"
+        }))
+        .send()
+        .await
+        .expect("pair")
+        .json()
+        .await
+        .expect("pair json");
+    let token = pair["token"].as_str().expect("token").to_string();
+    let (mut ctrl_ws, _) =
+        connect_async_with_config(format!("ws://{addr}/ws/control?token={token}"), None, true)
+            .await
+            .expect("connect ws/control");
+
+    // Viewer paste: clipboard_set immediately followed by Ctrl+V in the same stream.
+    let viewer_text = "뷰어 클립보드\nline 2";
+    let mut frames = vec![BinaryInputFrame {
+        seq: 1,
+        client_ts_ms: 1,
+        payload: BinaryInputPayload::ClipboardSet {
+            text: viewer_text.into(),
+        },
+    }];
+    frames.push(key_frame(2, "ControlLeft", true, true));
+    frames.push(key_frame(3, "KeyV", true, true));
+    frames.push(key_frame(4, "KeyV", false, true));
+    frames.push(key_frame(5, "ControlLeft", false, false));
+    // Viewer copy: Ctrl+C then an ordered readback.
+    frames.push(key_frame(6, "ControlLeft", true, true));
+    frames.push(key_frame(7, "KeyC", true, true));
+    frames.push(key_frame(8, "KeyC", false, true));
+    frames.push(key_frame(9, "ControlLeft", false, false));
+    frames.push(BinaryInputFrame {
+        seq: 10,
+        client_ts_ms: 10,
+        payload: BinaryInputPayload::ClipboardReadback,
+    });
+    for f in &frames {
+        ctrl_ws
+            .send(TMsg::Binary(encode_binary_input(f)))
+            .await
+            .expect("send frame");
+    }
+
+    let mut acked = std::collections::HashSet::new();
+    let mut readback = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (acked.len() < frames.len() || readback.is_none()) && Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(250), ctrl_ws.next()).await {
+            Ok(Some(Ok(TMsg::Binary(bin)))) => {
+                if let Some(ack) = decode_binary_input_ack(&bin) {
+                    assert_eq!(ack.status, INPUT_ACK_INJECTED, "seq {}", ack.seq);
+                    acked.insert(ack.seq);
+                }
+            }
+            Ok(Some(Ok(TMsg::Text(txt)))) => {
+                if let Ok(ControlMessage::ClipboardData { text }) =
+                    serde_json::from_str::<ControlMessage>(&txt)
+                {
+                    readback = Some(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(acked.len(), frames.len(), "every ordered frame must ACK");
+    assert_eq!(
+        *pasted.lock().expect("pasted"),
+        vec![viewer_text.to_string()],
+        "Ctrl+V must paste the viewer clipboard set just before it, never the stale value"
+    );
+    assert_eq!(
+        readback.as_deref(),
+        Some("호스트에서 복사한 텍스트"),
+        "readback must observe the clipboard written by the forwarded Ctrl+C"
+    );
+    let _ = ctrl_ws.close(None).await;
+}
+
+#[tokio::test]
+async fn clipboard_sync_denied_when_host_disables_clipboard_permission() {
+    let cfg_dir = tempfile::tempdir().expect("cfg tempdir");
+    let store = HostStore::load_or_init(Some(cfg_dir.path().to_path_buf())).expect("init store");
+    {
+        let mut cfg = store.config.write().expect("cfg");
+        cfg.auto_approve = true;
+        cfg.permissions.allow_clipboard = false;
+    }
+    let clipboard = Arc::new(link_capture::headless::MemoryClipboard::default());
+    clipboard.set_text("host secret").expect("seed");
+    let hub = Arc::new(RemoteHub::with_clipboard(
+        Arc::clone(&store),
+        Some(Box::new(link_capture::headless::HeadlessCapturer::default())),
+        Box::new(RecordingInjector::default()),
+        clipboard.clone() as Arc<dyn ClipboardProvider>,
+    ));
+    let state = AppState::with_remote(Arc::clone(&store), hub);
+    let code = state.auth.current_code();
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local_addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let pair: serde_json::Value = reqwest::Client::new()
+        .post(format!("http://{addr}/api/auth/pair"))
+        .json(&json!({
+            "code": code,
+            "device_id": "clipboard-denied",
+            "device_name": "Clipboard Denied",
+            "os": "linux"
+        }))
+        .send()
+        .await
+        .expect("pair")
+        .json()
+        .await
+        .expect("pair json");
+    let token = pair["token"].as_str().expect("token").to_string();
+    let (mut ctrl_ws, _) =
+        connect_async_with_config(format!("ws://{addr}/ws/control?token={token}"), None, true)
+            .await
+            .expect("connect ws/control");
+
+    for (seq, payload) in [
+        (
+            1u32,
+            BinaryInputPayload::ClipboardSet {
+                text: "overwrite".into(),
+            },
+        ),
+        (2u32, BinaryInputPayload::ClipboardReadback),
+    ] {
+        ctrl_ws
+            .send(TMsg::Binary(encode_binary_input(&BinaryInputFrame {
+                seq,
+                client_ts_ms: seq,
+                payload,
+            })))
+            .await
+            .expect("send");
+    }
+    let mut statuses = std::collections::HashMap::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while statuses.len() < 2 && Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(250), ctrl_ws.next()).await {
+            Ok(Some(Ok(TMsg::Binary(bin)))) => {
+                if let Some(ack) = decode_binary_input_ack(&bin) {
+                    statuses.insert(ack.seq, ack.status);
+                }
+            }
+            Ok(Some(Ok(TMsg::Text(txt)))) => {
+                assert!(
+                    !matches!(
+                        serde_json::from_str::<ControlMessage>(&txt),
+                        Ok(ControlMessage::ClipboardData { .. })
+                    ),
+                    "clipboard must not leak when permission is off"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(statuses.get(&1), Some(&INPUT_ACK_DENIED));
+    assert_eq!(statuses.get(&2), Some(&INPUT_ACK_DENIED));
+    assert_eq!(clipboard.get_text().expect("get"), "host secret");
+    let _ = ctrl_ws.close(None).await;
 }

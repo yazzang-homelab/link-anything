@@ -13,6 +13,9 @@ import {
 
 export type { TransportMode };
 
+/** Mirrors `link_protocol::MAX_CLIPBOARD_BYTES`; larger texts are rejected by the host. */
+export const MAX_CLIPBOARD_BYTES = 4 * 1024 * 1024;
+
 export interface StreamStats {
   transport: string;
   fps: number;
@@ -883,6 +886,11 @@ export class RemoteStreamClient {
     ws.binaryType = 'arraybuffer';
     this.controlWs = ws;
     ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        // Ordered clipboard readback replies (`clipboard_data`) and host notices.
+        this.handleControlJson(ev.data);
+        return;
+      }
       if (ev.data instanceof ArrayBuffer && ev.data.byteLength >= 14) {
         const view = new DataView(ev.data);
         if (view.getUint8(0) === 0x06) {
@@ -911,6 +919,9 @@ export class RemoteStreamClient {
   }
 
   private encodeBinaryControlInput(msg: { type: string; [key: string]: unknown }): Uint8Array | null {
+    if (msg.type === 'clipboard_set' || msg.type === 'clipboard_get') {
+      return this.encodeBinaryClipboard(msg);
+    }
     if (msg.type !== 'input') return null;
     const ev = msg as { kind?: string; [k: string]: unknown };
     const seq = this.controlSeq++ >>> 0;
@@ -1033,8 +1044,39 @@ export class RemoteStreamClient {
     return null;
   }
 
+  /**
+   * Clipboard ops ride the ordered binary input stream (kinds 8/9) so a `clipboard_set` lands
+   * before the forwarded paste shortcut and a readback runs after the forwarded copy.
+   */
+  private encodeBinaryClipboard(msg: { type: string; [key: string]: unknown }): Uint8Array | null {
+    const seq = this.controlSeq++ >>> 0;
+    const ts = Math.round(performance.now() - this.controlStartMs) >>> 0;
+    if (msg.type === 'clipboard_get') {
+      const buf = new ArrayBuffer(10);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x05);
+      v.setUint8(1, 9);
+      v.setUint32(2, seq, false);
+      v.setUint32(6, ts, false);
+      return new Uint8Array(buf);
+    }
+    const textBytes = this.te.encode(typeof msg.text === 'string' ? msg.text : '');
+    if (textBytes.byteLength > MAX_CLIPBOARD_BYTES) return null;
+    const buf = new ArrayBuffer(14 + textBytes.byteLength);
+    const v = new DataView(buf);
+    v.setUint8(0, 0x05);
+    v.setUint8(1, 8);
+    v.setUint32(2, seq, false);
+    v.setUint32(6, ts, false);
+    v.setUint32(10, textBytes.byteLength, false);
+    new Uint8Array(buf, 14).set(textBytes);
+    return new Uint8Array(buf);
+  }
+
   sendControl = (msg: { type: string; [key: string]: unknown }): void => {
-    if (this.controlWs && this.controlWs.readyState === WebSocket.OPEN && msg.type === 'input') {
+    const ordered =
+      msg.type === 'input' || msg.type === 'clipboard_set' || msg.type === 'clipboard_get';
+    if (this.controlWs && this.controlWs.readyState === WebSocket.OPEN && ordered) {
       const bin = this.encodeBinaryControlInput(msg);
       if (bin) {
         this.controlWs.send(bin);

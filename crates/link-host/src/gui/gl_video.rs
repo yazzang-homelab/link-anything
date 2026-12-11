@@ -135,10 +135,7 @@ pub fn yuv_to_color_image(yuv: &YuvFrame) -> egui::ColorImage {
         }
     }
 
-    egui::ColorImage {
-        size: [w, h],
-        pixels,
-    }
+    egui::ColorImage::new([w, h], pixels)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -883,7 +880,7 @@ mod tests {
         assert_eq!(renderer.last_seq(), 1);
         assert_eq!(renderer.active_mode(), ActiveRenderMode::CpuTextureFallback);
 
-        let rgba = Arc::new(egui::ColorImage::new([8, 6], egui::Color32::RED));
+        let rgba = Arc::new(egui::ColorImage::filled([8, 6], egui::Color32::RED));
         renderer.update_frame(&ctx, 2, &VideoFrameData::Rgba(rgba));
         assert_eq!(renderer.video_size(), Some([8, 6]));
         assert_eq!(renderer.last_seq(), 2);
