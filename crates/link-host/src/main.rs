@@ -91,15 +91,22 @@ enum Commands {
         #[arg(long)]
         turn_credential: Option<String>,
     },
-    /// Connect to a host URL, mDNS LAN name, or 10-digit relay code
+    /// Sign in to a host and print the address of its viewer
     Connect {
+        /// Its address, such as 192.168.0.10 or https://my-pc:8484, or its name on the local network
         target: String,
+        /// Only test whether this relay reaches the host with the pairing code given as TARGET
         #[arg(long)]
         relay: Option<String>,
+        /// The pairing code; asked for when needed
         #[arg(long)]
         code: Option<String>,
+        /// Open the viewer in the browser
         #[arg(long)]
         open: bool,
+        /// Trust the host again after it was set up anew or its TLS was turned off
+        #[arg(long)]
+        forget_certificate: bool,
     },
     /// List, approve or remove devices; scan the LAN for hosts
     Devices {
@@ -391,6 +398,7 @@ fn main() -> Result<()> {
             relay,
             code,
             open,
+            forget_certificate,
         } => {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(client_cli::run_connect(
@@ -398,6 +406,7 @@ fn main() -> Result<()> {
                 relay.as_deref(),
                 code.as_deref(),
                 open,
+                forget_certificate,
             ))?;
         }
         Commands::Devices {

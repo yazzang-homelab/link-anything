@@ -101,7 +101,7 @@ impl LinkAnythingApp {
             .show(ui, |ui| {
                 ui.set_max_width(1260.0);
 
-                if let Some(ViewerPhase::Error(err)) = phase {
+                if let Some(ViewerPhase::Error(err)) = &phase {
                     theme::err_frame(pal).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             draw_icon(ui, Icon::AlertTriangle, 16.0, pal.err_fg);
@@ -126,6 +126,27 @@ impl LinkAnythingApp {
                                     }
                                 },
                             );
+                        });
+                    });
+                    ui.add_space(12.0);
+                }
+
+                if let Some(ViewerPhase::NotTrusted { url, reason }) = &phase {
+                    theme::err_frame(pal).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            draw_icon(ui, Icon::AlertTriangle, 16.0, pal.err_fg);
+                            ui.label(RichText::new(*reason).color(pal.err_fg));
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if primary_cta_button(ui, pal, Some(Icon::X), "연결하지 않기").clicked()
+                            {
+                                self.disconnect_viewer();
+                            }
+                            if secondary_button(ui, pal, None, "그래도 연결").clicked() {
+                                self.store.known_hosts.forget(url);
+                                self.start_connect();
+                            }
                         });
                     });
                     ui.add_space(12.0);

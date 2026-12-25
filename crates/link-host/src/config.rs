@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::known_hosts::KnownHosts;
 use anyhow::{Context, Result};
 use link_capture::CaptureBackend;
 use link_protocol::{
@@ -138,6 +139,7 @@ pub struct HostStore {
     pub favorites: RwLock<Vec<FavoriteEntry>>,
     pub resumes: RwLock<HashMap<String, ResumeState>>,
     pub recent_hosts: RwLock<Vec<RecentHostEntry>>,
+    pub known_hosts: Arc<KnownHosts>,
 }
 
 impl HostStore {
@@ -191,6 +193,7 @@ impl HostStore {
         let recent_hosts: Vec<RecentHostEntry> = load_json_or_set_aside(&recent_path);
 
         Ok(Arc::new(Self {
+            known_hosts: KnownHosts::load(dir.join("known_hosts.json")),
             config_dir: dir,
             identity,
             config: RwLock::new(config),
@@ -220,6 +223,7 @@ impl HostStore {
             ..Default::default()
         };
         Arc::new(Self {
+            known_hosts: KnownHosts::load(config_dir.join("known_hosts.json")),
             config_dir,
             identity: DeviceIdentity::generate(),
             config: RwLock::new(cfg),

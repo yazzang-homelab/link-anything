@@ -206,6 +206,7 @@ pub async fn discover_all_peers() -> Vec<DiscoveredPeer> {
     let mut peers: Vec<DiscoveredPeer> = merged.into_values().collect();
     if let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_millis(800))
+        // Only asks whether a host is there; nothing secret is sent.
         .danger_accept_invalid_certs(true)
         .build()
     {

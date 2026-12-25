@@ -137,10 +137,14 @@ where
     }
 }
 
+#[allow(deprecated)] // Only because it lacks post-quantum algorithms.
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Installs the `ring` TLS crypto provider once per process (no-op if already installed).
-#[allow(deprecated)]
 pub fn install_default_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto_provider().install_default();
 }
 
 /// Loads or generates a self-signed TLS certificate with SANs for localhost and detected LAN IPs.
@@ -172,67 +176,6 @@ pub async fn load_or_create_tls_config(config_dir: &Path) -> Result<RustlsConfig
 
     let cfg = RustlsConfig::from_pem_file(&cert_path, &key_path).await?;
     Ok(cfg)
-}
-
-#[cfg(feature = "gui")]
-pub fn self_signed_ws_connector() -> tokio_tungstenite::Connector {
-    use std::sync::Arc;
-
-    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::crypto::{
-        verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms,
-    };
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
-
-    #[derive(Debug)]
-    struct AcceptSelfSignedCert(WebPkiSupportedAlgorithms);
-
-    impl ServerCertVerifier for AcceptSelfSignedCert {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp_response: &[u8],
-            _now: UnixTime,
-        ) -> std::result::Result<ServerCertVerified, Error> {
-            Ok(ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> std::result::Result<HandshakeSignatureValid, Error> {
-            verify_tls12_signature(message, cert, dss, &self.0)
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> std::result::Result<HandshakeSignatureValid, Error> {
-            verify_tls13_signature(message, cert, dss, &self.0)
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.0.supported_schemes()
-        }
-    }
-
-    #[allow(deprecated)]
-    let provider = rustls::crypto::ring::default_provider();
-    let algs = provider.signature_verification_algorithms;
-    install_default_crypto_provider();
-    let mut cfg = ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptSelfSignedCert(algs)))
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    tokio_tungstenite::Connector::Rustls(Arc::new(cfg))
 }
 
 #[cfg(test)]

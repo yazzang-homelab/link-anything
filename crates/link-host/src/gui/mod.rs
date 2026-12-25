@@ -1,6 +1,7 @@
 pub mod command_palette;
 pub(crate) mod file_commander;
 pub mod gl_video;
+pub mod host_api;
 pub mod hud;
 pub mod icon;
 pub mod icons;
@@ -51,10 +52,7 @@ use self::icons::{draw_icon, Icon};
 use self::peers::{discover_all_peers, DiscoveredPeer};
 use self::theme::{semibold_family, ThemeMode, ThemePalette};
 use self::viewer::{
-    connect_remote_session, create_remote_folder, delete_remote_item, fetch_remote_dir,
-    fetch_remote_displays, fetch_remote_roots, normalize_target_url, rename_remote_item,
-    transfer_local_to_remote, transfer_remote_to_local, upload_remote_files, RemoteSessionHandle,
-    ViewerPhase,
+    connect_remote_session, normalize_target_url, RemoteSessionHandle, ViewerPhase,
 };
 use self::widgets::{
     icon_button, pill_badge, pulsing_dot, render_toasts, TelemetryHistory, ToastKind, ToastStack,
@@ -960,10 +958,9 @@ impl LinkAnythingApp {
         let Some(sess) = &self.session else {
             return;
         };
-        let Some(token) = sess.current_token() else {
+        let Some(api) = sess.api() else {
             return;
         };
-        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         let sort_str = self.commander.right.sort.as_api_str().to_string();
@@ -971,15 +968,14 @@ impl LinkAnythingApp {
         self.commander.right.error = None;
 
         self.rt.spawn(async move {
-            let roots_res = fetch_remote_roots(base_url.clone(), token.clone()).await;
+            let roots_res = api.roots().await;
             let roots_ok = roots_res.is_ok();
             let first_root = roots_res.as_ref().ok().and_then(|r| r.first().cloned());
             let _ = tx.send(AsyncEvent::RootsLoaded(roots_res));
 
             let target_path = path.filter(|s| !s.is_empty()).or(first_root);
             if let Some(p) = target_path {
-                let dir_res =
-                    fetch_remote_dir(base_url, token, Some(p), Some(sort_str), None).await;
+                let dir_res = api.list_dir(&p, Some(&sort_str)).await;
                 let _ = tx.send(AsyncEvent::DirLoaded(dir_res));
             } else if roots_ok {
                 let _ = tx.send(AsyncEvent::DirLoaded(Err(anyhow::anyhow!(
@@ -994,10 +990,9 @@ impl LinkAnythingApp {
         let Some(sess) = &self.session else {
             return;
         };
-        let Some(token) = sess.current_token() else {
+        let Some(api) = sess.api() else {
             return;
         };
-        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.push_toast(
@@ -1005,7 +1000,7 @@ impl LinkAnythingApp {
             format!("{}개 파일 업로드 중…", files.len()),
         );
         self.rt.spawn(async move {
-            let res = upload_remote_files(base_url, token, dir.clone(), files).await;
+            let res = api.upload(&dir, files).await;
             let _ = tx.send(AsyncEvent::FilesUploaded(res, dir));
             ctx.request_repaint();
         });
@@ -1027,10 +1022,9 @@ impl LinkAnythingApp {
             self.push_toast(ToastKind::Warning, "원격 호스트에 먼저 연결하세요.");
             return;
         };
-        let Some(token) = sess.current_token() else {
+        let Some(api) = sess.api() else {
             return;
         };
-        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.commander.transfer = Some(TransferProgress {
@@ -1045,8 +1039,8 @@ impl LinkAnythingApp {
         self.rt.spawn(async move {
             let tx_prog = tx.clone();
             let ctx_prog = ctx.clone();
-            let summary =
-                transfer_local_to_remote(base_url, token, items, remote_dest_dir, move |prog| {
+            let summary = api
+                .copy_to_host(items, remote_dest_dir, move |prog| {
                     let _ = tx_prog.send(AsyncEvent::TransferProgress(prog));
                     ctx_prog.request_repaint();
                 })
@@ -1072,10 +1066,9 @@ impl LinkAnythingApp {
             self.push_toast(ToastKind::Warning, "원격 호스트에 먼저 연결하세요.");
             return;
         };
-        let Some(token) = sess.current_token() else {
+        let Some(api) = sess.api() else {
             return;
         };
-        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.commander.transfer = Some(TransferProgress {
@@ -1090,8 +1083,8 @@ impl LinkAnythingApp {
         self.rt.spawn(async move {
             let tx_prog = tx.clone();
             let ctx_prog = ctx.clone();
-            let summary =
-                transfer_remote_to_local(base_url, token, items, local_dest_dir, move |prog| {
+            let summary = api
+                .copy_from_host(items, local_dest_dir, move |prog| {
                     let _ = tx_prog.send(AsyncEvent::TransferProgress(prog));
                     ctx_prog.request_repaint();
                 })
@@ -1105,14 +1098,13 @@ impl LinkAnythingApp {
         let Some(sess) = &self.session else {
             return;
         };
-        let Some(token) = sess.current_token() else {
+        let Some(api) = sess.api() else {
             return;
         };
-        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
-            let res = create_remote_folder(base_url, token, dir.clone(), name).await;
+            let res = api.create_folder(&dir, &name, false).await.map(|_| ());
             let _ = tx.send(AsyncEvent::FolderCreated(res, dir));
             ctx.request_repaint();
         });
@@ -1127,14 +1119,13 @@ impl LinkAnythingApp {
         let Some(sess) = &self.session else {
             return;
         };
-        let Some(token) = sess.current_token() else {
+        let Some(api) = sess.api() else {
             return;
         };
-        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
-            let res = rename_remote_item(base_url, token, path, new_name).await;
+            let res = api.rename(&path, &new_name).await;
             let _ = tx.send(AsyncEvent::ItemRenamed(res, current_dir));
             ctx.request_repaint();
         });
@@ -1147,17 +1138,16 @@ impl LinkAnythingApp {
         let Some(sess) = &self.session else {
             return;
         };
-        let Some(token) = sess.current_token() else {
+        let Some(api) = sess.api() else {
             return;
         };
-        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
             let mut ok = 0usize;
             let mut errs = Vec::new();
             for p in paths {
-                match delete_remote_item(base_url.clone(), token.clone(), p).await {
+                match api.delete(&p).await {
                     Ok(()) => ok += 1,
                     Err(e) => errs.push(e.to_string()),
                 }
@@ -1176,14 +1166,13 @@ impl LinkAnythingApp {
         let Some(sess) = &self.session else {
             return;
         };
-        let Some(token) = sess.current_token() else {
+        let Some(api) = sess.api() else {
             return;
         };
-        let base_url = sess.current_base_url();
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
-            let res = fetch_remote_displays(base_url, token).await;
+            let res = api.displays().await;
             let _ = tx.send(AsyncEvent::DisplaysRefreshed(res));
             ctx.request_repaint();
         });

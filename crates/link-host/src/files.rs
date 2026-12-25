@@ -379,23 +379,32 @@ pub struct UploadQuery {
     pub on_conflict: OnConflict,
 }
 
-/// An upload in progress. It lives under a temporary name next to its destination, so an
+/// A file being received. It lives under a temporary name next to its destination, so an
 /// interrupted transfer never touches an existing file, and is removed unless it was finished.
-struct PartialUpload {
+pub(crate) struct PartialFile {
     tmp: PathBuf,
     finished: bool,
 }
 
-impl PartialUpload {
-    fn beside(dst: &Path) -> Self {
+impl PartialFile {
+    pub(crate) fn beside(dst: &Path) -> Self {
         Self {
             tmp: dst.with_file_name(format!(".link-anything-{}.part", uuid::Uuid::new_v4())),
             finished: false,
         }
     }
 
+    #[cfg(feature = "gui")]
+    pub(crate) fn path(&self) -> &Path {
+        &self.tmp
+    }
+
     /// Moves the finished file into place and returns its final path.
-    fn finish(mut self, dst: &Path, on_conflict: OnConflict) -> std::io::Result<PathBuf> {
+    pub(crate) fn finish(
+        mut self,
+        dst: &Path,
+        on_conflict: OnConflict,
+    ) -> std::io::Result<PathBuf> {
         let target = match on_conflict {
             OnConflict::Overwrite => dst.to_path_buf(),
             OnConflict::Rename => reserve_free_name(dst)?,
@@ -406,7 +415,7 @@ impl PartialUpload {
     }
 }
 
-impl Drop for PartialUpload {
+impl Drop for PartialFile {
     fn drop(&mut self) {
         if !self.finished {
             let _ = fs::remove_file(&self.tmp);
@@ -473,7 +482,7 @@ pub async fn upload_files(
             ));
         }
 
-        let upload = PartialUpload::beside(&dst);
+        let upload = PartialFile::beside(&dst);
         let mut file = tokio::fs::File::create(&upload.tmp).await.map_err(failed)?;
         while let Some(chunk) = field
             .chunk()

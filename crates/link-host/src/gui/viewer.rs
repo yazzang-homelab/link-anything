@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -8,25 +7,27 @@ use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use link_protocol::{
     decode_binary_input_ack, encode_binary_input, ArbitrationPolicy, BinaryInputFrame,
-    BinaryInputPayload, CaptureState, ControlMessage, DisplayInfo, FileListResponse, HostInfo,
-    HostSessionSummary, InputEvent, InputRole, KeyModifiers, MouseBtn, OsKind, QualityPreset,
-    SessionEndReason, StreamStats, TransportMode,
+    BinaryInputPayload, CaptureState, ControlMessage, DisplayInfo, HostInfo, HostSessionSummary,
+    InputEvent, InputRole, KeyModifiers, MouseBtn, OsKind, QualityPreset, SessionEndReason,
+    StreamStats, TransportMode,
 };
 use openh264::decoder::Decoder as OpenH264Decoder;
 use openh264::formats::YUVSource;
-use serde_json::json;
 use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::{
     connect_async_tls_with_config,
     tungstenite::{error::ProtocolError, Error as WsError, Message as TMsg},
+    Connector,
 };
 
 use crate::client_cli::{
-    parse_api_json, poll_pair_status_once, submit_pair_request, try_ed25519_login,
+    parse_api_json, poll_pair_status_once, submit_pair_request, try_ed25519_login, API_TIMEOUT,
 };
-use crate::config::{default_home_dir, HostStore};
+use crate::config::HostStore;
+use crate::known_hosts::Unreachable;
 
 use super::gl_video::{VideoFrameData, YuvColorSpace, YuvFrame};
+use super::host_api::HostApi;
 
 const MAX_VIDEO_QUEUE_LEN: usize = 3;
 
@@ -82,8 +83,15 @@ fn session_end_text(reason: SessionEndReason) -> &'static str {
 pub enum ViewerPhase {
     Disconnected,
     Connecting(String),
-    WaitingApproval { request_id: String },
+    WaitingApproval {
+        request_id: String,
+    },
     Connected(HostInfo),
+    /// The computer at this address is not certain to be the one it was before.
+    NotTrusted {
+        url: String,
+        reason: &'static str,
+    },
     Error(String),
 }
 
@@ -241,6 +249,7 @@ pub struct RemoteSessionHandle {
     pub control_telemetry: Arc<Mutex<ControlTelemetry>>,
     pub input_queue: Arc<ClientInputQueue>,
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
+    client: reqwest::Client,
     pub base_url: String,
     resolved_base_url: Arc<Mutex<String>>,
     pub token: Arc<Mutex<Option<String>>>,
@@ -315,6 +324,7 @@ impl RemoteSessionHandle {
             control_telemetry: Arc::new(Mutex::new(ControlTelemetry::default())),
             input_queue: Arc::new(ClientInputQueue::new()),
             control_tx,
+            client: reqwest::Client::new(),
             base_url: "http://127.0.0.1:9999".to_string(),
             resolved_base_url: Arc::new(Mutex::new("http://127.0.0.1:9999".to_string())),
             token: Arc::new(Mutex::new(Some("test-token".to_string()))),
@@ -415,8 +425,14 @@ impl RemoteSessionHandle {
         self.notify_stop.notify_waiters();
     }
 
-    pub fn current_token(&self) -> Option<String> {
-        self.token.lock().ok().and_then(|g| g.clone())
+    /// `None` until this device is signed in.
+    pub fn api(&self) -> Option<HostApi> {
+        let token = self.token.lock().ok()?.clone()?;
+        Some(HostApi::new(
+            self.client.clone(),
+            self.current_base_url(),
+            token,
+        ))
     }
 
     pub fn current_base_url(&self) -> String {
@@ -466,46 +482,6 @@ pub fn normalize_target_url(raw: &str) -> Result<String> {
     Ok(format!("http://{trimmed}:8484"))
 }
 
-pub fn alternate_scheme_url(base_url: &str) -> Option<String> {
-    if let Some(rest) = base_url.strip_prefix("https://") {
-        Some(format!("http://{rest}"))
-    } else {
-        base_url
-            .strip_prefix("http://")
-            .map(|rest| format!("https://{rest}"))
-    }
-}
-
-async fn resolve_reachable_base_url(client: &reqwest::Client, initial_url: &str) -> Result<String> {
-    let first_err = match client
-        .get(format!("{initial_url}/api/health"))
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => return Ok(initial_url.to_string()),
-        Ok(resp) => format!("HTTP {}", resp.status()),
-        Err(e) => e.to_string(),
-    };
-
-    if let Some(alt_url) = alternate_scheme_url(initial_url) {
-        if let Ok(resp) = client
-            .get(format!("{alt_url}/api/health"))
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                return Ok(alt_url);
-            }
-        }
-    }
-
-    bail!(
-        "호스트에 연결할 수 없습니다 ({initial_url}) — 상대 PC에서 Link Anything 호스트가 실행 중인지, 네트워크/방화벽을 확인하세요. ({first_err})"
-    )
-}
-
 pub fn to_ws_url(base_url: &str, token: &str) -> String {
     let ws_base = if let Some(rest) = base_url.strip_prefix("https://") {
         format!("wss://{rest}")
@@ -531,13 +507,6 @@ pub fn to_control_ws_url(base_url: &str, token: &str, session_id: Option<&str>) 
         }
         _ => format!("{ws_base}/ws/control?token={token}"),
     }
-}
-
-pub(crate) fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .danger_accept_invalid_certs(true)
-        .build()?)
 }
 
 pub fn is_recoverable_ws_error(err: &WsError) -> bool {
@@ -599,6 +568,14 @@ pub fn connect_remote_session(
     preferred_transport: TransportMode,
 ) -> Result<RemoteSessionHandle> {
     let base_url = normalize_target_url(&raw_target)?;
+    let hosts = Arc::clone(&store.known_hosts);
+    let tls = hosts.tls_config(&base_url);
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30))
+        .use_preconfigured_tls(tls.clone())
+        .build()?;
+    let connector = Connector::Rustls(Arc::new(tls));
     let resolved_base_url = Arc::new(Mutex::new(base_url.clone()));
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let phase = Arc::new(Mutex::new(ViewerPhase::Connecting(base_url.clone())));
@@ -629,6 +606,7 @@ pub fn connect_remote_session(
         control_telemetry: Arc::clone(&control_telemetry),
         input_queue: Arc::clone(&input_queue),
         control_tx: control_tx.clone(),
+        client: client.clone(),
         base_url: base_url.clone(),
         resolved_base_url: Arc::clone(&resolved_base_url),
         token: Arc::clone(&token_slot),
@@ -644,19 +622,11 @@ pub fn connect_remote_session(
         .unwrap_or_else(|_| "Desktop Viewer".to_string());
 
     rt.spawn(async move {
-        let client = match build_http_client(15) {
-            Ok(c) => c,
-            Err(e) => {
-                set_phase(&phase, ViewerPhase::Error(e.to_string()), &ctx);
-                return;
-            }
-        };
-
-        let mut active_url = match resolve_reachable_base_url(&client, &base_url).await {
+        let mut active_url = match hosts.find(&client, &base_url).await {
             Ok(url) => url,
             Err(e) => {
                 if !shutdown.load(Ordering::Relaxed) {
-                    set_phase(&phase, ViewerPhase::Error(e.to_string()), &ctx);
+                    set_phase(&phase, unreachable_phase(e, &base_url), &ctx);
                 }
                 return;
             }
@@ -688,6 +658,7 @@ pub fn connect_remote_session(
         let info_resp = match client
             .get(format!("{active_url}/api/host"))
             .bearer_auth(&session_token)
+            .timeout(API_TIMEOUT)
             .send()
             .await
         {
@@ -745,11 +716,9 @@ pub fn connect_remote_session(
             }
 
             let ws_url = to_ws_url(&active_url, &session_token);
-            let connector = ws_url
-                .starts_with("wss://")
-                .then(crate::tls::self_signed_ws_connector);
             // disable_nagle = true eliminates 40-200ms Nagle + Delayed ACK stalls.
-            let mut ws_res = connect_async_tls_with_config(&ws_url, None, true, connector).await;
+            let mut ws_res =
+                connect_async_tls_with_config(&ws_url, None, true, Some(connector.clone())).await;
 
             // If a reconnect hits HTTP 401/403 (e.g. host restarted and cleared in-memory sessions),
             // silently refresh the session token via Ed25519 trusted-device login once.
@@ -765,11 +734,11 @@ pub fn connect_remote_session(
                                 *g = Some(session_token.clone());
                             }
                             let retry_url = to_ws_url(&active_url, &session_token);
-                            let retry_conn = retry_url
-                                .starts_with("wss://")
-                                .then(crate::tls::self_signed_ws_connector);
                             ws_res = connect_async_tls_with_config(
-                                &retry_url, None, true, retry_conn,
+                                &retry_url,
+                                None,
+                                true,
+                                Some(connector.clone()),
                             )
                             .await;
                         }
@@ -797,9 +766,7 @@ pub fn connect_remote_session(
                             _ = notify_stop.notified() => break 'ws_reconnect,
                             _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
                         }
-                        if let Ok(next_url) =
-                            resolve_reachable_base_url(&client, &active_url).await
-                        {
+                        if let Ok(next_url) = hosts.find(&client, &active_url).await {
                             if next_url != active_url {
                                 active_url = next_url;
                                 if let Ok(mut g) = resolved_base_url.lock() {
@@ -878,6 +845,7 @@ pub fn connect_remote_session(
             let (sid_tx, sid_rx) = tokio::sync::watch::channel::<Option<String>>(None);
             let ctrl_island_task = tokio::spawn(run_control_island_loop(
                 active_url.clone(),
+                connector.clone(),
                 session_token.clone(),
                 sid_rx,
                 Arc::clone(&input_queue),
@@ -1112,7 +1080,7 @@ pub fn connect_remote_session(
                         _ = notify_stop.notified() => break 'ws_reconnect,
                         _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
                     }
-                    if let Ok(next_url) = resolve_reachable_base_url(&client, &active_url).await {
+                    if let Ok(next_url) = hosts.find(&client, &active_url).await {
                         if next_url != active_url {
                             active_url = next_url;
                             if let Ok(mut g) = resolved_base_url.lock() {
@@ -1134,6 +1102,7 @@ pub fn connect_remote_session(
 #[allow(clippy::too_many_arguments)]
 async fn run_control_island_loop(
     base_url: String,
+    connector: Connector,
     token: String,
     mut sid_rx: tokio::sync::watch::Receiver<Option<String>>,
     input_queue: Arc<ClientInputQueue>,
@@ -1154,11 +1123,8 @@ async fn run_control_island_loop(
     while !shutdown.load(Ordering::Relaxed) {
         let session_id = sid_rx.borrow().clone();
         let ctrl_url = to_control_ws_url(&base_url, &token, session_id.as_deref());
-        let connector = ctrl_url
-            .starts_with("wss://")
-            .then(crate::tls::self_signed_ws_connector);
 
-        match connect_async_tls_with_config(&ctrl_url, None, true, connector).await {
+        match connect_async_tls_with_config(&ctrl_url, None, true, Some(connector.clone())).await {
             Ok((ws, _)) => {
                 backoff_ms = 1000;
                 if let Ok(mut t) = telemetry.lock() {
@@ -1375,6 +1341,29 @@ async fn authenticate_viewer(
     }
 
     bail!("호스트 승인 대기 시간이 초과되었습니다.")
+}
+
+fn unreachable_phase(e: Unreachable, url: &str) -> ViewerPhase {
+    let reason = match e {
+        Unreachable::OtherCertificate => {
+            "이 주소의 보안 인증서가 지난번과 다릅니다. 상대 PC에서 Link Anything을 새로 설치했다면 \
+             계속해도 됩니다. 그렇지 않다면 다른 컴퓨터가 대신 응답하는 것일 수 있습니다."
+        }
+        Unreachable::NotEncrypted => {
+            "지난번에는 암호화해서 연결했는데 지금은 암호화되지 않은 연결만 됩니다. 상대 PC에서 TLS를 \
+             직접 껐다면 계속해도 됩니다. 그렇지 않다면 다른 컴퓨터가 대신 응답하는 것일 수 있습니다."
+        }
+        Unreachable::NoAnswer(err) => {
+            return ViewerPhase::Error(format!(
+                "호스트에 연결할 수 없습니다 ({url}) — 상대 PC에서 Link Anything 호스트가 실행 중인지, \
+                 네트워크/방화벽을 확인하세요. ({err})"
+            ))
+        }
+    };
+    ViewerPhase::NotTrusted {
+        url: url.to_string(),
+        reason,
+    }
 }
 
 fn set_phase(phase: &Arc<Mutex<ViewerPhase>>, next: ViewerPhase, ctx: &egui::Context) {
@@ -1797,609 +1786,6 @@ impl TileDeltaDecoder {
     }
 }
 
-pub async fn fetch_remote_displays(base_url: String, token: String) -> Result<Vec<DisplayInfo>> {
-    let client = build_http_client(15)?;
-    let resp = client
-        .get(format!("{base_url}/api/remote/displays"))
-        .bearer_auth(&token)
-        .send()
-        .await?;
-    parse_api_json(resp).await
-}
-
-pub async fn fetch_remote_roots(base_url: String, token: String) -> Result<Vec<String>> {
-    let client = build_http_client(15)?;
-    let resp = client
-        .get(format!("{base_url}/api/files/roots"))
-        .bearer_auth(&token)
-        .send()
-        .await?;
-    parse_api_json(resp).await
-}
-
-pub async fn fetch_remote_dir(
-    base_url: String,
-    token: String,
-    path: Option<String>,
-    sort: Option<String>,
-    query: Option<String>,
-) -> Result<FileListResponse> {
-    let client = build_http_client(20)?;
-    let mut req = client
-        .get(format!("{base_url}/api/files/list"))
-        .bearer_auth(&token);
-    if let Some(p) = path.filter(|s| !s.is_empty()) {
-        req = req.query(&[("path", p)]);
-    }
-    if let Some(s) = sort.filter(|s| !s.is_empty()) {
-        req = req.query(&[("sort", s)]);
-    }
-    if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
-        req = req.query(&[("q", q.trim().to_string())]);
-    }
-    let resp = req.send().await?;
-    parse_api_json(resp).await
-}
-
-pub async fn download_remote_file(
-    base_url: String,
-    token: String,
-    remote_path: String,
-    filename: String,
-) -> Result<PathBuf> {
-    let download_dir = default_home_dir().join("Downloads").join("link-anything");
-    download_remote_file_to_dir(
-        base_url,
-        token,
-        remote_path,
-        filename,
-        download_dir,
-        false,
-        |_| {},
-    )
-    .await
-}
-
-pub async fn download_remote_file_to_dir(
-    base_url: String,
-    token: String,
-    remote_path: String,
-    filename: String,
-    dest_dir: PathBuf,
-    overwrite: bool,
-    mut on_chunk: impl FnMut(u64),
-) -> Result<PathBuf> {
-    let client = build_http_client(3600)?;
-    let mut resp = client
-        .get(format!("{base_url}/api/files/download"))
-        .bearer_auth(&token)
-        .query(&[("path", remote_path)])
-        .send()
-        .await?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("Download failed ({status}): {body}");
-    }
-
-    tokio::fs::create_dir_all(&dest_dir).await?;
-    let safe_name = sanitize_download_name(&filename);
-    let target = if overwrite {
-        dest_dir.join(&safe_name)
-    } else {
-        unique_destination(&dest_dir, &safe_name)
-    };
-
-    let mut file = tokio::fs::File::create(&target).await?;
-    use tokio::io::AsyncWriteExt;
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                if let Err(e) = file.write_all(&chunk).await {
-                    let _ = tokio::fs::remove_file(&target).await;
-                    return Err(e.into());
-                }
-                on_chunk(chunk.len() as u64);
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&target).await;
-                return Err(e.into());
-            }
-        }
-    }
-    file.flush().await?;
-    Ok(target)
-}
-
-pub async fn upload_remote_files(
-    base_url: String,
-    token: String,
-    dir: String,
-    files: Vec<(String, Vec<u8>)>,
-) -> Result<Vec<String>> {
-    if files.is_empty() {
-        return Ok(Vec::new());
-    }
-    let client = build_http_client(3600)?;
-    let mut form = reqwest::multipart::Form::new();
-    for (name, data) in files {
-        let part = reqwest::multipart::Part::bytes(data).file_name(name);
-        form = form.part("file", part);
-    }
-    let resp = client
-        .post(format!("{base_url}/api/files/upload"))
-        .bearer_auth(&token)
-        .query(&[("dir", dir)])
-        .multipart(form)
-        .send()
-        .await?;
-    let val: serde_json::Value = parse_api_json(resp).await?;
-    let uploaded = val["uploaded"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(uploaded)
-}
-
-pub async fn upload_local_file_streaming(
-    base_url: String,
-    token: String,
-    remote_dir: String,
-    local_path: PathBuf,
-) -> Result<(String, u64)> {
-    let filename = local_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "upload.bin".to_string());
-    let file = tokio::fs::File::open(&local_path).await?;
-    let len = file.metadata().await?.len();
-    let stream = tokio_util::io::ReaderStream::new(file);
-    let body = reqwest::Body::wrap_stream(stream);
-    let part = reqwest::multipart::Part::stream_with_length(body, len).file_name(filename.clone());
-    let form = reqwest::multipart::Form::new().part("file", part);
-
-    let client = build_http_client(3600)?;
-    let resp = client
-        .post(format!("{base_url}/api/files/upload"))
-        .bearer_auth(&token)
-        .query(&[("dir", remote_dir)])
-        .multipart(form)
-        .send()
-        .await?;
-    let _: serde_json::Value = parse_api_json(resp).await?;
-    Ok((filename, len))
-}
-
-pub async fn create_remote_folder_opts(
-    base_url: String,
-    token: String,
-    dir: String,
-    name: String,
-    exist_ok: bool,
-) -> Result<String> {
-    let client = build_http_client(15)?;
-    let resp = client
-        .post(format!("{base_url}/api/files/mkdir"))
-        .bearer_auth(&token)
-        .json(&json!({ "dir": dir, "name": name, "exist_ok": exist_ok }))
-        .send()
-        .await?;
-    let val: serde_json::Value = parse_api_json(resp).await?;
-    Ok(val["created"]
-        .as_str()
-        .map(str::to_string)
-        .unwrap_or_default())
-}
-
-pub async fn create_remote_folder(
-    base_url: String,
-    token: String,
-    dir: String,
-    name: String,
-) -> Result<()> {
-    create_remote_folder_opts(base_url, token, dir, name, false)
-        .await
-        .map(|_| ())
-}
-
-pub async fn transfer_local_to_remote(
-    base_url: String,
-    token: String,
-    items: Vec<super::file_commander::TransferSourceItem>,
-    remote_dest_dir: String,
-    progress_cb: impl Fn(super::file_commander::TransferProgress) + Send + Sync,
-) -> super::file_commander::TransferSummary {
-    use super::file_commander::{TransferDirection, TransferProgress, TransferSummary};
-    use std::collections::HashMap;
-
-    struct LocalFileTask {
-        local_path: PathBuf,
-        rel_dir: Vec<String>,
-        name: String,
-        size: u64,
-    }
-
-    let mut dirs_to_create: Vec<Vec<String>> = Vec::new();
-    let mut files_to_upload: Vec<LocalFileTask> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-    let mut total_bytes: u64 = 0;
-
-    fn walk_local(
-        path: &Path,
-        rel_dir: &[String],
-        depth: usize,
-        dirs_out: &mut Vec<Vec<String>>,
-        files_out: &mut Vec<LocalFileTask>,
-        total_bytes: &mut u64,
-        errors: &mut Vec<String>,
-    ) {
-        if depth > 32 {
-            errors.push(format!("최대 폴더 깊이 초과: {}", path.display()));
-            return;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            errors.push(format!("읽기 실패: {}", path.display()));
-            return;
-        };
-        if meta.file_type().is_symlink() {
-            return;
-        }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if name.is_empty() {
-            return;
-        }
-        if meta.is_dir() {
-            let mut next_rel = rel_dir.to_vec();
-            next_rel.push(name);
-            dirs_out.push(next_rel.clone());
-            match std::fs::read_dir(path) {
-                Ok(rd) => {
-                    for entry in rd.flatten() {
-                        walk_local(
-                            &entry.path(),
-                            &next_rel,
-                            depth + 1,
-                            dirs_out,
-                            files_out,
-                            total_bytes,
-                            errors,
-                        );
-                    }
-                }
-                Err(e) => errors.push(format!("폴더 열기 실패 ({}): {e}", path.display())),
-            }
-        } else if meta.is_file() {
-            let sz = meta.len();
-            *total_bytes = total_bytes.saturating_add(sz);
-            files_out.push(LocalFileTask {
-                local_path: path.to_path_buf(),
-                rel_dir: rel_dir.to_vec(),
-                name,
-                size: sz,
-            });
-        }
-    }
-
-    for item in &items {
-        walk_local(
-            Path::new(&item.path),
-            &[],
-            0,
-            &mut dirs_to_create,
-            &mut files_to_upload,
-            &mut total_bytes,
-            &mut errors,
-        );
-    }
-
-    let total_files = files_to_upload.len();
-    let mut remote_dir_map: HashMap<Vec<String>, String> = HashMap::new();
-    remote_dir_map.insert(Vec::new(), remote_dest_dir.clone());
-
-    let mut dirs_ok = 0usize;
-    let mut aborted_forbidden = false;
-
-    for rel in &dirs_to_create {
-        let Some((name, parent_rel)) = rel.split_last() else {
-            continue;
-        };
-        let Some(parent_remote) = remote_dir_map.get(parent_rel).cloned() else {
-            continue;
-        };
-        progress_cb(TransferProgress {
-            direction: TransferDirection::LocalToRemote,
-            total_files: total_files.max(1),
-            completed_files: 0,
-            bytes_done: 0,
-            bytes_total: total_bytes,
-            current_item: format!("폴더 생성: {name}"),
-        });
-        match create_remote_folder_opts(
-            base_url.clone(),
-            token.clone(),
-            parent_remote,
-            name.clone(),
-            true,
-        )
-        .await
-        {
-            Ok(created_path) if !created_path.is_empty() => {
-                remote_dir_map.insert(rel.clone(), created_path);
-                dirs_ok += 1;
-            }
-            Ok(_) => {
-                dirs_ok += 1;
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                let is_forbidden =
-                    msg.contains("File modification disabled by host") || msg.contains("403");
-                errors.push(msg);
-                if is_forbidden {
-                    aborted_forbidden = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    let mut files_ok = 0usize;
-    let mut bytes_done = 0u64;
-
-    if !aborted_forbidden {
-        for task in files_to_upload {
-            let Some(target_remote_dir) = remote_dir_map.get(&task.rel_dir).cloned() else {
-                continue;
-            };
-            progress_cb(TransferProgress {
-                direction: TransferDirection::LocalToRemote,
-                total_files: total_files.max(1),
-                completed_files: files_ok,
-                bytes_done,
-                bytes_total: total_bytes,
-                current_item: task.name.clone(),
-            });
-            match upload_local_file_streaming(
-                base_url.clone(),
-                token.clone(),
-                target_remote_dir,
-                task.local_path,
-            )
-            .await
-            {
-                Ok((_, sent)) => {
-                    files_ok += 1;
-                    bytes_done = bytes_done.saturating_add(sent.max(task.size));
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let is_forbidden =
-                        msg.contains("File modification disabled by host") || msg.contains("403");
-                    errors.push(format!("{}: {msg}", task.name));
-                    if is_forbidden {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    TransferSummary {
-        direction: TransferDirection::LocalToRemote,
-        files_ok,
-        dirs_ok,
-        bytes: bytes_done,
-        errors,
-        dest_dir: remote_dest_dir,
-    }
-}
-
-pub async fn transfer_remote_to_local(
-    base_url: String,
-    token: String,
-    items: Vec<super::file_commander::TransferSourceItem>,
-    local_dest_dir: PathBuf,
-    progress_cb: impl Fn(super::file_commander::TransferProgress) + Send + Sync,
-) -> super::file_commander::TransferSummary {
-    use super::file_commander::{TransferDirection, TransferProgress, TransferSummary};
-
-    struct RemoteFileTask {
-        remote_path: String,
-        filename: String,
-        target_dir: PathBuf,
-    }
-
-    let mut local_dirs: Vec<PathBuf> = Vec::new();
-    let mut files_to_download: Vec<RemoteFileTask> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-    let mut total_bytes: u64 = 0;
-
-    // BFS traversal of selected remote items (max depth 32)
-    let mut queue: Vec<(String, PathBuf, usize)> = Vec::new();
-    for item in items {
-        if item.is_dir {
-            let safe = sanitize_download_name(&item.name);
-            let sub = local_dest_dir.join(safe);
-            local_dirs.push(sub.clone());
-            queue.push((item.path, sub, 0));
-        } else {
-            files_to_download.push(RemoteFileTask {
-                remote_path: item.path,
-                filename: item.name,
-                target_dir: local_dest_dir.clone(),
-            });
-        }
-    }
-
-    while let Some((remote_dir, local_dir, depth)) = queue.pop() {
-        if depth > 32 {
-            errors.push(format!("최대 폴더 깊이 초과: {remote_dir}"));
-            continue;
-        }
-        match fetch_remote_dir(
-            base_url.clone(),
-            token.clone(),
-            Some(remote_dir.clone()),
-            None,
-            None,
-        )
-        .await
-        {
-            Ok(list) => {
-                for entry in list.entries {
-                    if entry.is_dir {
-                        let safe = sanitize_download_name(&entry.name);
-                        let sub = local_dir.join(safe);
-                        local_dirs.push(sub.clone());
-                        queue.push((entry.path, sub, depth + 1));
-                    } else {
-                        total_bytes = total_bytes.saturating_add(entry.size);
-                        files_to_download.push(RemoteFileTask {
-                            remote_path: entry.path,
-                            filename: entry.name,
-                            target_dir: local_dir.clone(),
-                        });
-                    }
-                }
-            }
-            Err(e) => errors.push(format!("원격 폴더 조회 실패 ({remote_dir}): {e}")),
-        }
-    }
-
-    let mut dirs_ok = 0usize;
-    for d in &local_dirs {
-        match tokio::fs::create_dir_all(d).await {
-            Ok(()) => dirs_ok += 1,
-            Err(e) => errors.push(format!("로컬 폴더 생성 실패 ({}): {e}", d.display())),
-        }
-    }
-
-    let total_files = files_to_download.len();
-    let mut files_ok = 0usize;
-    let mut bytes_done = 0u64;
-
-    for task in files_to_download {
-        let cur_name = task.filename.clone();
-        progress_cb(TransferProgress {
-            direction: TransferDirection::RemoteToLocal,
-            total_files: total_files.max(1),
-            completed_files: files_ok,
-            bytes_done,
-            bytes_total: total_bytes,
-            current_item: cur_name.clone(),
-        });
-
-        let base_bytes = bytes_done;
-        let mut file_bytes = 0u64;
-        match download_remote_file_to_dir(
-            base_url.clone(),
-            token.clone(),
-            task.remote_path,
-            task.filename,
-            task.target_dir,
-            false,
-            |chunk_len| {
-                file_bytes = file_bytes.saturating_add(chunk_len);
-                progress_cb(TransferProgress {
-                    direction: TransferDirection::RemoteToLocal,
-                    total_files: total_files.max(1),
-                    completed_files: files_ok,
-                    bytes_done: base_bytes.saturating_add(file_bytes),
-                    bytes_total: total_bytes.max(base_bytes.saturating_add(file_bytes)),
-                    current_item: cur_name.clone(),
-                });
-            },
-        )
-        .await
-        {
-            Ok(_) => {
-                files_ok += 1;
-                bytes_done = base_bytes.saturating_add(file_bytes);
-            }
-            Err(e) => errors.push(format!("{cur_name}: {e}")),
-        }
-    }
-
-    TransferSummary {
-        direction: TransferDirection::RemoteToLocal,
-        files_ok,
-        dirs_ok,
-        bytes: bytes_done,
-        errors,
-        dest_dir: local_dest_dir.to_string_lossy().into_owned(),
-    }
-}
-
-pub async fn rename_remote_item(
-    base_url: String,
-    token: String,
-    path: String,
-    new_name: String,
-) -> Result<()> {
-    let client = build_http_client(15)?;
-    let resp = client
-        .post(format!("{base_url}/api/files/rename"))
-        .bearer_auth(&token)
-        .json(&json!({ "path": path, "new_name": new_name }))
-        .send()
-        .await?;
-    let _: serde_json::Value = parse_api_json(resp).await?;
-    Ok(())
-}
-
-pub async fn delete_remote_item(base_url: String, token: String, path: String) -> Result<()> {
-    let client = build_http_client(15)?;
-    let resp = client
-        .delete(format!("{base_url}/api/files/item"))
-        .bearer_auth(&token)
-        .query(&[("path", path)])
-        .send()
-        .await?;
-    let _: serde_json::Value = parse_api_json(resp).await?;
-    Ok(())
-}
-
-fn sanitize_download_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| c != '/' && c != '\\' && c != '\0')
-        .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        "download.bin".to_string()
-    } else {
-        cleaned
-    }
-}
-
-fn unique_destination(dir: &Path, filename: &str) -> PathBuf {
-    let first = dir.join(filename);
-    if !first.exists() {
-        return first;
-    }
-    let p = Path::new(filename);
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
-    let ext = p.extension().and_then(|s| s.to_str());
-    for i in 1..10_000 {
-        let candidate_name = match ext {
-            Some(e) => format!("{stem} ({i}).{e}"),
-            None => format!("{stem} ({i})"),
-        };
-        let candidate = dir.join(candidate_name);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    first
-}
-
 pub fn modifiers_from_egui(m: &egui::Modifiers) -> KeyModifiers {
     KeyModifiers {
         ctrl: m.ctrl,
@@ -2519,19 +1905,6 @@ mod tests {
             "https://example.local:8443"
         );
         assert!(normalize_target_url("   ").is_err());
-    }
-
-    #[test]
-    fn alternate_scheme_url_swaps_http_and_https() {
-        assert_eq!(
-            alternate_scheme_url("http://100.64.0.20:8484").as_deref(),
-            Some("https://100.64.0.20:8484")
-        );
-        assert_eq!(
-            alternate_scheme_url("https://100.64.0.20:8484").as_deref(),
-            Some("http://100.64.0.20:8484")
-        );
-        assert_eq!(alternate_scheme_url("ws://100.64.0.20:8484"), None);
     }
 
     #[test]

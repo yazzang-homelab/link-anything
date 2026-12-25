@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use link_capture::diagnose_system;
 use link_protocol::{normalize_pairing_code, HostInfo, OsKind, PendingApproval, SignalingMessage};
@@ -16,6 +16,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message as TMsg};
 use crate::auth::AuthManager;
 use crate::config::HostStore;
 use crate::discovery::discover_lan_hosts;
+use crate::known_hosts::Unreachable;
 use crate::local_admin::LocalAdminClient;
 
 #[derive(Debug, Deserialize)]
@@ -44,11 +45,15 @@ pub(crate) async fn parse_api_json<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// For one question to the host.
+pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub async fn run_connect(
     target: &str,
     relay_url: Option<&str>,
     code_override: Option<&str>,
     open_browser: bool,
+    forget_certificate: bool,
 ) -> Result<()> {
     let store = HostStore::load_or_init(None)?;
 
@@ -65,19 +70,35 @@ pub async fn run_connect(
             public_key: store.identity.public_key_b64.clone(),
         };
         ws.send(TMsg::Text(serde_json::to_string(&join)?)).await?;
-        println!("Connected to signaling room {norm}. Waiting for peer signaling response...");
-        if let Some(Ok(TMsg::Text(txt))) = ws.next().await {
-            println!("Relay message: {txt}");
-        }
-        return Ok(());
+        return match tokio::time::timeout(API_TIMEOUT, ws.next()).await {
+            Ok(Some(Ok(TMsg::Text(txt)))) => match serde_json::from_str(&txt)? {
+                SignalingMessage::RelayError { message, .. } => bail!("{message}"),
+                _ => {
+                    println!(
+                        "The relay works and that host is reachable through it. Showing its screen \
+                         through a relay is not possible yet: use a direct address or Tailscale."
+                    );
+                    Ok(())
+                }
+            },
+            _ => bail!("no answer from the relay"),
+        };
     }
 
     let base_url = resolve_target_url(target)?;
     println!("Connecting to {base_url}...");
 
+    let hosts = &store.known_hosts;
+    if forget_certificate {
+        hosts.forget(&base_url);
+    }
     let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .use_preconfigured_tls(hosts.tls_config(&base_url))
         .build()?;
+    let base_url = hosts.find(&client, &base_url).await.map_err(|e| match e {
+        Unreachable::NoAnswer(_) => e.into(),
+        _ => anyhow!("{e}. If you know why, repeat with --forget-certificate"),
+    })?;
 
     // Try Ed25519 trusted-device login first, fallback to 10-digit pairing code.
     let token = match try_ed25519_login(&client, &base_url, &store).await {
@@ -94,6 +115,7 @@ pub async fn run_connect(
     let info: HostInfo = client
         .get(format!("{base_url}/api/host"))
         .bearer_auth(&token)
+        .timeout(API_TIMEOUT)
         .send()
         .await?
         .error_for_status()?
@@ -143,6 +165,7 @@ pub(crate) async fn try_ed25519_login(
     let resp = client
         .post(format!("{base_url}/api/auth/challenge"))
         .json(&json!({ "device_id": store.identity.device_id }))
+        .timeout(API_TIMEOUT)
         .send()
         .await?;
     let ch_res: serde_json::Value = parse_api_json(resp).await?;
@@ -159,6 +182,7 @@ pub(crate) async fn try_ed25519_login(
             "challenge_b64": challenge,
             "signature_b64": sig,
         }))
+        .timeout(API_TIMEOUT)
         .send()
         .await?;
     let ver: PairApiResp = parse_api_json(ver_resp).await?;
@@ -182,6 +206,7 @@ pub(crate) async fn submit_pair_request(
             "os": OsKind::current_host(),
             "public_key_b64": store.identity.public_key_b64,
         }))
+        .timeout(API_TIMEOUT)
         .send()
         .await?;
     parse_api_json(resp).await
@@ -196,6 +221,7 @@ pub(crate) async fn poll_pair_status_once(
         .get(format!(
             "{base_url}/api/auth/pair/status?request_id={request_id}"
         ))
+        .timeout(API_TIMEOUT)
         .send()
         .await?;
     parse_api_json(resp).await

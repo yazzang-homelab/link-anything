@@ -514,10 +514,10 @@ impl LinkAnythingApp {
                         });
                     ui.end_row();
 
-                    ui.label(RichText::new("릴레이 URL").color(pal.text_secondary));
+                    ui.label(RichText::new("릴레이 URL (시험용)").color(pal.text_secondary));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.relay_input)
-                            .hint_text("선택 사항 (예: wss://relay.example.com)")
+                            .hint_text("비워 두세요. 릴레이로 화면 보기는 아직 되지 않습니다")
                             .desired_width(f32::INFINITY),
                     );
                     ui.end_row();

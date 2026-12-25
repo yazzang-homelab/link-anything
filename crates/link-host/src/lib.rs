@@ -7,6 +7,7 @@ pub mod files;
 pub mod gui;
 pub mod host_priority;
 pub mod input_executor;
+pub mod known_hosts;
 pub mod local_admin;
 pub mod rtc;
 pub mod server;

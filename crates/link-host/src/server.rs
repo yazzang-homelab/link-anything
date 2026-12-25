@@ -1478,11 +1478,11 @@ mod tests {
         let _ = ws_aud.close(None).await;
     }
 
-    #[cfg(feature = "gui")]
     #[tokio::test]
     async fn wss_remote_clean_close_sends_tls_close_notify_without_unexpected_eof() {
         let (_cfg, _root, state) = test_state();
         let code = state.auth.current_code();
+        let known_hosts = Arc::clone(&state.store.known_hosts);
         let remote_shutdown = Arc::clone(&state.remote);
         let tls_cfg = crate::tls::load_or_create_tls_config(&state.store.config_dir)
             .await
@@ -1502,8 +1502,9 @@ mod tests {
                 .await;
         });
 
+        let tls = known_hosts.tls_config(&format!("https://{addr}"));
         let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
+            .use_preconfigured_tls(tls.clone())
             .build()
             .unwrap();
         let pair: PairResponse = client
@@ -1523,7 +1524,7 @@ mod tests {
         let token = pair.token.unwrap();
 
         let ws_url = format!("wss://{addr}/ws/remote?token={token}");
-        let connector = Some(crate::tls::self_signed_ws_connector());
+        let connector = Some(tokio_tungstenite::Connector::Rustls(Arc::new(tls)));
         let (mut ws, _) =
             tokio_tungstenite::connect_async_tls_with_config(&ws_url, None, true, connector)
                 .await
