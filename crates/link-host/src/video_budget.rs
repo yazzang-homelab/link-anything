@@ -12,6 +12,11 @@ use std::time::{Duration, Instant};
 use crate::rtc::QualityBucket;
 
 const BITRATE_TIERS: [f32; 4] = [1.0, 0.60, 0.35, 0.20];
+/// Frame rate the encoder plans with per tier. Fixed, because the bucket outlives the moment of
+/// congestion: taking the paced rate of that moment would cap the stream for good.
+const FPS_TIERS: [f32; 4] = [1.0, 0.75, 0.50, 0.34];
+/// One large picture on a slow link delays many packets at once; that is one sign of congestion.
+const MIN_TIME_BETWEEN_CUTS: Duration = Duration::from_millis(500);
 const SUSTAINED_CONGESTION_FOR_BUCKET: Duration = Duration::from_secs(3);
 const SUSTAINED_CLEAN_FOR_RECOVERY: Duration = Duration::from_secs(6);
 const BUCKET_CHANGE_COOLDOWN: Duration = Duration::from_secs(5);
@@ -34,7 +39,7 @@ pub struct VideoBudgetGovernor {
     congested_since: Option<Instant>,
     clean_since: Option<Instant>,
     last_bucket_change: Instant,
-    last_frame_sent: Option<Instant>,
+    last_cut: Option<Instant>,
 }
 
 impl VideoBudgetGovernor {
@@ -50,13 +55,14 @@ impl VideoBudgetGovernor {
             congested_since: None,
             clean_since: None,
             last_bucket_change: now - BUCKET_CHANGE_COOLDOWN,
-            last_frame_sent: None,
+            last_cut: None,
         }
     }
 
     pub fn set_base_fps(&mut self, base_fps: u32) {
+        let at_full_rate = self.target_fps >= self.base_fps;
         self.base_fps = base_fps.clamp(5, 60);
-        if self.target_fps > self.base_fps {
+        if at_full_rate || self.target_fps > self.base_fps {
             self.target_fps = self.base_fps;
         }
     }
@@ -99,7 +105,7 @@ impl VideoBudgetGovernor {
             self.clean_since = None;
             let congested_at = *self.congested_since.get_or_insert(now);
             let prev_fps = self.target_fps;
-            self.target_fps = ((self.target_fps as f32 * 0.75).floor() as u32).max(10);
+            self.cut_fps(0.75, now);
 
             if now.duration_since(congested_at) >= SUSTAINED_CONGESTION_FOR_BUCKET
                 && now.duration_since(self.last_bucket_change) >= BUCKET_CHANGE_COOLDOWN
@@ -120,7 +126,8 @@ impl VideoBudgetGovernor {
             if now.duration_since(clean_at) >= Duration::from_secs(2)
                 && self.target_fps < self.base_fps
             {
-                self.target_fps = (self.target_fps + 5).min(self.base_fps);
+                let step = (self.target_fps / 4).max(5);
+                self.target_fps = (self.target_fps + step).min(self.base_fps);
             }
             if now.duration_since(clean_at) >= SUSTAINED_CLEAN_FOR_RECOVERY
                 && now.duration_since(self.last_bucket_change) >= BUCKET_CHANGE_COOLDOWN
@@ -146,7 +153,7 @@ impl VideoBudgetGovernor {
         self.clean_since = None;
         let congested_at = *self.congested_since.get_or_insert(now);
         let prev_fps = self.target_fps;
-        self.target_fps = ((self.target_fps as f32 * 0.70).floor() as u32).max(10);
+        self.cut_fps(0.70, now);
 
         if now.duration_since(congested_at) >= SUSTAINED_CONGESTION_FOR_BUCKET
             && now.duration_since(self.last_bucket_change) >= BUCKET_CHANGE_COOLDOWN
@@ -164,21 +171,15 @@ impl VideoBudgetGovernor {
         }
     }
 
-    /// Gates outgoing non-keyframe packets to `target_fps` without restarting the encoder.
-    /// Keyframes always pass through so H.264/Tile reference chains stay intact.
-    pub fn should_send_frame(&mut self, now: Instant, is_keyframe: bool) -> bool {
-        if is_keyframe || self.target_fps >= self.base_fps {
-            self.last_frame_sent = Some(now);
-            return true;
+    fn cut_fps(&mut self, factor: f32, now: Instant) {
+        if self
+            .last_cut
+            .is_some_and(|t| now.duration_since(t) < MIN_TIME_BETWEEN_CUTS)
+        {
+            return;
         }
-        let min_gap = Duration::from_millis((1000 / self.target_fps.max(1)).max(1) as u64);
-        match self.last_frame_sent {
-            Some(prev) if now.duration_since(prev) < min_gap => false,
-            _ => {
-                self.last_frame_sent = Some(now);
-                true
-            }
-        }
+        self.last_cut = Some(now);
+        self.target_fps = ((self.target_fps as f32 * factor) as u32).max(10);
     }
 
     pub fn effective_bucket(&self, base: QualityBucket) -> QualityBucket {
@@ -194,7 +195,7 @@ impl VideoBudgetGovernor {
             base.max_edge
         };
         QualityBucket {
-            fps: self.target_fps.min(base.fps),
+            fps: ((base.fps as f32 * FPS_TIERS[self.tier_idx]).round() as u32).clamp(5, base.fps),
             max_edge,
             bitrate_kbps,
             jpeg_quality: base.jpeg_quality,
@@ -264,5 +265,47 @@ mod tests {
         gov.on_video_drop(t0 + Duration::from_secs(10));
         assert_eq!(gov.effective_bucket(base).bitrate_kbps, 2100);
         assert_eq!(gov.effective_bucket(base).max_edge, 1280);
+    }
+
+    #[test]
+    fn one_large_picture_costs_one_cut_and_the_rate_comes_back_quickly() {
+        let mut gov = VideoBudgetGovernor::new(60);
+        let t0 = Instant::now();
+        for ms in 0..160 {
+            gov.on_video_drop(t0 + Duration::from_millis(ms));
+        }
+        assert_eq!(gov.target_fps(), 42);
+
+        // The link is fine again; pings are answered every two seconds.
+        for sec in 1..=8 {
+            gov.on_rtt_sample(20, t0 + Duration::from_secs(sec));
+        }
+        assert_eq!(gov.target_fps(), 60);
+    }
+
+    #[test]
+    fn full_quality_returns_after_congestion() {
+        let mut gov = VideoBudgetGovernor::new(60);
+        let base = QualityBucket {
+            fps: 60,
+            max_edge: 1920,
+            bitrate_kbps: 6000,
+            jpeg_quality: 0,
+        };
+        let t0 = Instant::now();
+        let mut now = t0;
+        for _ in 0..40 {
+            now += Duration::from_millis(500);
+            gov.on_video_drop(now);
+        }
+        assert_eq!(gov.target_fps(), 10);
+        assert_eq!(gov.effective_bucket(base).fps, 20);
+
+        for _ in 0..30 {
+            now += Duration::from_secs(2);
+            gov.on_rtt_sample(20, now);
+        }
+        assert_eq!(gov.effective_bucket(base), base);
+        assert_eq!(gov.target_fps(), 60);
     }
 }

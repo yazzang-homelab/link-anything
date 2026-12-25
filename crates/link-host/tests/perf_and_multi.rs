@@ -1097,7 +1097,7 @@ async fn multi_controller_shared_fanout_and_arbitration() {
         Box::new(mock_inj),
     ));
     let state = AppState::with_remote(Arc::clone(&store), Arc::clone(&remote));
-    let code = state.auth.current_code();
+    let auth = Arc::clone(&state.auth);
     let app = build_router(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1107,8 +1107,8 @@ async fn multi_controller_shared_fanout_and_arbitration() {
     });
 
     let client = reqwest::Client::new();
-    let tok1 = pair_token(&client, addr, &code, "ctrl-1").await;
-    let tok2 = pair_token(&client, addr, &code, "ctrl-2").await;
+    let tok1 = pair_token(&client, addr, &auth.current_code(), "ctrl-1").await;
+    let tok2 = pair_token(&client, addr, &auth.current_code(), "ctrl-2").await;
 
     // Start in SingleLock policy
     let pol_resp = client

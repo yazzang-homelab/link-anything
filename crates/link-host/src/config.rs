@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,7 +12,7 @@ use link_capture::CaptureBackend;
 use link_protocol::{
     ArbitrationPolicy, DeviceIdentity, FavoriteEntry, HostPermissions, ResumeState, TrustedDevice,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 fn default_ui_theme() -> String {
     "dark".to_string()
@@ -39,14 +41,16 @@ fn normalize_recent_url(raw: &str) -> String {
     }
 }
 
-fn now_unix_secs() -> u64 {
+pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
+// Missing fields take their defaults, so an older or hand-trimmed file still loads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HostConfig {
     pub host_name: String,
     pub bind: String,
@@ -57,10 +61,11 @@ pub struct HostConfig {
     pub shared_roots: Vec<PathBuf>,
     pub permissions: HostPermissions,
     pub auto_approve: bool,
+    /// Set by `host --auto-approve`: applies until this host stops and is never written to disk.
+    #[serde(skip)]
+    pub auto_approve_this_run: bool,
     pub capture_backend: String,
-    #[serde(default)]
     pub arbitration_policy: ArbitrationPolicy,
-    #[serde(default = "default_ui_theme")]
     pub ui_theme: String,
 }
 
@@ -83,6 +88,7 @@ impl Default for HostConfig {
             shared_roots: vec![home],
             permissions: HostPermissions::default(),
             auto_approve: false,
+            auto_approve_this_run: false,
             capture_backend: "auto".to_string(),
             arbitration_policy: ArbitrationPolicy::default(),
             ui_theme: default_ui_theme(),
@@ -143,62 +149,46 @@ impl HostStore {
         let id_path = dir.join("identity.json");
         let identity = if id_path.exists() {
             let raw = fs::read_to_string(&id_path)?;
-            serde_json::from_str(&raw).unwrap_or_else(|_| DeviceIdentity::generate())
+            serde_json::from_str(&raw).with_context(|| {
+                format!(
+                    "{} is damaged; restore it, or delete it to start with a new identity",
+                    id_path.display()
+                )
+            })?
         } else {
             let id = DeviceIdentity::generate();
-            write_private_file(&id_path, &serde_json::to_string_pretty(&id)?)?;
+            write_atomic(&id_path, &serde_json::to_string_pretty(&id)?, true)?;
             id
         };
 
         let cfg_path = dir.join("config.toml");
         let config = if cfg_path.exists() {
+            // Never fall back to defaults here: they share the whole home folder without TLS, which
+            // may be exactly what the owner had turned off.
             let raw = fs::read_to_string(&cfg_path)?;
-            toml::from_str(&raw).unwrap_or_default()
+            toml::from_str(&raw).with_context(|| {
+                format!(
+                    "cannot read settings from {}; fix the line below or delete the file to reset",
+                    cfg_path.display()
+                )
+            })?
         } else {
             let cfg = HostConfig::default();
-            fs::write(&cfg_path, toml::to_string_pretty(&cfg)?)?;
+            write_atomic(&cfg_path, &toml::to_string_pretty(&cfg)?, false)?;
             cfg
         };
 
         let trusted_path = dir.join("trusted_devices.json");
-        let trusted_devices: Vec<TrustedDevice> = if trusted_path.exists() {
-            fs::read_to_string(&trusted_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let trusted_devices: Vec<TrustedDevice> = load_json_or_set_aside(&trusted_path);
 
         let fav_path = dir.join("favorites.json");
-        let favorites: Vec<FavoriteEntry> = if fav_path.exists() {
-            fs::read_to_string(&fav_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let favorites: Vec<FavoriteEntry> = load_json_or_set_aside(&fav_path);
 
         let resume_path = dir.join("resume.json");
-        let resumes: HashMap<String, ResumeState> = if resume_path.exists() {
-            fs::read_to_string(&resume_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+        let resumes: HashMap<String, ResumeState> = load_json_or_set_aside(&resume_path);
 
         let recent_path = dir.join("recent_hosts.json");
-        let recent_hosts: Vec<RecentHostEntry> = if recent_path.exists() {
-            fs::read_to_string(&recent_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let recent_hosts: Vec<RecentHostEntry> = load_json_or_set_aside(&recent_path);
 
         Ok(Arc::new(Self {
             config_dir: dir,
@@ -242,47 +232,76 @@ impl HostStore {
 
     pub fn save_config(&self) -> Result<()> {
         let cfg = self.config.read().expect("config lock").clone();
-        fs::write(
-            self.config_dir.join("config.toml"),
-            toml::to_string_pretty(&cfg)?,
-        )?;
-        Ok(())
+        write_atomic(
+            &self.config_dir.join("config.toml"),
+            &toml::to_string_pretty(&cfg)?,
+            false,
+        )
     }
 
     pub fn save_trusted(&self) -> Result<()> {
         let list = self.trusted_devices.read().expect("trusted lock").clone();
-        write_private_file(
+        write_atomic(
             &self.config_dir.join("trusted_devices.json"),
             &serde_json::to_string_pretty(&list)?,
-        )?;
-        Ok(())
+            true,
+        )
+    }
+
+    /// `None` when the device is not trusted (any more).
+    pub fn device_is_view_only(&self, device_id: &str) -> Option<bool> {
+        self.trusted_devices
+            .read()
+            .expect("trusted lock")
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .map(|d| d.view_only)
+    }
+
+    /// Remembers a device as view-only (or not) across reconnects and restarts.
+    pub fn set_device_view_only(&self, device_id: &str, view_only: bool) {
+        let changed = {
+            let mut list = self.trusted_devices.write().expect("trusted lock");
+            match list.iter_mut().find(|d| d.device_id == device_id) {
+                Some(d) if d.view_only != view_only => {
+                    d.view_only = view_only;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            if let Err(e) = self.save_trusted() {
+                tracing::error!("cannot remember view-only setting: {e:#}");
+            }
+        }
     }
 
     pub fn save_favorites(&self) -> Result<()> {
         let list = self.favorites.read().expect("fav lock").clone();
-        fs::write(
-            self.config_dir.join("favorites.json"),
-            serde_json::to_string_pretty(&list)?,
-        )?;
-        Ok(())
+        write_atomic(
+            &self.config_dir.join("favorites.json"),
+            &serde_json::to_string_pretty(&list)?,
+            false,
+        )
     }
 
     pub fn save_resumes(&self) -> Result<()> {
         let map = self.resumes.read().expect("resume lock").clone();
-        fs::write(
-            self.config_dir.join("resume.json"),
-            serde_json::to_string_pretty(&map)?,
-        )?;
-        Ok(())
+        write_atomic(
+            &self.config_dir.join("resume.json"),
+            &serde_json::to_string_pretty(&map)?,
+            false,
+        )
     }
 
     pub fn save_recent_hosts(&self) -> Result<()> {
         let list = self.recent_hosts.read().expect("recent_hosts lock").clone();
-        fs::write(
-            self.config_dir.join("recent_hosts.json"),
-            serde_json::to_string_pretty(&list)?,
-        )?;
-        Ok(())
+        write_atomic(
+            &self.config_dir.join("recent_hosts.json"),
+            &serde_json::to_string_pretty(&list)?,
+            false,
+        )
     }
 
     pub fn record_recent_host(&self, url: String, name: String, os: String) {
@@ -398,15 +417,73 @@ impl HostStore {
     }
 }
 
-fn write_private_file(path: &Path, content: &str) -> Result<()> {
-    fs::write(path, content)?;
+/// Replaces `path` in one step, so a crash or a full disk leaves the previous version intact.
+/// `private` files hold secrets and are readable by the owner only from the moment they exist.
+pub(crate) fn write_atomic(path: &Path, content: &str, private: bool) -> Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    // Follow a symlinked settings file instead of replacing the link.
+    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = real.as_path();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("settings path has no file name")?;
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        let _ = fs::set_permissions(path, perms);
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = private;
+
+    let written = opts
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(content.as_bytes())?;
+            f.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("failed to save {}", path.display()))
+}
+
+/// Loads a JSON list or map. A damaged file is renamed instead of being overwritten by the next
+/// save, so its contents can still be recovered.
+pub(crate) fn load_json_or_set_aside<T: DeserializeOwned + Default>(path: &Path) -> T {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
+        Err(e) => {
+            tracing::warn!("cannot read {}: {e}", path.display());
+            return T::default();
+        }
+    };
+    match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            let aside = path.with_extension(format!("damaged-{}", now_unix_secs()));
+            let kept = fs::rename(path, &aside).is_ok();
+            tracing::error!(
+                "{} is damaged ({e}); starting empty{}",
+                path.display(),
+                if kept {
+                    format!(", old contents kept in {}", aside.display())
+                } else {
+                    String::new()
+                }
+            );
+            T::default()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -490,5 +567,62 @@ allow_audio = true
 
         reloaded.remove_recent_host("192.168.1.20:8484");
         assert_eq!(reloaded.recent_hosts.read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn broken_config_is_reported_and_left_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "tls = yes\n").unwrap();
+        let err = match HostStore::load_or_init(Some(dir.path().to_path_buf())) {
+            Ok(_) => panic!("a broken config must not load as defaults"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("config.toml"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "tls = yes\n");
+    }
+
+    #[test]
+    fn config_with_missing_fields_keeps_the_fields_it_has() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("config.toml"),
+            "bind = \"100.64.0.7:8484\"\ntls = true\n",
+        )
+        .unwrap();
+        let store = HostStore::load_or_init(Some(dir.path().to_path_buf())).unwrap();
+        let cfg = store.config.read().unwrap();
+        assert_eq!(cfg.bind, "100.64.0.7:8484");
+        assert!(cfg.tls);
+        assert!(!cfg.auto_approve);
+    }
+
+    #[test]
+    fn damaged_device_list_is_set_aside_not_overwritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("trusted_devices.json"), "[{\"device_id\":").unwrap();
+        let store = HostStore::load_or_init(Some(dir.path().to_path_buf())).unwrap();
+        assert!(store.trusted_devices.read().unwrap().is_empty());
+        store.save_trusted().unwrap();
+        let kept = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().contains("damaged-"))
+            .expect("damaged copy kept");
+        assert_eq!(fs::read_to_string(kept.path()).unwrap(), "[{\"device_id\":");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_are_owner_only_and_leave_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("secret.json");
+        write_atomic(&path, "one", true).unwrap();
+        write_atomic(&path, "two", true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "two");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

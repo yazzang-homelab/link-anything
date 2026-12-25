@@ -43,6 +43,21 @@ pub fn resolve_safe_path(roots: &[PathBuf], raw_path: &str) -> Result<PathBuf, A
     Err(err(StatusCode::FORBIDDEN, "Path outside shared roots"))
 }
 
+/// Like [`resolve_safe_path`], but names the directory entry itself: a symlink stays the link
+/// instead of becoming its target. Renaming or deleting must use this one, otherwise deleting a link
+/// to a folder deletes the folder.
+pub fn resolve_safe_entry(roots: &[PathBuf], raw_path: &str) -> Result<PathBuf, ApiErr> {
+    let req = Path::new(raw_path);
+    let (Some(parent), Some(name)) = (req.parent(), req.file_name()) else {
+        return Err(err(StatusCode::FORBIDDEN, "Path outside shared roots"));
+    };
+    let entry = resolve_safe_path(roots, &parent.to_string_lossy())?.join(name);
+    if fs::symlink_metadata(&entry).is_err() {
+        return Err(err(StatusCode::NOT_FOUND, "Path not found"));
+    }
+    Ok(entry)
+}
+
 /// Validates a new child entry inside an existing canonicalized directory inside `roots`.
 pub fn resolve_safe_new_child(
     roots: &[PathBuf],
@@ -331,19 +346,95 @@ pub async fn thumbnail(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+/// What an upload does when a file of that name is already there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnConflict {
+    /// Keep both: the new file becomes `name (1).ext`.
+    #[default]
+    Rename,
+    Overwrite,
+}
+
 #[derive(Debug, Deserialize)]
-pub struct DirQuery {
+pub struct UploadQuery {
     pub dir: String,
+    #[serde(default)]
+    pub on_conflict: OnConflict,
+}
+
+/// An upload in progress. It lives under a temporary name next to its destination, so an
+/// interrupted transfer never touches an existing file, and is removed unless it was finished.
+struct PartialUpload {
+    tmp: PathBuf,
+    finished: bool,
+}
+
+impl PartialUpload {
+    fn beside(dst: &Path) -> Self {
+        Self {
+            tmp: dst.with_file_name(format!(".link-anything-{}.part", uuid::Uuid::new_v4())),
+            finished: false,
+        }
+    }
+
+    /// Moves the finished file into place and returns its final path.
+    fn finish(mut self, dst: &Path, on_conflict: OnConflict) -> std::io::Result<PathBuf> {
+        let target = match on_conflict {
+            OnConflict::Overwrite => dst.to_path_buf(),
+            OnConflict::Rename => reserve_free_name(dst)?,
+        };
+        fs::rename(&self.tmp, &target)?;
+        self.finished = true;
+        Ok(target)
+    }
+}
+
+impl Drop for PartialUpload {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// Creates an empty file called `dst`, or `dst (1)`, `dst (2)`… if that is taken, so two uploads of
+/// the same name cannot end up in the same place.
+fn reserve_free_name(dst: &Path) -> std::io::Result<PathBuf> {
+    let stem = dst.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = dst
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let mut candidate = dst.to_path_buf();
+    for n in 1..10_000 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => return Ok(candidate),
+            // A folder of that name reports "already exists" on Unix, "access denied" on Windows.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || candidate.is_dir() => {
+                candidate = dst.with_file_name(format!("{stem} ({n}){ext}"));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 pub async fn upload_files(
     State(state): State<AppState>,
-    Query(query): Query<DirQuery>,
+    Query(query): Query<UploadQuery>,
     mut multipart: Multipart,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
+    use tokio::io::AsyncWriteExt;
+
     ensure_write_allowed(&state)?;
     let roots = state.store.shared_roots();
     let mut saved = Vec::new();
+    let failed = |e: std::io::Error| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
 
     while let Some(mut field) = multipart
         .next_field()
@@ -359,31 +450,26 @@ pub async fn upload_files(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "upload.bin".to_string());
         let dst = resolve_safe_new_child(&roots, &query.dir, &safe_name)?;
-        let mut file = tokio::fs::File::create(&dst)
-            .await
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if query.on_conflict == OnConflict::Overwrite && dst.is_dir() {
+            return Err(err(
+                StatusCode::CONFLICT,
+                format!("A folder named {safe_name} is already there"),
+            ));
+        }
 
-        use tokio::io::AsyncWriteExt;
-        loop {
-            match field.chunk().await {
-                Ok(Some(chunk)) => {
-                    if let Err(e) = file.write_all(&chunk).await {
-                        let _ = tokio::fs::remove_file(&dst).await;
-                        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    let _ = tokio::fs::remove_file(&dst).await;
-                    return Err(err(StatusCode::BAD_REQUEST, e.to_string()));
-                }
-            }
+        let upload = PartialUpload::beside(&dst);
+        let mut file = tokio::fs::File::create(&upload.tmp).await.map_err(failed)?;
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?
+        {
+            file.write_all(&chunk).await.map_err(failed)?;
         }
-        if let Err(e) = file.flush().await {
-            let _ = tokio::fs::remove_file(&dst).await;
-            return Err(err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-        }
-        saved.push(dst.to_string_lossy().into_owned());
+        file.flush().await.map_err(failed)?;
+        drop(file);
+        let stored = upload.finish(&dst, query.on_conflict).map_err(failed)?;
+        saved.push(stored.to_string_lossy().into_owned());
     }
 
     Ok(Json(json!({ "uploaded": saved })))
@@ -430,15 +516,38 @@ pub async fn rename_item(
 ) -> Result<Json<serde_json::Value>, ApiErr> {
     ensure_write_allowed(&state)?;
     let roots = state.store.shared_roots();
-    let src = resolve_safe_path(&roots, &body.path)?;
+    let src = resolve_safe_entry(&roots, &body.path)?;
+    refuse_shared_root(&roots, &src)?;
     let parent = src
         .parent()
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Cannot rename root"))?;
     let dst = resolve_safe_new_child(&roots, &parent.to_string_lossy(), &body.new_name)?;
+    // Renaming only the case of a name finds the file itself on Windows and macOS.
+    let taken = fs::symlink_metadata(&dst).is_ok()
+        && fs::canonicalize(&dst).ok() != fs::canonicalize(&src).ok();
+    if taken {
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!("{} already exists", body.new_name),
+        ));
+    }
     tokio::fs::rename(&src, &dst)
         .await
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({ "path": dst.to_string_lossy() })))
+}
+
+fn refuse_shared_root(roots: &[PathBuf], target: &Path) -> Result<(), ApiErr> {
+    let is_root = roots
+        .iter()
+        .any(|root| fs::canonicalize(root).is_ok_and(|r| r == target));
+    if is_root {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Cannot rename or delete a shared root",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn delete_item(
@@ -446,25 +555,29 @@ pub async fn delete_item(
     Query(query): Query<PathQuery>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
     ensure_write_allowed(&state)?;
-    let target = resolve_safe_path(&state.store.shared_roots(), &query.path)?;
-    // Refuse deleting a configured root directory itself.
-    for root in state.store.shared_roots() {
-        if let Ok(cr) = fs::canonicalize(root) {
-            if cr == target {
-                return Err(err(StatusCode::FORBIDDEN, "Cannot delete shared root"));
-            }
-        }
-    }
-    if target.is_dir() {
-        tokio::fs::remove_dir_all(&target)
-            .await
-            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let roots = state.store.shared_roots();
+    let target = resolve_safe_entry(&roots, &query.path)?;
+    refuse_shared_root(&roots, &target)?;
+    let kind = fs::symlink_metadata(&target)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?
+        .file_type();
+    let deleted = if kind.is_dir() {
+        tokio::fs::remove_dir_all(&target).await
     } else {
-        tokio::fs::remove_file(&target)
-            .await
-            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    }
+        remove_file_or_link(&target).await
+    };
+    deleted.map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({ "deleted": query.path })))
+}
+
+/// Removes a file, or a symlink without touching what it points to.
+async fn remove_file_or_link(target: &Path) -> std::io::Result<()> {
+    let removed = tokio::fs::remove_file(target).await;
+    // Windows removes links to folders with the folder call.
+    if cfg!(windows) && removed.is_err() {
+        return tokio::fs::remove_dir(target).await;
+    }
+    removed
 }
 
 pub async fn get_favorites(

@@ -6,6 +6,7 @@ pub mod files;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod input_executor;
+pub mod local_admin;
 pub mod rtc;
 pub mod server;
 pub mod tls;

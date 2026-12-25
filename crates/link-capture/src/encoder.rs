@@ -100,6 +100,11 @@ pub trait VideoEncoder: Send {
     fn force_keyframe(&mut self);
     fn backend_name(&self) -> &str;
     fn is_hardware(&self) -> bool;
+    /// How many frames the returned packets lag behind the frames handed in. The last picture before
+    /// a pause becomes visible only after that many more frames.
+    fn frames_behind(&self) -> u32 {
+        0
+    }
 }
 
 struct ReusableI420Buffer {

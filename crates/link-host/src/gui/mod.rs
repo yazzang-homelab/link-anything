@@ -34,8 +34,9 @@ use tokio::sync::{mpsc, oneshot};
 use crate::auth::formatted_code;
 use crate::config::HostStore;
 use crate::discovery::MdnsAdvertiser;
+use crate::local_admin::LocalAdminFile;
 use crate::rtc::run_relay_bridge;
-use crate::server::{build_router, collect_host_urls, is_tailscale_ipv4, AppState};
+use crate::server::{build_router, collect_host_urls, is_tailscale_ipv4, pairing_url, AppState};
 use crate::tls::load_or_create_tls_config;
 
 use self::command_palette::{render_command_palette, CommandPaletteState, PaletteAction};
@@ -149,6 +150,7 @@ pub(crate) struct RunningHost {
     tls_handle: Option<axum_server::Handle>,
     relay_task: Option<tokio::task::JoinHandle<()>>,
     _mdns: Option<MdnsAdvertiser>,
+    _local_admin: Option<LocalAdminFile>,
 }
 
 impl RunningHost {
@@ -351,6 +353,7 @@ pub(crate) struct LinkAnythingApp {
     pub(crate) new_share_path: String,
     pub(crate) qr_texture: Option<egui::TextureHandle>,
     pub(crate) qr_url: String,
+    qr_payload: String,
     pub(crate) host_error: Option<String>,
 
     // Peer discovery & Remote viewer state
@@ -448,6 +451,7 @@ impl LinkAnythingApp {
             new_share_path: String::new(),
             qr_texture: None,
             qr_url: String::new(),
+            qr_payload: String::new(),
             host_error: None,
             peers: Vec::new(),
             scanning_peers: false,
@@ -536,6 +540,7 @@ impl LinkAnythingApp {
             new_share_path: String::new(),
             qr_texture: None,
             qr_url: String::new(),
+            qr_payload: String::new(),
             host_error: None,
             peers: Vec::new(),
             scanning_peers: false,
@@ -604,6 +609,11 @@ impl LinkAnythingApp {
             cfg.auto_approve = self.auto_approve_input;
             cfg.tls = self.tls_input;
             cfg.permissions = self.permissions.clone();
+        }
+        if let Some(h) = &self.running_host {
+            if !self.permissions.allow_remote {
+                h.state.remote.kick_all_viewers();
+            }
         }
         match self.store.save_config() {
             Ok(()) => self.push_toast(ToastKind::Success, "호스트 설정을 저장했습니다."),
@@ -689,8 +699,9 @@ impl LinkAnythingApp {
             let relay_url = self.relay_input.trim().to_string();
             let store_clone = self.store.clone();
             let hub_clone = state.remote.clone();
+            let auth = Arc::clone(&state.auth);
             Some(self.rt.spawn(async move {
-                run_relay_bridge(relay_url, raw_code, store_clone, hub_clone).await;
+                run_relay_bridge(relay_url, auth, store_clone, hub_clone).await;
             }))
         } else {
             None
@@ -700,15 +711,16 @@ impl LinkAnythingApp {
         let mdns = MdnsAdvertiser::start(
             &self.store.identity.device_id,
             &host_name,
-            addr.port(),
+            addr,
             self.tls_input,
             env!("CARGO_PKG_VERSION"),
         );
 
         if let Some(first_url) = urls.first() {
-            self.refresh_qr(first_url);
+            self.refresh_qr(first_url, &raw_code);
         }
 
+        let local_admin = LocalAdminFile::publish(&state, addr, self.tls_input);
         tracing::info!(pairing_code = %code_fmt, urls = ?urls, "GUI host active");
         self.running_host = Some(RunningHost {
             state,
@@ -717,6 +729,7 @@ impl LinkAnythingApp {
             tls_handle,
             relay_task,
             _mdns: mdns,
+            _local_admin: local_admin,
         });
         self.push_toast(ToastKind::Success, "호스트 서버를 시작했습니다.");
     }
@@ -728,12 +741,14 @@ impl LinkAnythingApp {
         }
     }
 
-    pub(crate) fn refresh_qr(&mut self, url: &str) {
-        if self.qr_url == url && self.qr_texture.is_some() {
+    /// Shows the QR code for `url`. It contains the pairing code, so it changes when that does.
+    pub(crate) fn refresh_qr(&mut self, url: &str, pairing_code: &str) {
+        let payload = pairing_url(url, pairing_code);
+        if self.qr_payload == payload && self.qr_texture.is_some() {
             return;
         }
         self.qr_url = url.to_string();
-        if let Ok(code) = QrCode::new(url.as_bytes()) {
+        if let Ok(code) = QrCode::new(payload.as_bytes()) {
             let w = code.width();
             let quiet = 2usize;
             let scale = 6usize;
@@ -758,6 +773,7 @@ impl LinkAnythingApp {
                 img,
                 egui::TextureOptions::NEAREST,
             ));
+            self.qr_payload = payload;
         }
     }
 

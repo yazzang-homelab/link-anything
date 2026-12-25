@@ -2788,6 +2788,7 @@ mod tests {
                     allow_clipboard: true,
                     allow_audio: true,
                 },
+                view_only: false,
             }),
         );
         app.commander.left.roots = vec!["/home/demo".into(), "/".into(), "/mnt".into()];

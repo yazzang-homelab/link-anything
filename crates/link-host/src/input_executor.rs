@@ -23,6 +23,8 @@ use link_protocol::{
 use tokio::sync::mpsc;
 
 pub const RELIABLE_QUEUE_CAP: usize = 256;
+/// Releases are accepted beyond [`RELIABLE_QUEUE_CAP`], up to this many events in total.
+const RELEASE_QUEUE_CAP: usize = 4096;
 
 /// Time for the focused host app to publish its selection after a forwarded copy/cut shortcut
 /// before the clipboard is read back.
@@ -68,6 +70,22 @@ pub enum ExecutorPayload {
     ClipboardReadback {
         reply: ClipboardReplyFn,
     },
+}
+
+impl ExecutorPayload {
+    /// Letting go of a key or button. Never dropped: a lost press costs one letter, a lost release
+    /// leaves the key held down on the host.
+    fn is_release(&self) -> bool {
+        matches!(
+            self,
+            Self::MouseButtonWithPos { down: false, .. }
+                | Self::Key { down: false, .. }
+                | Self::RawEvent(
+                    InputEvent::MouseButton { down: false, .. }
+                        | InputEvent::Key { down: false, .. }
+                )
+        )
+    }
 }
 
 impl std::fmt::Debug for ExecutorPayload {
@@ -243,7 +261,12 @@ impl InputExecutor {
             if st.shutdown {
                 return false;
             }
-            if st.reliable.len() >= RELIABLE_QUEUE_CAP {
+            let cap = if payload.is_release() {
+                RELEASE_QUEUE_CAP
+            } else {
+                RELIABLE_QUEUE_CAP
+            };
+            if st.reliable.len() >= cap {
                 self.dropped_reliable.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
@@ -377,7 +400,8 @@ fn executor_thread_loop(
 
         for item in reliable_batch {
             let status = if let Some(req_epoch) = item.epoch {
-                if req_epoch != control_epoch.load(Ordering::Acquire) {
+                if req_epoch != control_epoch.load(Ordering::Acquire) && !item.payload.is_release()
+                {
                     INPUT_ACK_DENIED
                 } else {
                     execute_reliable_payload(
@@ -548,5 +572,76 @@ fn execute_reliable_payload(
             }
             Err(_) => INPUT_ACK_FAILED,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use link_capture::headless::MemoryClipboard;
+    use link_capture::CaptureError;
+
+    /// Blocks on the first event until told to go on, so that a test can fill the queue behind it.
+    struct GatedInjector {
+        gate: std::sync::mpsc::Receiver<()>,
+        waited: bool,
+        seen: Arc<Mutex<Vec<InputEvent>>>,
+    }
+
+    impl InputInjector for GatedInjector {
+        fn inject(&mut self, event: &InputEvent) -> Result<(), CaptureError> {
+            if !std::mem::replace(&mut self.waited, true) {
+                let _ = self.gate.recv();
+            }
+            self.seen.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+        fn backend_name(&self) -> &'static str {
+            "gated"
+        }
+    }
+
+    fn key(code: &str, down: bool) -> ExecutorPayload {
+        ExecutorPayload::Key {
+            code: code.into(),
+            key: String::new(),
+            down,
+            modifiers: KeyModifiers::default(),
+        }
+    }
+
+    #[test]
+    fn releases_survive_a_full_queue_and_a_leaving_viewer() {
+        let (open_gate, gate) = std::sync::mpsc::channel();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let epoch = Arc::new(AtomicU64::new(1));
+        let exec = InputExecutor::new(
+            Box::new(GatedInjector {
+                gate,
+                waited: false,
+                seen: Arc::clone(&seen),
+            }),
+            Arc::new(MemoryClipboard::default()),
+            Arc::clone(&epoch),
+        );
+        assert!(exec.submit_reliable(1, 0, 0, key("ShiftLeft", true), None));
+        // The worker takes a few events with it before it blocks; fill whatever is left.
+        while exec.submit_reliable(1, 0, 0, key("KeyA", true), None) {}
+        assert!(exec.submit_reliable(1, 0, 0, key("ShiftLeft", false), None));
+        epoch.store(2, Ordering::Release);
+        open_gate.send(()).unwrap();
+        exec.submit_sync_event(&InputEvent::ImeToggle);
+
+        let seen = seen.lock().unwrap();
+        let released = |code: &str| {
+            seen.iter()
+                .any(|e| matches!(e, InputEvent::Key { code: c, down: false, .. } if c == code))
+        };
+        assert!(released("ShiftLeft"), "{} events", seen.len());
+        let presses = seen
+            .iter()
+            .filter(|e| matches!(e, InputEvent::Key { down: true, .. }))
+            .count();
+        assert!(presses < RELIABLE_QUEUE_CAP, "old presses must be dropped");
     }
 }

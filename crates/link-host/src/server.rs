@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
-use axum::middleware::from_fn_with_state;
+use axum::middleware::{from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -17,7 +17,8 @@ use serde_json::json;
 use tower_http::cors::CorsLayer;
 
 use crate::auth::{
-    extract_ip, formatted_code, require_auth_middleware, AuthManager, CodePayload, PairOutcome,
+    extract_ip, formatted_code, require_admin_middleware, require_auth_middleware,
+    require_controller_middleware, AuthContext, AuthManager, CodePayload, PairOutcome,
 };
 use crate::config::HostStore;
 use crate::discovery::discover_lan_hosts;
@@ -55,12 +56,63 @@ impl AppState {
             remote,
         }
     }
+
+    /// Forgets a device, invalidates its logins and closes whatever it has open.
+    pub fn revoke_device(&self, device_id: &str) -> bool {
+        let removed = self.auth.revoke_device(device_id);
+        self.remote.kick_device(device_id);
+        removed
+    }
+
+    /// Applies new permissions to the running host. Turning remote control off also ends the
+    /// screens that are already open and releases keys they hold down.
+    pub fn apply_permissions(&self, next: HostPermissions) -> anyhow::Result<()> {
+        let remote_off = !next.allow_remote;
+        self.store.config.write().expect("cfg lock").permissions = next;
+        if remote_off {
+            self.remote.kick_all_viewers();
+        }
+        self.store.save_config()
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let upload_route = Router::new()
-        .route("/api/files/upload", post(files::upload_files))
-        .layer(axum::extract::DefaultBodyLimit::disable());
+    // Changes files or copies the clipboard: not for view-only devices.
+    let controller_only = Router::new()
+        .route(
+            "/api/files/upload",
+            post(files::upload_files).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route("/api/files/mkdir", post(files::mkdir))
+        .route("/api/files/rename", post(files::rename_item))
+        .route("/api/files/item", delete(files::delete_item))
+        .route(
+            "/api/remote/clipboard",
+            get(rtc::get_clipboard).post(rtc::set_clipboard),
+        )
+        .route_layer(from_fn(require_controller_middleware));
+
+    // Decides who may do what: see `require_admin_middleware`.
+    let admin_only = Router::new()
+        .route("/api/remote/sessions/policy", post(rtc::set_remote_policy))
+        .route(
+            "/api/remote/sessions/:session_id/role",
+            post(rtc::set_remote_session_role),
+        )
+        .route(
+            "/api/remote/sessions/:session_id",
+            delete(rtc::kick_remote_session),
+        )
+        .route("/api/devices/:id", delete(revoke_trusted_device))
+        .route("/api/devices/pending", get(list_pending_approvals))
+        .route("/api/devices/approve", post(approve_pending))
+        .route("/api/devices/code", get(get_pairing_code))
+        .route("/api/devices/rotate-code", post(rotate_pairing_code))
+        .route("/api/settings/permissions", put(update_permissions))
+        .route_layer(from_fn_with_state(
+            Arc::clone(&state.store),
+            require_admin_middleware,
+        ));
 
     let protected = Router::new()
         .route("/api/host", get(get_host_info))
@@ -68,10 +120,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/files/list", get(files::list_dir))
         .route("/api/files/download", get(files::download_file))
         .route("/api/files/thumbnail", get(files::thumbnail))
-        .merge(upload_route)
-        .route("/api/files/mkdir", post(files::mkdir))
-        .route("/api/files/rename", post(files::rename_item))
-        .route("/api/files/item", delete(files::delete_item))
         .route(
             "/api/files/favorites",
             get(files::get_favorites)
@@ -88,31 +136,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/remote/displays", get(rtc::get_displays))
         .route("/api/remote/ice-config", get(rtc::get_ice_config))
-        .route(
-            "/api/remote/clipboard",
-            get(rtc::get_clipboard).post(rtc::set_clipboard),
-        )
         .route("/api/remote/sessions", get(rtc::get_remote_sessions))
-        .route("/api/remote/sessions/policy", post(rtc::set_remote_policy))
-        .route(
-            "/api/remote/sessions/:session_id/role",
-            post(rtc::set_remote_session_role),
-        )
-        .route(
-            "/api/remote/sessions/:session_id",
-            delete(rtc::kick_remote_session),
-        )
         .route("/api/remote/webrtc/offer", post(rtc::webrtc_offer))
         .route("/ws/remote", get(rtc::ws_remote_handler))
         .route("/ws/control", get(rtc::ws_control_handler))
         .route("/api/devices", get(list_trusted_devices))
-        .route("/api/devices/:id", delete(revoke_trusted_device))
-        .route("/api/devices/pending", get(list_pending_approvals))
-        .route("/api/devices/approve", post(approve_pending))
-        .route("/api/devices/code", get(get_pairing_code))
-        .route("/api/devices/rotate-code", post(rotate_pairing_code))
         .route("/api/discovery/lan", get(scan_lan))
-        .route("/api/settings/permissions", put(update_permissions))
+        .merge(controller_only)
+        .merge(admin_only)
         .route_layer(from_fn_with_state(
             Arc::clone(&state.auth),
             require_auth_middleware,
@@ -165,6 +196,7 @@ async fn pair_handler(
     Json(req): Json<PairRequest>,
 ) -> Result<Json<PairResponse>, ApiErr> {
     let ip = extract_ip(&headers, peer.as_ref());
+    let view_only = is_view_only(&state, &req.device_id);
     let outcome = state
         .auth
         .pair_with_code(
@@ -182,7 +214,7 @@ async fn pair_handler(
             status: "approved".into(),
             token: Some(token),
             request_id: None,
-            host: Some(build_host_info(&state)),
+            host: Some(build_host_info(&state, view_only)),
         })),
         PairOutcome::Pending { request_id } => Ok(Json(PairResponse {
             status: "pending".into(),
@@ -211,7 +243,7 @@ async fn pair_status_handler(
             status: "approved".into(),
             token: Some(token),
             request_id: None,
-            host: Some(build_host_info(&state)),
+            host: Some(build_host_info(&state, false)),
         })),
         None => Ok(Json(PairResponse {
             status: "pending".into(),
@@ -257,11 +289,18 @@ async fn verify_handler(
         status: "approved".into(),
         token: Some(token),
         request_id: None,
-        host: Some(build_host_info(&state)),
+        host: Some(build_host_info(
+            &state,
+            is_view_only(&state, &req.device_id),
+        )),
     }))
 }
 
-fn build_host_info(state: &AppState) -> HostInfo {
+fn is_view_only(state: &AppState, device_id: &str) -> bool {
+    state.store.device_is_view_only(device_id).unwrap_or(false)
+}
+
+fn build_host_info(state: &AppState, view_only: bool) -> HostInfo {
     let cfg = state.store.config.read().expect("cfg lock").clone();
     HostInfo {
         host_id: state.store.identity.device_id.clone(),
@@ -271,11 +310,15 @@ fn build_host_info(state: &AppState) -> HostInfo {
         displays: state.remote.displays(),
         capabilities: state.remote.capabilities(),
         permissions: cfg.permissions,
+        view_only,
     }
 }
 
-async fn get_host_info(State(state): State<AppState>) -> Json<HostInfo> {
-    Json(build_host_info(&state))
+async fn get_host_info(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Json<HostInfo> {
+    Json(build_host_info(&state, ctx.view_only))
 }
 
 async fn list_trusted_devices(State(state): State<AppState>) -> Json<Vec<TrustedDevice>> {
@@ -293,7 +336,7 @@ async fn revoke_trusted_device(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
-    if state.auth.revoke_device(&id) {
+    if state.revoke_device(&id) {
         Ok(Json(json!({ "revoked": id })))
     } else {
         Err(err(StatusCode::NOT_FOUND, "Device not found"))
@@ -345,13 +388,11 @@ async fn scan_lan() -> Json<Vec<link_protocol::DiscoveredHost>> {
 async fn update_permissions(
     State(state): State<AppState>,
     Json(next): Json<HostPermissions>,
-) -> Json<HostPermissions> {
-    {
-        let mut cfg = state.store.config.write().expect("cfg lock");
-        cfg.permissions = next.clone();
-    }
-    let _ = state.store.save_config();
-    Json(next)
+) -> Result<Json<HostPermissions>, ApiErr> {
+    state
+        .apply_permissions(next.clone())
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(Json(next))
 }
 
 async fn serve_embedded_pwa(uri: Uri) -> Response {
@@ -438,12 +479,19 @@ pub fn collect_host_urls(port: u16, tls: bool) -> Vec<String> {
     urls
 }
 
+/// Address for the QR code: scanning it opens the viewer and pairs with the one-time code.
+pub fn pairing_url(base: &str, code: &str) -> String {
+    let digits: String = code.chars().filter(char::is_ascii_digit).collect();
+    format!("{base}/#pair={digits}")
+}
+
+/// Prints how to connect: the pairing code, the addresses and a QR code to scan.
 pub fn print_host_banner(port: u16, tls: bool, code: &str, relay_url: Option<&str>) {
     let urls = collect_host_urls(port, tls);
 
     println!("\n=======================================================");
     println!("  link-anything Host Active");
-    println!("  10-Digit Pairing Code : {code}");
+    println!("  10-Digit Pairing Code : {code}  (works once)");
     for u in &urls {
         println!("  Viewer URL            : {u}");
     }
@@ -452,19 +500,21 @@ pub fn print_host_banner(port: u16, tls: bool, code: &str, relay_url: Option<&st
     }
     println!("=======================================================\n");
 
-    if let Some(qr_target) = urls
+    let Some(base) = urls
         .iter()
         .find(|u| !u.contains("://127.0.0.1:"))
         .or_else(|| urls.first())
-    {
-        if let Ok(qr) = QrCode::new(qr_target.as_bytes()) {
-            let rendered = qr
-                .render::<unicode::Dense1x2>()
-                .dark_color(unicode::Dense1x2::Light)
-                .light_color(unicode::Dense1x2::Dark)
-                .build();
-            println!("{rendered}\n");
-        }
+    else {
+        return;
+    };
+    if let Ok(qr) = QrCode::new(pairing_url(base, code).as_bytes()) {
+        let rendered = qr
+            .render::<unicode::Dense1x2>()
+            .dark_color(unicode::Dense1x2::Light)
+            .light_color(unicode::Dense1x2::Dark)
+            .build();
+        println!("{rendered}");
+        println!("  Scan with the phone to connect and pair in one step.\n");
     }
 }
 
@@ -1100,7 +1150,7 @@ mod tests {
             Box::new(mock_inj),
         ));
         let state = AppState::with_remote(Arc::clone(&store), Arc::clone(&remote));
-        let code = state.auth.current_code();
+        let auth = Arc::clone(&state.auth);
         let app = build_router(state);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1113,7 +1163,7 @@ mod tests {
         let pair1: PairResponse = client
             .post(format!("http://{addr}/api/auth/pair"))
             .json(&json!({
-                "code": code,
+                "code": auth.current_code(),
                 "device_id": "ctrl-1",
                 "device_name": "Controller One",
                 "os": "linux"
@@ -1129,7 +1179,7 @@ mod tests {
         let pair2: PairResponse = client
             .post(format!("http://{addr}/api/auth/pair"))
             .json(&json!({
-                "code": code,
+                "code": auth.current_code(),
                 "device_id": "ctrl-2",
                 "device_name": "Controller Two",
                 "os": "web"
@@ -1559,6 +1609,444 @@ mod tests {
                 }
                 other => panic!("expected HTTP 403 error for {path}, got {other:?}"),
             }
+        }
+    }
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn upload(
+        app: &Router,
+        token: &str,
+        dir: &std::path::Path,
+        extra: &str,
+        name: &str,
+        content: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let body = format!(
+            "--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"{name}\"\r\n\r\n{content}\r\n--XX--\r\n"
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/files/upload?dir={}{extra}",
+                url_encode_query(&dir.to_string_lossy())
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "multipart/form-data; boundary=XX")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn view_only_devices_cannot_change_anything() {
+        let (_cfg, root, state) = test_state();
+        std::fs::write(root.path().join("a.txt"), "a").unwrap();
+        let code = state.auth.current_code();
+        let store = Arc::clone(&state.store);
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+        store.set_device_view_only("test-viewer-1", true);
+
+        let dir = root.path().to_string_lossy().into_owned();
+        let file = root.path().join("a.txt").to_string_lossy().into_owned();
+        let perms = serde_json::to_value(store.permissions()).unwrap();
+        for (method, uri, body) in [
+            (
+                "POST",
+                "/api/files/mkdir".to_string(),
+                Some(json!({"dir": dir, "name": "x"})),
+            ),
+            (
+                "POST",
+                "/api/files/rename".to_string(),
+                Some(json!({"path": file, "new_name": "b.txt"})),
+            ),
+            (
+                "DELETE",
+                format!("/api/files/item?path={}", url_encode_query(&file)),
+                None,
+            ),
+            ("GET", "/api/remote/clipboard".to_string(), None),
+            (
+                "POST",
+                "/api/remote/clipboard".to_string(),
+                Some(json!({"text": "x"})),
+            ),
+            ("PUT", "/api/settings/permissions".to_string(), Some(perms)),
+            ("GET", "/api/devices/code".to_string(), None),
+            ("GET", "/api/devices/pending".to_string(), None),
+            (
+                "POST",
+                "/api/remote/sessions/policy".to_string(),
+                Some(json!({"policy": "shared"})),
+            ),
+        ] {
+            let (status, _) = call(&app, method, &uri, &token, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        }
+        let (status, _) = upload(&app, &token, root.path(), "", "b.txt", "b").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(names_in(root.path()), ["a.txt"]);
+
+        // Watching and reading stay available.
+        let (status, _) = call(&app, "GET", "/api/files/roots", &token, None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_files_only_host_cannot_be_opened_up_remotely() {
+        let (_cfg, _root, state) = test_state();
+        state.store.config.write().unwrap().permissions.allow_remote = false;
+        let code = state.auth.current_code();
+        let admin = state.auth.issue_local_admin_token();
+        let store = Arc::clone(&state.store);
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+
+        let mut wanted = store.permissions();
+        wanted.allow_remote = true;
+        let wanted = serde_json::to_value(wanted).unwrap();
+        let uri = "/api/settings/permissions";
+        let (status, _) = call(&app, "PUT", uri, &token, Some(wanted.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!store.permissions().allow_remote);
+
+        // The host computer itself still can.
+        let (status, _) = call(&app, "PUT", uri, &admin, Some(wanted)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(store.permissions().allow_remote);
+    }
+
+    #[tokio::test]
+    async fn uploads_never_replace_a_file_unless_asked() {
+        let (_cfg, root, state) = test_state();
+        std::fs::write(root.path().join("note.txt"), "old").unwrap();
+        let code = state.auth.current_code();
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+        let read = |name: &str| std::fs::read_to_string(root.path().join(name)).unwrap();
+
+        let (status, body) = upload(&app, &token, root.path(), "", "note.txt", "new").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["uploaded"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("note (1).txt"));
+        assert_eq!(read("note.txt"), "old");
+        assert_eq!(read("note (1).txt"), "new");
+
+        let extra = "&on_conflict=overwrite";
+        let (status, _) = upload(&app, &token, root.path(), extra, "note.txt", "newer").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read("note.txt"), "newer");
+        assert_eq!(names_in(root.path()), ["note (1).txt", "note.txt"]);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_upload_leaves_the_old_file_and_no_leftovers() {
+        let (_cfg, root, state) = test_state();
+        std::fs::write(root.path().join("note.txt"), "old").unwrap();
+        let code = state.auth.current_code();
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+
+        // The closing boundary never arrives, as when the phone loses its connection.
+        let cut =
+            "--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"note.txt\"\r\n\r\npart";
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/files/upload?on_conflict=overwrite&dir={}",
+                url_encode_query(&root.path().to_string_lossy())
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "multipart/form-data; boundary=XX")
+            .body(Body::from(cut))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(names_in(root.path()), ["note.txt"]);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("note.txt")).unwrap(),
+            "old"
+        );
+    }
+
+    #[tokio::test]
+    async fn renaming_onto_an_existing_file_is_refused() {
+        let (_cfg, root, state) = test_state();
+        std::fs::write(root.path().join("a.txt"), "a").unwrap();
+        std::fs::write(root.path().join("b.txt"), "b").unwrap();
+        let code = state.auth.current_code();
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+        let a = root.path().join("a.txt").to_string_lossy().into_owned();
+        let rename = |to: &str| Some(json!({ "path": a, "new_name": to }));
+
+        let uri = "/api/files/rename";
+        let (status, _) = call(&app, "POST", uri, &token, rename("b.txt")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("b.txt")).unwrap(),
+            "b"
+        );
+        let (status, _) = call(&app, "POST", uri, &token, rename("c.txt")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names_in(root.path()), ["b.txt", "c.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deleting_or_renaming_a_link_leaves_its_target_alone() {
+        let (_cfg, root, state) = test_state();
+        let photos = root.path().join("photos");
+        std::fs::create_dir(&photos).unwrap();
+        std::fs::write(photos.join("1.jpg"), "x").unwrap();
+        std::os::unix::fs::symlink(&photos, root.path().join("link")).unwrap();
+        let code = state.auth.current_code();
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+
+        let link = root.path().join("link").to_string_lossy().into_owned();
+        let body = Some(json!({ "path": link, "new_name": "link2" }));
+        let (status, _) = call(&app, "POST", "/api/files/rename", &token, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names_in(root.path()), ["link2", "photos"]);
+
+        let link2 = root.path().join("link2").to_string_lossy().into_owned();
+        let uri = format!("/api/files/item?path={}", url_encode_query(&link2));
+        let (status, _) = call(&app, "DELETE", &uri, &token, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names_in(root.path()), ["photos"]);
+        assert_eq!(names_in(&photos), ["1.jpg"]);
+
+        // The shared folder itself stays.
+        let uri = format!(
+            "/api/files/item?path={}",
+            url_encode_query(&root.path().to_string_lossy())
+        );
+        let (status, _) = call(&app, "DELETE", &uri, &token, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    type Ws = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn serve(state: AppState) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    async fn pair_over_http(state: &AppState, addr: SocketAddr, device: &str) -> String {
+        let resp: serde_json::Value = reqwest::Client::new()
+            .post(format!("http://{addr}/api/auth/pair"))
+            .json(&json!({
+                "code": state.auth.current_code(),
+                "device_id": device,
+                "device_name": device,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        resp["token"].as_str().expect("token").to_string()
+    }
+
+    async fn open_ws(addr: SocketAddr, path: &str, token: &str) -> Ws {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        connect_async(format!("ws://{addr}{path}{sep}token={token}"))
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn say_hello(ws: &mut Ws) -> (String, link_protocol::InputRole) {
+        let hello = ControlMessage::Hello {
+            viewer_id: None,
+            device_name: None,
+            os: None,
+            supports_h264: false,
+            supports_tile: true,
+            preferred_transport: Some(link_protocol::TransportMode::WsTile),
+            audio_only: false,
+        };
+        ws.send(TMsg::Text(serde_json::to_string(&hello).unwrap()))
+            .await
+            .unwrap();
+        wait_for(ws, |m| match m {
+            ControlMessage::SessionState {
+                session_id, role, ..
+            } => Some((session_id, role)),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn wait_for<T>(ws: &mut Ws, pick: impl Fn(ControlMessage) -> Option<T>) -> T {
+        let search = async {
+            while let Some(Ok(msg)) = ws.next().await {
+                let TMsg::Text(txt) = msg else { continue };
+                if let Some(found) = serde_json::from_str(&txt).ok().and_then(&pick) {
+                    return found;
+                }
+            }
+            panic!("connection closed before the expected message");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), search)
+            .await
+            .expect("expected message did not arrive")
+    }
+
+    #[tokio::test]
+    async fn revoking_a_device_closes_its_screen_and_says_why() {
+        let (_cfg, _root, state) = test_state();
+        let addr = serve(state.clone()).await;
+        let token = pair_over_http(&state, addr, "phone").await;
+        let mut ws = open_ws(addr, "/ws/remote", &token).await;
+        say_hello(&mut ws).await;
+
+        assert!(state.revoke_device("phone"));
+        let reason = wait_for(&mut ws, |m| match m {
+            ControlMessage::SessionEnded { reason } => Some(reason),
+            _ => None,
+        })
+        .await;
+        assert_eq!(reason, link_protocol::SessionEndReason::Revoked);
+        assert!(state.remote.sessions_summary().viewers.is_empty());
+        assert!(
+            connect_async(format!("ws://{addr}/ws/remote?token={token}"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_view_only_device_stays_view_only_after_reconnecting() {
+        use link_protocol::InputRole;
+        let (_cfg, _root, state) = test_state();
+        let addr = serve(state.clone()).await;
+        let token = pair_over_http(&state, addr, "guest").await;
+        let mut ws = open_ws(addr, "/ws/remote", &token).await;
+        let (session_id, role) = say_hello(&mut ws).await;
+        assert_eq!(role, InputRole::Controller);
+        state
+            .remote
+            .set_viewer_role(&session_id, InputRole::ViewOnly, None)
+            .unwrap();
+        drop(ws);
+
+        let mut again = open_ws(addr, "/ws/remote", &token).await;
+        assert_eq!(say_hello(&mut again).await.1, InputRole::ViewOnly);
+    }
+
+    #[tokio::test]
+    async fn limiting_yourself_can_be_undone_and_ends_with_the_session() {
+        use link_protocol::InputRole;
+        let (_cfg, _root, state) = test_state();
+        let app = build_router(state.clone());
+        let addr = serve(state.clone()).await;
+        let token = pair_over_http(&state, addr, "phone").await;
+        let mut ws = open_ws(addr, "/ws/remote", &token).await;
+        let (session_id, _) = say_hello(&mut ws).await;
+
+        let route = format!("/api/remote/sessions/{session_id}/role");
+        for role in ["view_only", "controller", "view_only"] {
+            let body = Some(json!({ "role": role }));
+            let (status, summary) = call(&app, "POST", &route, &token, body).await;
+            assert_eq!(status, StatusCode::OK, "{role}");
+            assert_eq!(summary["viewers"][0]["role"], role);
+        }
+        drop(ws);
+
+        let mut again = open_ws(addr, "/ws/remote", &token).await;
+        assert_eq!(say_hello(&mut again).await.1, InputRole::Controller);
+    }
+
+    #[tokio::test]
+    async fn a_device_cannot_attach_its_input_to_another_devices_session() {
+        let (_cfg, _root, state) = test_state();
+        let addr = serve(state.clone()).await;
+        let owner = pair_over_http(&state, addr, "owner").await;
+        let guest = pair_over_http(&state, addr, "guest").await;
+        state.store.set_device_view_only("guest", true);
+        let mut owner_ws = open_ws(addr, "/ws/remote", &owner).await;
+        let (owner_session, _) = say_hello(&mut owner_ws).await;
+
+        let path = format!("/ws/control?session_id={owner_session}");
+        let mut guest_ws = open_ws(addr, &path, &guest).await;
+        let click = ControlMessage::Input(InputEvent::MouseMoveRel { dx: 1.0, dy: 1.0 });
+        guest_ws
+            .send(TMsg::Text(serde_json::to_string(&click).unwrap()))
+            .await
+            .unwrap();
+        // Answered after the input above was handled.
+        guest_ws
+            .send(TMsg::Text(
+                serde_json::to_string(&ControlMessage::Ping { ts: 7 }).unwrap(),
+            ))
+            .await
+            .unwrap();
+        wait_for(&mut guest_ws, |m| {
+            matches!(m, ControlMessage::Pong { ts: 7 }).then_some(())
+        })
+        .await;
+        assert_eq!(state.remote.injected_input_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_webrtc_offer_leaves_no_viewer_behind() {
+        let (_cfg, _root, state) = test_state();
+        let code = state.auth.current_code();
+        let remote = Arc::clone(&state.remote);
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+        for sdp in [
+            "nonsense",
+            "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n",
+        ] {
+            let body = Some(json!({ "sdp": sdp }));
+            let (status, _) = call(&app, "POST", "/api/remote/webrtc/offer", &token, body).await;
+            assert!(!status.is_success(), "{sdp:?}");
+            assert!(remote.sessions_summary().viewers.is_empty(), "{sdp:?}");
         }
     }
 }

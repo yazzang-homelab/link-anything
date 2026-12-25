@@ -4,6 +4,7 @@ use egui::{Color32, CornerRadius, FontId, RichText};
 use link_protocol::{ArbitrationPolicy, InputRole};
 
 use crate::auth::formatted_code;
+use crate::auth::AuthManager;
 use crate::client_cli::open_in_browser;
 
 use super::icons::{draw_icon, Icon};
@@ -247,8 +248,9 @@ impl LinkAnythingApp {
                         }
                     }
                 });
-                if let Some(u) = picked_url {
-                    self.refresh_qr(&u);
+                let shown_url = picked_url.unwrap_or_else(|| self.qr_url.clone());
+                if !shown_url.is_empty() {
+                    self.refresh_qr(&shown_url, &code);
                 }
 
                 ui.add_space(8.0);
@@ -299,7 +301,7 @@ impl LinkAnythingApp {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(
-                                    "같은 LAN 또는 Tailscale 네트워크에서 QR을 스캔한 뒤 위 6자리 페어링 코드를 입력하세요.",
+                                    "같은 LAN 또는 Tailscale 네트워크에서 휴대폰으로 QR을 스캔하면 코드를 입력하지 않아도 바로 연결됩니다.",
                                 )
                                 .size(12.0)
                                 .color(pal.text_secondary),
@@ -628,10 +630,10 @@ impl LinkAnythingApp {
                     });
                 }
                 if let Some(id) = revoke_id {
-                    if let Ok(mut list) = self.store.trusted_devices.write() {
-                        list.retain(|d| d.device_id != id);
-                    }
-                    let _ = self.store.save_trusted();
+                    match &self.running_host {
+                        Some(h) => h.state.revoke_device(&id),
+                        None => AuthManager::new(self.store.clone()).revoke_device(&id),
+                    };
                     self.push_toast(ToastKind::Info, "신뢰 기기를 해제했습니다.");
                 }
             }

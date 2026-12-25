@@ -1,4 +1,3 @@
-use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -14,6 +13,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
+
+use crate::config::write_atomic;
 
 /// Server TLS stream wrapper that ensures a TLS `close_notify` alert is flushed to the kernel
 /// socket buffer on drop even when higher-level upgraded protocols (such as `axum::extract::ws::WebSocket`
@@ -164,14 +165,8 @@ pub async fn load_or_create_tls_config(config_dir: &Path) -> Result<RustlsConfig
         }
 
         let CertifiedKey { cert, key_pair } = generate_simple_self_signed(sans)?;
-        fs::write(&cert_path, cert.pem())?;
-        let key_pem = key_pair.serialize_pem();
-        fs::write(&key_path, key_pem)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-        }
+        write_atomic(&key_path, &key_pair.serialize_pem(), true)?;
+        write_atomic(&cert_path, &cert.pem(), false)?;
         tracing::info!(cert = %cert_path.display(), "Generated self-signed TLS certificate");
     }
 

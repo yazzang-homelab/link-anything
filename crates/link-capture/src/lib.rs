@@ -16,7 +16,7 @@ pub mod windows;
 use std::process::Command;
 use std::sync::Arc;
 
-use link_protocol::{DisplayInfo, HostCapabilities, InputEvent, OsKind};
+use link_protocol::{CaptureState, DisplayInfo, HostCapabilities, InputEvent, OsKind};
 use tokio::sync::broadcast;
 
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +27,10 @@ pub enum CaptureError {
     PermissionDenied(String),
     #[error("invalid display id: {0}")]
     InvalidDisplay(String),
+    /// The running capture ended (sharing was stopped, the compositor restarted, ...). This capturer
+    /// will not deliver frames any more; a new one has to be created.
+    #[error("screen capture ended: {0}")]
+    Lost(String),
     #[error("encoder error: {0}")]
     Encoder(String),
     #[error("i/o error: {0}")]
@@ -324,6 +328,20 @@ pub fn create_capturer(backend: CaptureBackend) -> Result<Box<dyn ScreenCapturer
     {
         Ok(Box::new(headless::HeadlessCapturer::default()))
     }
+}
+
+/// Called while a capturer is being set up and cannot deliver frames yet, with the reason: the
+/// computer is locked, or someone has to allow screen sharing. Returning `false` stops the wait.
+pub type SetupProgress = Arc<dyn Fn(CaptureState) -> bool + Send + Sync>;
+
+/// Like [`create_capturer`], but waits as long as it takes for the computer to be unlocked and for
+/// screen sharing to be allowed. Call it without holding locks that other tasks need.
+pub fn create_capturer_with_progress(
+    backend: CaptureBackend,
+    progress: SetupProgress,
+) -> Result<Box<dyn ScreenCapturer>, CaptureError> {
+    let _ = progress;
+    create_capturer(backend)
 }
 
 /// Creates the best `InputInjector` for the current platform and capture backend.

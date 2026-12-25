@@ -8,9 +8,9 @@ use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use link_protocol::{
     decode_binary_input_ack, encode_binary_input, ArbitrationPolicy, BinaryInputFrame,
-    BinaryInputPayload, ControlMessage, DisplayInfo, FileListResponse, HostInfo,
+    BinaryInputPayload, CaptureState, ControlMessage, DisplayInfo, FileListResponse, HostInfo,
     HostSessionSummary, InputEvent, InputRole, KeyModifiers, MouseBtn, OsKind, QualityPreset,
-    StreamStats, TransportMode,
+    SessionEndReason, StreamStats, TransportMode,
 };
 use openh264::decoder::Decoder as OpenH264Decoder;
 use openh264::formats::YUVSource;
@@ -49,6 +49,33 @@ pub struct SessionStateSnapshot {
     pub encoder_backend: String,
     pub capture_backend: String,
     pub viewer_count: usize,
+}
+
+/// Why there is no fresh picture, or `None` while the host is sending one.
+pub fn capture_state_text(state: CaptureState) -> Option<&'static str> {
+    match state {
+        CaptureState::Live => None,
+        CaptureState::Locked => Some("상대 PC가 잠겨 있습니다. 잠금을 풀면 화면이 나옵니다."),
+        CaptureState::AwaitingPermission => {
+            Some("상대 PC에 화면 공유를 허용할지 묻는 창이 떠 있습니다. 허용해 주세요.")
+        }
+        CaptureState::Denied => {
+            Some("상대 PC에서 화면 공유를 거부했습니다. 다시 연결하면 한 번 더 묻습니다.")
+        }
+        CaptureState::Unavailable => {
+            Some("상대 PC의 화면을 가져오지 못하고 있습니다. 자동으로 다시 시도합니다.")
+        }
+    }
+}
+
+fn session_end_text(reason: SessionEndReason) -> &'static str {
+    match reason {
+        SessionEndReason::Kicked => "상대 PC에서 이 연결을 끊었습니다",
+        SessionEndReason::Revoked => {
+            "상대 PC에서 이 기기의 등록을 해제했습니다. 다시 연결하려면 새 코드가 필요합니다"
+        }
+        SessionEndReason::RemoteDisabled => "상대 PC에서 원격 제어를 껐습니다",
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +234,7 @@ pub struct RemoteSessionHandle {
     pub stats: Arc<Mutex<Option<StreamStats>>>,
     pub session_state: Arc<Mutex<Option<SessionStateSnapshot>>>,
     pub viewers_summary: Arc<Mutex<Option<HostSessionSummary>>>,
+    pub capture_state: Arc<Mutex<CaptureState>>,
     pub displays: Arc<Mutex<Vec<DisplayInfo>>>,
     pub active_display: Arc<Mutex<Option<String>>>,
     pub clipboard_from_host: Arc<Mutex<Option<String>>>,
@@ -280,6 +308,7 @@ impl RemoteSessionHandle {
             stats: Arc::new(Mutex::new(None)),
             session_state: Arc::new(Mutex::new(None)),
             viewers_summary: Arc::new(Mutex::new(None)),
+            capture_state: Arc::default(),
             displays: Arc::new(Mutex::new(Vec::new())),
             active_display: Arc::new(Mutex::new(None)),
             clipboard_from_host: Arc::new(Mutex::new(None)),
@@ -577,6 +606,7 @@ pub fn connect_remote_session(
     let stats = Arc::new(Mutex::new(None));
     let session_state = Arc::new(Mutex::new(None));
     let viewers_summary = Arc::new(Mutex::new(None));
+    let capture_state: Arc<Mutex<CaptureState>> = Arc::default();
     let displays_slot = Arc::new(Mutex::new(Vec::new()));
     let active_display = Arc::new(Mutex::new(None));
     let clipboard_from_host = Arc::new(Mutex::new(None));
@@ -592,6 +622,7 @@ pub fn connect_remote_session(
         stats: Arc::clone(&stats),
         session_state: Arc::clone(&session_state),
         viewers_summary: Arc::clone(&viewers_summary),
+        capture_state: Arc::clone(&capture_state),
         displays: Arc::clone(&displays_slot),
         active_display: Arc::clone(&active_display),
         clipboard_from_host: Arc::clone(&clipboard_from_host),
@@ -986,6 +1017,17 @@ pub fn connect_remote_session(
                                                 });
                                             }
                                             ctx.request_repaint();
+                                        }
+                                        ControlMessage::CaptureState { state, .. } => {
+                                            if let Ok(mut g) = capture_state.lock() {
+                                                *g = state;
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                        ControlMessage::SessionEnded { reason } => {
+                                            break DisconnectReason::FatalError(
+                                                session_end_text(reason).into(),
+                                            );
                                         }
                                         ControlMessage::ViewersUpdated { summary } => {
                                             if let Ok(mut g) = viewers_summary.lock() {

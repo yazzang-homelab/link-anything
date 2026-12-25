@@ -1,16 +1,22 @@
-use std::io::{self, Write};
+use std::collections::HashSet;
+use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use link_capture::diagnose_system;
-use link_protocol::{normalize_pairing_code, HostInfo, OsKind, SignalingMessage};
+use link_protocol::{normalize_pairing_code, HostInfo, OsKind, PendingApproval, SignalingMessage};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_tungstenite::{connect_async, tungstenite::Message as TMsg};
 
+use crate::auth::AuthManager;
 use crate::config::HostStore;
 use crate::discovery::discover_lan_hosts;
+use crate::local_admin::LocalAdminClient;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct PairApiResp {
@@ -224,7 +230,9 @@ fn prompt_line(prompt: &str) -> Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
     let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
+    if io::stdin().read_line(&mut line)? == 0 {
+        bail!("no more input");
+    }
     Ok(line.trim().to_string())
 }
 
@@ -237,26 +245,71 @@ pub(crate) fn open_in_browser(url: &str) {
     let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
 }
 
-pub fn run_devices(scan: bool, revoke: Option<&str>) -> Result<()> {
-    let store = HostStore::load_or_init(None)?;
-    if let Some(id) = revoke {
-        let mut list = store.trusted_devices.write().expect("trusted lock");
-        let before = list.len();
-        list.retain(|d| d.device_id != id);
-        let removed = list.len() != before;
-        drop(list);
-        if removed {
-            store.save_trusted()?;
-            println!("Revoked trusted device: {id}");
-        } else {
-            println!("Device not found: {id}");
+#[derive(Debug, Default)]
+pub struct DevicesOptions {
+    pub scan: bool,
+    pub code: bool,
+    pub approve: Option<String>,
+    pub deny: Option<String>,
+    pub revoke: Option<String>,
+    pub config_dir: Option<PathBuf>,
+}
+
+/// Finds the one waiting request the user meant: `last`, or the start of its id or device name.
+fn pick_request<'a>(pending: &'a [PendingApproval], wanted: &str) -> Result<&'a PendingApproval> {
+    if wanted == "last" {
+        return pending.last().context("No device is waiting for approval");
+    }
+    let wanted = wanted.to_lowercase();
+    let mut matches = pending.iter().filter(|p| {
+        p.request_id.starts_with(&wanted) || p.device_name.to_lowercase().starts_with(&wanted)
+    });
+    match (matches.next(), matches.next()) {
+        (Some(only), None) => Ok(only),
+        (None, _) => bail!("No waiting device matches {wanted:?}"),
+        _ => bail!("{wanted:?} matches several waiting devices; use the id"),
+    }
+}
+
+pub async fn run_devices(opts: DevicesOptions) -> Result<()> {
+    let store = HostStore::load_or_init(opts.config_dir)?;
+    let running = LocalAdminClient::connect(&store.config_dir).await;
+
+    if opts.code || opts.approve.is_some() || opts.deny.is_some() {
+        let host = running
+            .as_ref()
+            .context("No host is running on this computer with these settings")?;
+        if opts.code {
+            println!("{}", host.pairing_code().await?);
+        }
+        for (wanted, approved) in [(opts.approve, true), (opts.deny, false)] {
+            let Some(wanted) = wanted else { continue };
+            let pending = host.pending().await?;
+            let req = pick_request(&pending, &wanted)?;
+            host.decide(&req.request_id, approved).await?;
+            println!(
+                "{} {} ({})",
+                if approved { "Approved" } else { "Denied" },
+                req.device_name,
+                req.remote_addr
+            );
         }
         return Ok(());
     }
 
-    if scan {
+    if let Some(id) = opts.revoke {
+        if let Some(host) = &running {
+            host.revoke(&id).await?;
+        } else if !AuthManager::new(Arc::clone(&store)).revoke_device(&id) {
+            bail!("Device not found: {id}");
+        }
+        println!("Revoked trusted device: {id}");
+        return Ok(());
+    }
+
+    if opts.scan {
         println!("Scanning LAN for _link-anything._tcp.local. hosts...");
-        let hosts = discover_lan_hosts(1500);
+        let hosts = tokio::task::spawn_blocking(|| discover_lan_hosts(1500)).await?;
         if hosts.is_empty() {
             println!("No LAN hosts discovered.");
         } else {
@@ -276,21 +329,67 @@ pub fn run_devices(scan: bool, revoke: Option<&str>) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(host) = &running {
+        for p in host.pending().await? {
+            println!(
+                "Waiting for approval: {} ({:?}) from {}  id={}",
+                p.device_name,
+                p.os,
+                p.remote_addr,
+                &p.request_id[..8.min(p.request_id.len())]
+            );
+        }
+    }
+
     let list = store.trusted_devices.read().expect("trusted lock").clone();
     if list.is_empty() {
         println!("No trusted devices registered.");
     } else {
         for d in list {
             println!(
-                "  {} ({:?})  id={}  fp={}",
+                "  {} ({:?}){}  id={}  fp={}",
                 d.name,
                 d.os,
+                if d.view_only { "  view-only" } else { "" },
                 d.device_id,
                 &d.fingerprint[..12.min(d.fingerprint.len())]
             );
         }
     }
     Ok(())
+}
+
+/// Asks on the host's terminal whether to let a new device in, so a computer without the desktop app
+/// can accept its first device. Does nothing when nobody is at a terminal (services, pipes).
+pub fn spawn_terminal_approver(auth: Arc<AuthManager>) {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut asked = HashSet::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(400));
+            for req in auth.pending_approvals() {
+                if !asked.insert(req.request_id.clone()) {
+                    continue;
+                }
+                let question = format!(
+                    "\nAllow {} ({:?}, {}) to use this computer? [y/N] ",
+                    req.device_name, req.os, req.remote_addr
+                );
+                // End of input: nobody can answer any more.
+                let Ok(answer) = prompt_line(&question) else {
+                    return;
+                };
+                let yes = matches!(answer.to_lowercase().as_str(), "y" | "yes");
+                match auth.decide_approval(&req.request_id, yes) {
+                    Ok(()) if yes => println!("Allowed {}.", req.device_name),
+                    Ok(()) => println!("Refused {}.", req.device_name),
+                    Err((_, why)) => println!("{why}"),
+                }
+            }
+        }
+    });
 }
 
 pub fn run_doctor() {

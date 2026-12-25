@@ -14,8 +14,8 @@ use super::ime_toggle_key::IME_TOGGLE_SENTINEL;
 use super::peers::PeerSource;
 use super::theme::{self, semibold_family, ThemePalette};
 use super::viewer::{
-    modifiers_from_egui, resolve_default_display_id, resolve_egui_key_code, RemoteSessionHandle,
-    ViewerPhase,
+    capture_state_text, modifiers_from_egui, resolve_default_display_id, resolve_egui_key_code,
+    RemoteSessionHandle, ViewerPhase,
 };
 use super::widgets::{
     icon_button, monitor_topology_map, pill_badge, primary_cta_button, pulsing_dot,
@@ -897,6 +897,11 @@ impl LinkAnythingApp {
             return;
         };
         let frame_snapshot = sess_ref.latest_frame.lock().ok().and_then(|g| g.clone());
+        let no_picture_because = sess_ref
+            .capture_state
+            .lock()
+            .ok()
+            .and_then(|state| capture_state_text(*state));
 
         if let Some(frame) = frame_snapshot {
             if frame.seq != self.last_frame_seq {
@@ -925,7 +930,7 @@ impl LinkAnythingApp {
             ui.painter().text(
                 outer_rect.center(),
                 Align2::CENTER_CENTER,
-                "원격 화면 프레임 수신 중…",
+                no_picture_because.unwrap_or("원격 화면을 받는 중…"),
                 FontId::proportional(15.0),
                 pal.text_secondary,
             );
@@ -939,6 +944,25 @@ impl LinkAnythingApp {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(clipped_ui_rect));
             child.set_clip_rect(clipped_ui_rect);
             self.gl_video.paint(&mut child, img_rect);
+        }
+        if let Some(reason) = no_picture_because {
+            // The last picture stays visible; without a word it would look like a frozen screen.
+            let painter = ui.painter();
+            let text = painter.layout_no_wrap(
+                reason.to_owned(),
+                FontId::proportional(14.0),
+                Color32::WHITE,
+            );
+            let banner = Align2::CENTER_TOP.anchor_size(
+                outer_rect.center_top() + egui::vec2(0.0, 12.0),
+                text.size() + egui::vec2(28.0, 16.0),
+            );
+            painter.rect_filled(banner, 8.0, Color32::from_black_alpha(210));
+            painter.galley(
+                banner.shrink2(egui::vec2(14.0, 8.0)).min,
+                text,
+                Color32::WHITE,
+            );
         }
 
         let hud_visible = self.hud.visible;
@@ -1702,6 +1726,7 @@ mod tests {
                 ffmpeg_available: false,
                 hw_encoders: Vec::new(),
             },
+            view_only: false,
         }
     }
 
