@@ -155,7 +155,7 @@ jobs:
       - name: Use the app
         run: |
           sudo hostname studio-pc
-          sudo apt-get install -y --no-install-recommends python3-tk fonts-dejavu-core > /dev/null
+          sudo apt-get install -y --no-install-recommends python3-tk fonts-dejavu-core imagemagick > /dev/null
           Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp > /dev/null 2>&1 &
           DISPLAY=:99 node mobile/android/tools/emulator/check.mjs "$RUNNER_TEMP/apk/app-debug.apk" \
             "$RUNNER_TEMP/apk/app-release.apk" target/release/link-anything emulator

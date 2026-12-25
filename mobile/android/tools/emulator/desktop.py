@@ -4,7 +4,7 @@
 usage: desktop.py <folder>
 
 Fills the screen of $DISPLAY. In the folder it keeps `events.jsonl` (one line for each move, button and
-key) and `note.txt` (the text of the note).
+key) and `note.txt` (the text of the note). What is put there as `fill.txt` is added to the note.
 """
 import json
 import sys
@@ -74,6 +74,14 @@ def save(_event):
     note.edit_modified(False)
 
 
+def fill():
+    more = FOLDER / "fill.txt"
+    if more.exists():
+        note.insert("end", more.read_text(encoding="utf-8"))
+        more.rename(FOLDER / "filled.txt")
+    root.after(300, fill)
+
+
 def pointer(kind):
     return lambda e: log(kind, button=e.num if kind != "move" else 0, x=e.x_root, y=e.y_root)
 
@@ -86,5 +94,6 @@ root.bind_all("<KeyPress>", lambda e: log("key", name=e.keysym), add=True)
 root.update()
 note.focus_force()
 save(None)
+fill()
 log("ready", width=width, height=height)
 root.mainloop()

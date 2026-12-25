@@ -134,6 +134,8 @@ async function openPage(address) {
   await new Promise((done, failed) => ((socket.onopen = done), (socket.onerror = failed)));
   const waiting = new Map();
   const errors = [];
+  /** Gets every binary packet of the PC once it is set. */
+  let onPacket = null;
   let id = 0;
   socket.onmessage = ({ data }) => {
     const message = JSON.parse(data);
@@ -142,6 +144,9 @@ async function openPage(address) {
     if (message.method === 'Runtime.exceptionThrown') {
       const { exception, text } = message.params.exceptionDetails;
       errors.push(exception?.description?.split('\n').slice(0, 2).join(' ') ?? text);
+    }
+    if (message.method === 'Network.webSocketFrameReceived' && message.params.response.opcode === 2) {
+      onPacket?.(Buffer.from(message.params.response.payloadData, 'base64'));
     }
   };
   const command = (method, params = {}) => new Promise((done, failed) => {
@@ -177,6 +182,10 @@ async function openPage(address) {
       tap(...(await page.place(selector)));
       await sleep(500);
     },
+    async watchPackets(handler) {
+      onPacket = handler;
+      await command(handler ? 'Network.enable' : 'Network.disable');
+    },
     text: () => page.ev(`document.body.innerText.replace(/\\s+/g, ' ')`),
     async sees(pattern, ms) {
       must(await page.until(`${pattern}.test(document.body.innerText)`, ms), `${pattern} is not on the page: ${(await page.text()).slice(0, 300)}`);
@@ -192,14 +201,16 @@ async function openTab(page, tab) {
   } else await page.tap(`.nav-tabs [data-tab=${tab}]`);
 }
 
-/** The picture of the PC as the page shows it: the color at a place of the desktop. */
-const colorAt = (page, x, y) => page.ev(`(() => {
+/** Makes a copy of the picture of the PC as the page shows it. */
+const COPY = `
   const video = document.querySelector('#rm-video');
   const source = video.checkVisibility() && video.videoWidth ? video : document.querySelector('#rm-canvas');
   const [w, h] = [source.videoWidth || source.width, source.videoHeight || source.height];
   const copy = Object.assign(document.createElement('canvas'), { width: w, height: h });
   const context = copy.getContext('2d');
-  context.drawImage(source, 0, 0);
+  context.drawImage(source, 0, 0);`;
+/** Its color at a place of the desktop. */
+const colorAt = (page, x, y) => page.ev(`(() => {${COPY}
   return [...context.getImageData(Math.round(${x} * w / ${DESKTOP.width}), Math.round(${y} * h / ${DESKTOP.height}), 1, 1).data.slice(0, 3)];
 })()`);
 async function live(page, ms = 40000) {
@@ -210,14 +221,21 @@ async function live(page, ms = 40000) {
   })()`, ms);
   must(ok, `no live picture: ${(await page.text()).slice(0, 300)}`);
 }
+/** Where the whole desktop is painted on the page: in the middle of its frame, with its own shape. */
+const painted = (page) => page.ev(`(() => {
+  const r = document.querySelector('#rm-picture').getBoundingClientRect();
+  const k = Math.min(r.width / ${DESKTOP.width}, r.height / ${DESKTOP.height});
+  const [w, h] = [${DESKTOP.width} * k, ${DESKTOP.height} * k];
+  return { x: r.x + (r.width - w) / 2, y: r.y + (r.height - h) / 2, w, h, pixels: devicePixelRatio, pageW: innerWidth, pageH: innerHeight };
+})()`);
 /** Where a place of the desktop is on the screen of the phone. */
 async function phonePlace(page, x, y) {
-  const at = await page.ev(`(() => {
-    const r = document.querySelector('#rm-picture').getBoundingClientRect();
-    return [(r.x + ${x} / ${DESKTOP.width} * r.width) * devicePixelRatio, (r.y + ${y} / ${DESKTOP.height} * r.height) * devicePixelRatio];
-  })()`);
+  const at = await painted(page);
   const start = pageOffset();
-  return [Math.round(start.x + at[0]), Math.round(start.y + at[1])];
+  return [
+    Math.round(start.x + (at.x + (x / DESKTOP.width) * at.w) * at.pixels),
+    Math.round(start.y + (at.y + (y / DESKTOP.height) * at.h) * at.pixels),
+  ];
 }
 
 // --- The PC ---------------------------------------------------------------------------------------
@@ -389,7 +407,7 @@ await step('Picture: the desktop with its own colors', async () => {
   must(!wrong.length, `other colors: ${wrong}`);
 });
 
-await step('Finger: moves the pointer, taps, drags and scrolls on the PC', async () => {
+await step('Finger: moves the pointer, taps and drags on the PC', async () => {
   const [x, y] = await phonePlace(page, 700, 500);
   const moves = await arrived(() => sh(`input swipe ${x} ${y} ${x - 200} ${y - 60} 300`), (l) => l.filter((e) => e.kind === 'move').length > 2);
   const pointer = moves.filter((e) => e.kind === 'move');
@@ -409,7 +427,10 @@ await step('Finger: moves the pointer, taps, drags and scrolls on the PC', async
 await step('Keyboard: what is typed arrives on the PC', async () => {
   // First puts the caret of the PC into the note.
   await page.ev(`(() => { const s = document.querySelector('#ms-mode'); s.value = 'direct'; s.onchange(); })()`);
-  tap(...(await phonePlace(page, 400, 500)));
+  const place = await phonePlace(page, 400, 500);
+  const press = (await arrived(() => tap(...place), (l) => l.some((e) => e.kind === 'release'))).find((e) => e.kind === 'press');
+  // One pixel of the phone covers almost two of the PC.
+  must(press && Math.hypot(press.x - 400, press.y - 500) < 6, `the finger pressed 400,500, but the PC got ${JSON.stringify(press)}`);
   await sleep(800);
   await page.tap('#mp-kb');
   must(await until(keyboardShown, 5000), 'the keyboard of the phone does not open');
@@ -436,15 +457,62 @@ await step('Back closes the keyboard, then the menu', async () => {
   must(isOnTop(VIEWER) && windowsOf(VIEWER) === 1, 'a question appeared');
 });
 
+await step('Two fingers scroll the PC, and the phone shows exactly the same picture', async () => {
+  const words = ['quiet', 'garden', 'winter', 'paper', 'bridge', 'letter'];
+  const lines = Array.from({ length: 150 }, (_, i) => `${i + 1}. ${words.map((w, k) => w.slice((i * 7 + k * 3) % 4)).join(' ')}`);
+  fs.writeFileSync(path.join(desk, 'fill.tmp'), `\n${lines.join('\n')}`);
+  fs.renameSync(path.join(desk, 'fill.tmp'), path.join(desk, 'fill.txt'));
+  must(await until(() => note().includes('\n150. '), 5000), 'the note stays empty');
+  const at = await painted(page);
+  const touch = (type, up) => page.command('Input.dispatchTouchEvent', {
+    type,
+    touchPoints: type === 'touchEnd' ? [] : [0.1, 0.25].map((part, id) => ({ id, x: at.x + part * at.w, y: at.y + 0.6 * at.h - up })),
+  });
+  let pictures = 0;
+  let moved = 0;
+  await page.watchPackets((packet) => {
+    if (packet[0] !== 4) return;
+    pictures++;
+    if (packet.readUInt16BE(22) > 0 && packet[24 + 8] === 3) moved++;
+  });
+  const wheel = await arrived(async () => {
+    await touch('touchStart', 0);
+    for (let i = 1; i <= 40; i++) await touch('touchMove', i * 4);
+    await touch('touchEnd');
+  }, (l) => l.some((e) => e.kind === 'press' && e.button === 5));
+  await sleep(1500);
+  await page.watchPackets(null);
+  must(wheel.some((e) => e.button === 5), `no wheel: ${JSON.stringify(wheel).slice(0, 300)}`);
+  // The caret of the note blinks, so the two pictures may be taken at different moments.
+  const raw = { maxBuffer: 64 << 20 };
+  let off = 0;
+  const same = await until(async () => {
+    const png = Buffer.from(await page.ev(`(() => {${COPY}
+      return copy.toDataURL('image/png').split(',')[1]; })()`), 'base64');
+    const pc = execFileSync('import', ['-window', 'root', '-depth', '8', 'rgb:-'], raw);
+    const phone = execFileSync('convert', ['png:-', '-depth', '8', 'rgb:-'], { ...raw, input: png });
+    must(phone.length === pc.length, `${phone.length / 3} pixels instead of ${pc.length / 3}`);
+    off = 0;
+    for (let i = 0; i < pc.length; i++) if (pc[i] !== phone[i]) off++;
+    if (off) fs.writeFileSync(path.join(out, 'scrolled-phone.png'), png);
+    return off === 0;
+  }, 10000);
+  shot('scrolled');
+  console.log(`      ${pictures} pictures, ${moved} of them moved what was there`);
+  must(same, `${off} values differ from the screen of the PC`);
+  must(moved > 0, 'everything was sent again');
+});
+
 await step('On its side: the whole desktop is visible', async () => {
   sh('settings put system user_rotation 1');
   await sleep(2500);
   await live(page);
-  const fits = await page.ev(`(() => { const r = document.querySelector('#rm-picture').getBoundingClientRect(); return r.left >= -1 && r.top >= -1 && r.right <= innerWidth + 1 && r.bottom <= innerHeight + 1 && r.height > innerHeight * 0.9; })()`);
+  const at = await painted(page);
+  const fits = at.x >= -1 && at.y >= -1 && at.x + at.w <= at.pageW + 1 && at.y + at.h <= at.pageH + 1 && at.h > at.pageH * 0.9;
   shot('landscape');
   sh('settings put system user_rotation 0');
   await sleep(2000);
-  must(fits, 'the picture does not fill the height, or is cut off');
+  must(fits, `the picture does not fill the height, or is cut off: ${JSON.stringify(at)}`);
 });
 
 await step('Files: list, preview, download; Back goes up step by step', async () => {
