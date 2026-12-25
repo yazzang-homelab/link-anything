@@ -13,7 +13,7 @@
 [![Release](https://img.shields.io/github/v/release/yazzang-homelab/link-anything?style=for-the-badge&color=1d5fd1&label=Release)](https://github.com/yazzang-homelab/link-anything/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/yazzang-homelab/link-anything/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/yazzang-homelab/link-anything/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-0f8a7e?style=for-the-badge)](LICENSE-MIT)
-[![Rust](https://img.shields.io/badge/Rust-1.83%2B-e2701f?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-e2701f?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20PWA-6366f1?style=for-the-badge)](#05--platform-matrix--quickstart)
 
 <br/>
@@ -54,12 +54,22 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/preview-auth.png" alt="Zero-Trust Pairing Gate" width="100%"/>
-      <br/><sub><b>Zero-Trust Pairing Gate</b> · 10-digit OTP · EN / KO / ZH · Obsidian Dark</sub>
+      <img src="docs/assets/preview-window.png" alt="The window on the computer" width="100%"/>
+      <br/><sub><b>On the computer</b> · one address, one QR code, and what connected devices may do</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/preview-files.png" alt="Multi-Select File Explorer" width="100%"/>
-      <br/><sub><b>Multi-Select File Explorer</b> · Batch Download/Delete · Writable Guard · Shortcuts</sub>
+      <img src="docs/assets/preview-phone.png" alt="The computer on a phone" width="100%"/>
+      <br/><sub><b>On the phone</b> · trackpad or direct touch, with the PC keys above the keyboard</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/preview-files.png" alt="Files in the browser" width="100%"/>
+      <br/><sub><b>Files</b> · browse, preview, upload and download, also several at once</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/preview-auth.png" alt="Pairing in the browser" width="100%"/>
+      <br/><sub><b>Pairing</b> · scan the QR code, or type the 10 digits</sub>
     </td>
   </tr>
 </table>
@@ -109,8 +119,9 @@ Transfer files and entire folder trees bidirectionally between your **Local Host
 ### Additional Built-In Modules
 
 - **Cinema Video Streaming**: Auto-discovers `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v` across shared roots with HTTP `Range` (`206 Partial Content`), live `ffmpeg` fMP4 transmuxing, automatic **SRT / ASS / SMI → WebVTT** subtitle conversion in any common encoding, PiP, and playback resume.
-- **Multi-Controller Collaboration**: Connect multiple viewers to one host with **Shared Control**, **Single Lock**, or **Host Priority**: viewers wait while someone uses the computer itself (Windows, macOS, X11, GNOME, and Wayland desktops with `ext-idle-notify` such as KDE and sway). Individual devices can be limited to **view only**.
-- **Mobile-First PWA**: Touch trackpad (1-finger move, tap click, 2-finger right-click/scroll, long-press drag, pinch zoom), direct touch, virtual keyboard, custom shortcut bar, and **Han/Yeong (IME)** toggle.
+- **Multi-Controller Collaboration**: Connect multiple viewers to one host with **Everyone can control**, **One at a time**, or **Person at the PC first**, where viewers wait while someone uses the computer itself (Windows, macOS, X11, GNOME, and Wayland desktops with `ext-idle-notify` such as KDE and sway). Individual devices can be limited to **Watch only**.
+- **Made for Phones and Tablets**: Trackpad or direct touch (tap to click, two fingers to scroll or right-click, long press to drag, pinch to zoom), a row with Ctrl, Alt, Win, arrows and F1–F12 above the phone keyboard, your own shortcuts, and typing in any language, also Korean while a word is still being composed.
+- **Connections That Come Back**: After a lost network, a locked screen or a restart of the PC, the picture returns by itself, and until then the viewer says what is wrong. The computer stays awake while someone is connected.
 
 ---
 
@@ -130,11 +141,11 @@ Get the latest version from [**GitHub Releases**](https://github.com/yazzang-hom
 - **Windows** 10 / 11: `.zip`, nothing else to install
 - **macOS** Apple Silicon and Intel: `.tar.gz`
 
-Then open it on the computer you want to reach, press start, and scan the QR code with your phone: one scan connects. On the phone, use the browser or the [**iPhone / iPad app**](https://apps.apple.com/app/id6845082697).
+Then open it on the computer you want to reach, choose **Start sharing**, scan the QR code with your phone, and choose **Approve** on the computer. From then on the phone connects right away. On the phone, use the browser or the [**iPhone / iPad app**](https://apps.apple.com/app/id6845082697). To reach the computer at any time, switch on **Start at login**.
 
 ### Option B · Build from Source
 
-Requires Rust `1.83+` (`web/dist` is pre-embedded, so Node/Bun is **not** required):
+Requires Rust `1.89+` and a C++ compiler. On x86, also install [NASM](https://www.nasm.us) (`nasm` in `apt`, `dnf`, `pacman` and `brew`): without it the software video encoder is about three times slower. `web/dist` is pre-embedded, so Node/Bun is **not** required.
 
 ```bash
 git clone https://github.com/yazzang-homelab/link-anything.git
@@ -198,7 +209,7 @@ systemctl --user enable --now link-anything
 <details>
 <summary><b>macOS &amp; Windows Setup</b></summary>
 
-- **macOS**: Grant **Screen Recording** and **Accessibility** permissions in *System Settings → Privacy & Security*. The download is not notarized by Apple; if macOS refuses to open it, run `xattr -d com.apple.quarantine link-anything` once.
+- **macOS**: The app asks for **Screen Recording** and **Accessibility** when it needs them; both are in *System Settings → Privacy & Security*. The window says so when one is missing. The download is not notarized by Apple; if macOS refuses to open it, run `xattr -d com.apple.quarantine link-anything` once.
 - **Windows**: Allow `link-anything.exe` through Windows Defender Firewall for Private networks. The download is not signed; if SmartScreen appears, choose *More info → Run anyway*. Hardware H.264 (`AMF`, `NVENC`, `QSV`) is auto-detected when `ffmpeg` is available on `PATH`.
 
 </details>

@@ -13,7 +13,7 @@
 [![Release](https://img.shields.io/github/v/release/yazzang-homelab/link-anything?style=for-the-badge&color=1d5fd1&label=Release)](https://github.com/yazzang-homelab/link-anything/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/yazzang-homelab/link-anything/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/yazzang-homelab/link-anything/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-0f8a7e?style=for-the-badge)](LICENSE-MIT)
-[![Rust](https://img.shields.io/badge/Rust-1.83%2B-e2701f?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-e2701f?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20PWA-6366f1?style=for-the-badge)](#05--平台支持与快速开始)
 
 <br/>
@@ -54,12 +54,22 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/preview-auth.png" alt="零信任配对入口" width="100%"/>
-      <br/><sub><b>零信任配对入口</b> · 10 位 OTP · 中 / 英 / 韩三语 · Obsidian Dark</sub>
+      <img src="docs/assets/preview-window.png" alt="电脑上的窗口" width="100%"/>
+      <br/><sub><b>在电脑上</b> · 一个地址、一个二维码，并可设定已连接设备的权限</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/preview-files.png" alt="多选文件资源管理器" width="100%"/>
-      <br/><sub><b>多选文件资源管理器</b> · 批量下载/删除 · 写入权限徽章 · 快捷键栏</sub>
+      <img src="docs/assets/preview-phone.png" alt="在手机上查看电脑" width="100%"/>
+      <br/><sub><b>在手机上</b> · 触控板或直接触控，键盘上方带有电脑按键</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/preview-files.png" alt="浏览器中的文件" width="100%"/>
+      <br/><sub><b>文件</b> · 浏览、预览、上传，并可一次下载多个文件</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/preview-auth.png" alt="浏览器中的配对页面" width="100%"/>
+      <br/><sub><b>配对</b> · 扫描二维码，或输入 10 位数字</sub>
     </td>
   </tr>
 </table>
@@ -109,8 +119,9 @@
 ### 更多内置模块
 
 - **影院级视频流媒体**：自动扫描共享目录中的 `.mp4`、`.mov`、`.mkv`、`.webm`、`.avi`、`.m4v`，支持 HTTP `Range`（`206`）拖动播放、`ffmpeg` 实时 fMP4 转封装、**SRT / ASS / SMI → WebVTT** 字幕自动转换（自动识别常见编码）、画中画与断点续播。
-- **多人协作控制**：单台主机支持多控制端同时接入，支持 **多人共享 / 单人独占锁 / 主机优先** 输入仲裁策略。“主机优先”会在有人使用主机本身时暂停远程输入，适用于 Windows、macOS、X11、GNOME 以及支持 `ext-idle-notify` 的 Wayland 桌面（如 KDE、sway）。还可以将单个设备设为 **仅查看**。
-- **移动端优先 PWA**：触控板手势（单指移动、轻点左键、双指右键/滚动、长按拖拽、双指缩放）、直接触控、虚拟键盘、自定义快捷键栏及输入法切换。
+- **多人协作控制**：单台主机支持多控制端同时接入，支持 **所有设备均可操控 / 每次仅一台 / 电脑前的用户优先** 输入仲裁策略。“电脑前的用户优先”会在有人使用主机本身时暂停远程输入，适用于 Windows、macOS、X11、GNOME 以及支持 `ext-idle-notify` 的 Wayland 桌面（如 KDE、sway）。还可以将单个设备设为 **仅观看**。
+- **为手机和平板打造**：触控板或直接触控（轻点单击、双指滚动或右键、长按拖拽、双指缩放），手机键盘上方有 Ctrl、Alt、Win、方向键和 F1–F12，可自定义快捷键，并可输入任何语言的文字。
+- **自动恢复的连接**：网络中断、屏幕锁定或电脑重启后，画面会自动恢复，在此期间会说明问题所在。有设备连接时，电脑不会进入睡眠。
 
 ---
 
@@ -130,11 +141,11 @@
 - **Windows** 10 / 11：`.zip`，无需安装其他组件
 - **macOS** Apple Silicon 与 Intel：`.tar.gz`
 
-在需要访问的电脑上运行并启动主机，然后用手机扫描一次二维码即可连接。手机端可使用浏览器或 [**iPhone / iPad 应用**](https://apps.apple.com/app/id6845082697)。
+在需要访问的电脑上运行并点击 **开始共享**，用手机扫描二维码，然后在电脑上点击 **批准**。之后手机即可直接连接。手机端可使用浏览器或 [**iPhone / iPad 应用**](https://apps.apple.com/app/id6845082697)。如需随时访问，请开启 **登录时自动启动**。
 
 ### 方式二 · 从源码编译
 
-仅需 Rust `1.83+`（`web/dist` 已内嵌，无需 Node/Bun）：
+需要 Rust `1.89+` 和 C++ 编译器。x86 电脑还请安装 [NASM](https://www.nasm.us)（`apt`、`dnf`、`pacman`、`brew` 中的 `nasm`），否则软件视频编码器会慢约 3 倍。`web/dist` 已内嵌，无需 Node/Bun。
 
 ```bash
 git clone https://github.com/yazzang-homelab/link-anything.git
@@ -198,7 +209,7 @@ systemctl --user enable --now link-anything
 <details>
 <summary><b>macOS 与 Windows 配置</b></summary>
 
-- **macOS**：在 *系统设置 → 隐私与安全性* 中授予 **录屏** 与 **辅助功能** 权限。下载文件未经 Apple 公证，如果 macOS 拒绝打开，请执行一次 `xattr -d com.apple.quarantine link-anything`。
+- **macOS**：需要时应用会请求 **录屏** 与 **辅助功能** 权限，两者都在 *系统设置 → 隐私与安全性* 中；缺少权限时窗口会提示。下载文件未经 Apple 公证，如果 macOS 拒绝打开，请执行一次 `xattr -d com.apple.quarantine link-anything`。
 - **Windows**：允许 `link-anything.exe` 通过 Windows Defender 专用网络防火墙；下载文件未签名，如出现 SmartScreen 提示，请选择 *更多信息 → 仍要运行*；若 `PATH` 中存在 `ffmpeg`，将自动启用 `AMF`/`NVENC`/`QSV` 硬件编码。
 
 </details>
