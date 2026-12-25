@@ -3268,8 +3268,8 @@ pub async fn handle_webrtc_offer_with_auth(
             ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             let mut last_stats = Instant::now();
-            // How many frames the viewer was told about last. It has to know when they stop.
-            let mut told_frames = 0;
+            // Whether the viewer knows that nothing is sent any more.
+            let mut told_quiet = true;
             let mut frames = 0u64;
             let mut bytes_sent = 0u64;
             let mut dropped_frames = 0u64;
@@ -3376,8 +3376,9 @@ pub async fn handle_webrtc_offer_with_auth(
                         let fps = frames as f32 / secs;
                         let bitrate_kbps = ((bytes_sent * 8) as f32 / (secs * 1000.0)) as u32;
                         hub_vid.update_session_telemetry(&sess_vid, fps, bitrate_kbps, dropped_frames);
-                        if frames > 0 || told_frames > 0 {
-                            told_frames = frames;
+                        let quiet = bytes_sent == 0;
+                        if !quiet || !told_quiet {
+                            told_quiet = quiet;
                             let _ = out_vid.send(ControlMessage::Stats(StreamStats {
                                 transport: "webrtc".into(),
                                 fps,
@@ -4093,8 +4094,8 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
 
     let mut last_heard = Instant::now();
     let mut last_stats = Instant::now();
-    // How many frames the viewer was told about last. It has to know when they stop.
-    let mut told_frames = 0;
+    // Whether the viewer knows that nothing is sent any more.
+    let mut told_quiet = true;
     let mut frames = 0u64;
     let mut bytes_sent = 0u64;
     let mut dropped_frames = 0u64;
@@ -4517,8 +4518,9 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                     let fps = frames as f32 / secs;
                     let bitrate_kbps = ((bytes_sent * 8) as f32 / (secs * 1000.0)) as u32;
                     hub.update_session_telemetry(&session_id, fps, bitrate_kbps, dropped_frames);
-                    if frames > 0 || told_frames > 0 {
-                        told_frames = frames;
+                    let quiet = bytes_sent == 0;
+                    if !quiet || !told_quiet {
+                        told_quiet = quiet;
                         let (transport_str, codec_str) = match (feed.enabled, feed.codec) {
                             (false, _) => ("webrtc", "h264"),
                             (true, CodecKind::H264) => ("ws-h264", "h264"),
