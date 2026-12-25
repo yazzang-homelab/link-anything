@@ -621,8 +621,11 @@ impl CoordinatorCore {
                 return cached.clone();
             }
         }
+        // On Wayland, X11 knows other displays than the portal will offer.
         #[cfg(target_os = "linux")]
-        if self.backend != CaptureBackend::Headless {
+        if self.backend == CaptureBackend::X11
+            || (self.backend == CaptureBackend::Auto && !link_capture::linux::is_wayland_session())
+        {
             if let Ok(x11) = link_capture::linux::x11::X11Capturer::connect() {
                 let d = ScreenCapturer::displays(&x11);
                 if !d.is_empty() {
@@ -1242,6 +1245,7 @@ fn capture_with_current(
         }
         other => other?,
     };
+    notice_changed_displays(coord, cap.displays(), &effective_id);
     Ok(match captured {
         CaptureArcStatus::Captured {
             frame, dirty_rects, ..
@@ -1254,6 +1258,24 @@ fn capture_with_current(
             effective_display_id: effective_id,
         },
     })
+}
+
+/// Tells the viewers and the input when a monitor came or went, or has another size or place.
+fn notice_changed_displays(coord: &CoordinatorCore, displays: Vec<DisplayInfo>, shown: &str) {
+    {
+        let mut known = coord.cached_displays.lock().expect("displays lock");
+        if *known == displays {
+            return;
+        }
+        known.clone_from(&displays);
+    }
+    coord.input_executor.update_displays(displays.clone());
+    let shown = select_display(&displays, Some(shown)).or_else(|| select_display(&displays, None));
+    if let Some(fallback) = shown.cloned() {
+        let _ = coord
+            .hub_events_tx
+            .send(HostHubEvent::DisplaysMigrated { displays, fallback });
+    }
 }
 
 fn migrate_display_subscriptions(
@@ -5555,6 +5577,120 @@ mod tests {
 
         let summary = hub.sessions_summary();
         assert_eq!(summary.viewers[0].display_id, "pw-42");
+    }
+
+    /// A monitor that is switched to a smaller mode after a few pictures.
+    struct ModeChangingCapturer {
+        calls: u32,
+    }
+
+    impl ScreenCapturer for ModeChangingCapturer {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            let (width, height) = if self.calls < 3 {
+                (640, 360)
+            } else {
+                (320, 180)
+            };
+            vec![DisplayInfo {
+                id: "m-1".into(),
+                name: "Display 1".into(),
+                width,
+                height,
+                x: 0,
+                y: 0,
+                scale: 1.0,
+                primary: true,
+            }]
+        }
+
+        fn capture_frame(&mut self, display_id: Option<&str>) -> Result<RawFrame, CaptureError> {
+            let mut f = RawFrame::default();
+            self.capture_into(display_id, &mut f)?;
+            Ok(f)
+        }
+
+        fn capture_into(
+            &mut self,
+            _display_id: Option<&str>,
+            out: &mut RawFrame,
+        ) -> Result<CaptureStatus, CaptureError> {
+            self.calls += 1;
+            let DisplayInfo { width, height, .. } = self.displays()[0];
+            *out = RawFrame {
+                width,
+                height,
+                stride: width * 4,
+                format: PixelFormat::Bgra,
+                data: vec![self.calls as u8; (width * height * 4) as usize],
+                timestamp_ms: u64::from(self.calls) * 16,
+            };
+            Ok(CaptureStatus::Captured {
+                dirty_rects: Vec::new(),
+                frame_seq: self.calls.into(),
+            })
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "mode-changing"
+        }
+    }
+
+    /// Remembers what it was told about the displays.
+    struct DisplayAwareInjector(Arc<Mutex<Vec<DisplayInfo>>>);
+
+    impl InputInjector for DisplayAwareInjector {
+        fn inject(&mut self, _event: &InputEvent) -> Result<(), CaptureError> {
+            Ok(())
+        }
+
+        fn update_displays(&mut self, displays: &[DisplayInfo]) {
+            *self.0.lock().unwrap() = displays.to_vec();
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "display-aware"
+        }
+    }
+
+    #[tokio::test]
+    async fn viewers_and_input_learn_about_another_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            HostStore::for_testing(dir.path().to_path_buf(), vec![dir.path().to_path_buf()]);
+        let input_displays = Arc::new(Mutex::new(Vec::new()));
+        let hub = RemoteHub::with_components(
+            store,
+            Some(Box::new(ModeChangingCapturer { calls: 0 })),
+            Box::new(DisplayAwareInjector(Arc::clone(&input_displays))),
+        );
+        let mut events = hub.coord.hub_events_tx.subscribe();
+        let bucket = StreamQualitySettings::default().bucket_for(CodecKind::TileDelta);
+        let _sub = hub
+            .coord
+            .subscribe("m-1".into(), CodecKind::TileDelta, bucket);
+
+        let told = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(HostHubEvent::DisplaysMigrated { displays, fallback }) =
+                    events.recv().await
+                {
+                    if displays[0].width == 320 {
+                        return fallback;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("viewers are told");
+        assert_eq!((told.id.as_str(), told.height), ("m-1", 180));
+        assert_eq!(hub.displays()[0].width, 320);
+        for _ in 0..100 {
+            if input_displays.lock().unwrap().first().map(|d| d.width) == Some(320) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the input still has the old size");
     }
 
     #[tokio::test]

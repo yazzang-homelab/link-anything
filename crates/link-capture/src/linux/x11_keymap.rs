@@ -1,6 +1,7 @@
 //! The keymap of an X server: which key types which symbol, and unused keys for all other characters.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 const ISO_LEVEL3_SHIFT: u32 = 0xfe03;
 
@@ -10,13 +11,30 @@ const RIGHT_ALT: u8 = 108;
 /// A key and whether Shift has to be held.
 pub(super) type Press = (u8, bool);
 
+/// An unused key that got a symbol from us.
+struct Borrowed {
+    key: u8,
+    symbol: u32,
+    /// From when on it may get another symbol. `None` if it is still to be pressed.
+    free: Option<Instant>,
+}
+
+/// Why no key can get another symbol now.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NoKey {
+    /// They have to be pressed first.
+    Unpressed,
+    /// Programs may not have looked up yet what they mean.
+    Unread,
+}
+
 pub(super) struct Keymap {
     first_key: u8,
     /// Symbols per key: two levels of the first layout, two of the second one, then all others.
     columns: usize,
     symbols: Vec<u32>,
-    /// Unused keys that got a symbol from us, the one that has not been needed for longest first.
-    borrowed: VecDeque<(u8, u32)>,
+    /// The one that has not been needed for longest comes first.
+    borrowed: VecDeque<Borrowed>,
 }
 
 impl Keymap {
@@ -34,7 +52,7 @@ impl Keymap {
         self.columns = usize::from(columns).max(1);
         self.symbols = symbols;
         let mut borrowed = std::mem::take(&mut self.borrowed);
-        borrowed.retain(|&(key, symbol)| self.row(key).first() == Some(&symbol));
+        borrowed.retain(|b| self.row(b.key).first() == Some(&b.symbol));
         self.borrowed = borrowed;
     }
 
@@ -93,32 +111,52 @@ impl Keymap {
     fn borrowed_key(&self, symbol: u32) -> Option<u8> {
         self.borrowed
             .iter()
-            .find(|(_, s)| *s == symbol)
-            .map(|&(key, _)| key)
+            .find(|b| b.symbol == symbol)
+            .map(|b| b.key)
     }
 
-    /// Programs look up what a key means a moment after it was pressed, so a borrowed key has to keep
-    /// its symbol for a while after it was used.
-    pub(super) fn just_used(&mut self, key: u8) {
-        if let Some(i) = self.borrowed.iter().position(|&(k, _)| k == key) {
+    /// `key` is going to be pressed, so it has to keep its symbol if it is a borrowed one.
+    pub(super) fn needed(&mut self, key: u8) {
+        if let Some(i) = self.borrowed.iter().position(|b| b.key == key) {
             let entry = self.borrowed.remove(i);
-            self.borrowed.extend(entry);
+            self.borrowed
+                .extend(entry.map(|b| Borrowed { free: None, ..b }));
         }
     }
 
-    /// Gives `symbol` to an unused key. If there is none left, the borrowed key that was not used for
-    /// longest changes its symbol, except for those in `busy`, which are still to be pressed.
-    pub(super) fn borrow_key(&mut self, symbol: u32, busy: &[Press]) -> Option<u8> {
+    /// All keys that were needed have been pressed. Programs look up what they mean a moment later,
+    /// at `read_by` at the latest.
+    pub(super) fn pressed(&mut self, read_by: Instant) {
+        for b in &mut self.borrowed {
+            b.free.get_or_insert(read_by);
+        }
+    }
+
+    /// Programs have looked up all keys that were pressed.
+    pub(super) fn read(&mut self, now: Instant) {
+        for b in &mut self.borrowed {
+            b.free = b.free.map(|free| free.min(now));
+        }
+    }
+
+    /// Gives `symbol` to an unused key. If there is none left, the borrowed key that was not needed for
+    /// longest changes its symbol.
+    pub(super) fn borrow_key(&mut self, symbol: u32, now: Instant) -> Result<u8, NoKey> {
         let unused = self
             .keys()
             .find(|&key| self.row(key).iter().all(|&s| s == 0));
-        let key = unused.or_else(|| {
-            let free = self
-                .borrowed
-                .iter()
-                .position(|&(key, _)| !busy.iter().any(|&(b, _)| b == key))?;
-            Some(self.borrowed.remove(free)?.0)
-        })?;
+        let key = match (unused, self.borrowed.front()) {
+            (Some(key), _) => key,
+            (None, Some(Borrowed { key, free, .. })) => {
+                let (key, free) = (*key, free.ok_or(NoKey::Unpressed)?);
+                if free > now {
+                    return Err(NoKey::Unread);
+                }
+                self.borrowed.pop_front();
+                key
+            }
+            (None, None) => return Err(NoKey::Unpressed),
+        };
         let start = usize::from(key - self.first_key) * self.columns;
         for (i, s) in self.symbols[start..start + self.columns]
             .iter_mut()
@@ -126,12 +164,16 @@ impl Keymap {
         {
             *s = if i < 2 { symbol } else { 0 };
         }
-        self.borrowed.push_back((key, symbol));
-        Some(key)
+        self.borrowed.push_back(Borrowed {
+            key,
+            symbol,
+            free: None,
+        });
+        Ok(key)
     }
 
     pub(super) fn borrowed_keys(&self) -> impl Iterator<Item = u8> + '_ {
-        self.borrowed.iter().map(|&(key, _)| key)
+        self.borrowed.iter().map(|b| b.key)
     }
 }
 
@@ -158,6 +200,8 @@ fn is_letter_pair(lower: u32, upper: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     /// The keys that matter here, in the form in which an X server returns them.
@@ -224,7 +268,8 @@ mod tests {
     fn unused_keys_type_everything_else() {
         let mut map = keymap(0xffea);
         let hangul = |ch: char| symbol_of(ch).unwrap();
-        let first = map.borrow_key(hangul('가'), &[]).unwrap();
+        let now = Instant::now();
+        let first = map.borrow_key(hangul('가'), now).unwrap();
         for layout in 0..4 {
             let press = map.press_for(hangul('가'), layout, true);
             assert_eq!(press, Some((first, false)), "layout {layout}");
@@ -235,23 +280,30 @@ mod tests {
         let mut used = vec![first];
         while unused(&map) {
             let symbol = hangul('나') + used.len() as u32;
-            let key = map.borrow_key(symbol, &[]).unwrap();
+            let key = map.borrow_key(symbol, now).unwrap();
             assert!(!used.contains(&key));
             used.push(key);
         }
         assert!(used.len() > 50);
-        // Then the oldest one is used again, but not one that is still to be pressed.
-        let second = used[1];
-        assert_eq!(
-            map.borrow_key(hangul('다'), &[(first, false)]),
-            Some(second)
-        );
-        assert_eq!(map.borrow_key(hangul('라'), &[]), Some(first));
+        // Then the oldest one gets another symbol, but only after it was pressed and looked up.
+        let read_by = now + Duration::from_secs(1);
+        assert_eq!(map.borrow_key(hangul('다'), now), Err(NoKey::Unpressed));
+        map.pressed(read_by);
+        assert_eq!(map.borrow_key(hangul('다'), now), Err(NoKey::Unread));
+        map.read(now);
+        assert_eq!(map.borrow_key(hangul('다'), now), Ok(first));
         assert_eq!(map.press_for(hangul('가'), 0, false), None);
-        map.just_used(used[2]);
-        assert_eq!(map.borrow_key(hangul('바'), &[]), Some(used[3]));
-        let busy: Vec<Press> = used.iter().map(|&key| (key, false)).collect();
-        assert_eq!(map.borrow_key(hangul('마'), &busy), None);
+        // One that is needed again is not the oldest one any more.
+        map.needed(used[1]);
+        assert_eq!(map.borrow_key(hangul('라'), now), Ok(used[2]));
+        // Without an answer, the time has to pass.
+        map.pressed(read_by);
+        for &key in &used[3..] {
+            map.needed(key);
+        }
+        map.pressed(read_by);
+        assert_eq!(map.borrow_key(hangul('마'), now), Err(NoKey::Unread));
+        assert_eq!(map.borrow_key(hangul('마'), read_by), Ok(first));
         assert_eq!(map.borrowed_keys().count(), used.len());
 
         // Another layout replaces the whole keymap, including the keys that were borrowed.

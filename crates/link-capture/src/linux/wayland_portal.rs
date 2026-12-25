@@ -952,8 +952,7 @@ fn parse_portal_streams(
             .map(|label| format!("pw-{label}"))
             .filter(|id| parsed.iter().all(|m| m.display.id != *id))
             .unwrap_or_else(|| format!("pw-#{}", idx + 1));
-        let name =
-            label_opt.unwrap_or_else(|| format!("Wayland Display {} ({width}x{height})", idx + 1));
+        let name = label_opt.unwrap_or_else(|| format!("Display {}", idx + 1));
 
         parsed.push(SharedMonitor {
             node_id,

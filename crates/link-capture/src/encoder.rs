@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{Cursor, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -17,6 +18,7 @@ use openh264::encoder::{
 use openh264::formats::YUVSource;
 use openh264::OpenH264API;
 
+use crate::h264_color::describe_colors;
 use crate::{CaptureError, DirtyRect, PixelFormat, RawFrame};
 
 #[cfg(target_os = "windows")]
@@ -722,19 +724,17 @@ fn build_ffmpeg_hw_args(
         "pipe:0".into(),
     ]);
 
-    if encoder_name == "h264_vaapi" {
-        args.extend([
-            "-vf".into(),
-            format!("scale={out_w}:{out_h}:flags=fast_bilinear,format=nv12,hwupload"),
-        ]);
-    } else if (src_w, src_h) != (out_w, out_h) {
-        args.extend([
-            "-vf".into(),
-            format!("scale={out_w}:{out_h}:flags=fast_bilinear"),
-        ]);
-    }
-
+    let upload = if encoder_name == "h264_vaapi" {
+        ",hwupload"
+    } else {
+        ""
+    };
     args.extend([
+        "-vf".into(),
+        // By default, ffmpeg would convert with BT.601.
+        format!(
+            "scale={out_w}:{out_h}:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,format=nv12{upload}"
+        ),
         "-c:v".into(),
         encoder_name.into(),
         "-bf".into(),
@@ -765,8 +765,6 @@ fn build_ffmpeg_hw_args(
                 kbps_str,
                 "-bufsize".into(),
                 buf_str,
-                "-pix_fmt".into(),
-                "yuv420p".into(),
             ]);
         }
         "h264_amf" => {
@@ -783,8 +781,6 @@ fn build_ffmpeg_hw_args(
                 kbps_str.clone(),
                 "-maxrate".into(),
                 kbps_str,
-                "-pix_fmt".into(),
-                "yuv420p".into(),
             ]);
         }
         "h264_qsv" => {
@@ -799,8 +795,6 @@ fn build_ffmpeg_hw_args(
                 kbps_str.clone(),
                 "-maxrate".into(),
                 kbps_str,
-                "-pix_fmt".into(),
-                "nv12".into(),
             ]);
         }
         "h264_mf" => {
@@ -814,8 +808,6 @@ fn build_ffmpeg_hw_args(
                 "live_streaming".into(),
                 "-b:v".into(),
                 kbps_str,
-                "-pix_fmt".into(),
-                "nv12".into(),
             ]);
         }
         "h264_vaapi" => {
@@ -845,8 +837,6 @@ fn build_ffmpeg_hw_args(
                 "baseline".into(),
                 "-b:v".into(),
                 kbps_str,
-                "-pix_fmt".into(),
-                "yuv420p".into(),
             ]);
         }
     }
@@ -1487,81 +1477,61 @@ pub fn extract_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
 
 /// Caches SPS (`nal_type=7`) and PPS (`nal_type=8`) and guarantees every IDR (`nal_type=5`)
 /// Access Unit begins with `SPS + PPS + IDR` (preserving any AUD if present, or placing SPS/PPS
-/// immediately before the IDR). Returns `(normalized_bytes, contains_idr)`.
+/// immediately before the IDR). The SPS says how the colors were converted.
+/// Returns `(normalized_bytes, contains_idr)`.
 pub fn ensure_sps_pps_before_idr(
     au: &[u8],
     cached_sps: &mut Option<Vec<u8>>,
     cached_pps: &mut Option<Vec<u8>>,
 ) -> (Vec<u8>, bool) {
-    let nalus = extract_annex_b_nalus(au);
-    if nalus.is_empty() {
-        return (au.to_vec(), false);
-    }
-
-    let mut has_sps = false;
-    let mut has_pps = false;
-    let mut has_idr = false;
-
-    for nalu in &nalus {
-        let sc_len = if nalu.starts_with(&[0, 0, 0, 1]) {
+    let nal_type = |nalu: &[u8]| {
+        let start_code = if nalu.starts_with(&[0, 0, 0, 1]) {
             4
         } else {
             3
         };
-        if nalu.len() <= sc_len {
-            continue;
-        }
-        match nalu[sc_len] & 0x1F {
+        nalu.get(start_code).map_or(0, |header| header & 0x1F)
+    };
+    let mut nalus: Vec<Cow<[u8]>> = extract_annex_b_nalus(au)
+        .into_iter()
+        .map(Cow::Borrowed)
+        .collect();
+    if nalus.is_empty() {
+        return (au.to_vec(), false);
+    }
+
+    let (mut has_sps, mut has_pps, mut has_idr) = (false, false, false);
+    for nalu in &mut nalus {
+        match nal_type(nalu) {
             7 => {
                 has_sps = true;
+                if let Some(described) = describe_colors(nalu) {
+                    *nalu = Cow::Owned(described);
+                }
                 *cached_sps = Some(nalu.to_vec());
             }
             8 => {
                 has_pps = true;
                 *cached_pps = Some(nalu.to_vec());
             }
-            5 => {
-                has_idr = true;
-            }
+            5 => has_idr = true,
             _ => {}
         }
     }
 
-    if !has_idr || (has_sps && has_pps) {
-        return (au.to_vec(), has_idr);
-    }
-
     let mut out = Vec::with_capacity(au.len() + 64);
-    let first_is_aud = nalus.first().is_some_and(|first| {
-        let sc = if first.starts_with(&[0, 0, 0, 1]) {
-            4
-        } else {
-            3
-        };
-        first.len() > sc && (first[sc] & 0x1F) == 9
-    });
-
-    if first_is_aud {
-        out.extend_from_slice(nalus[0]);
+    let (aud, rest) = nalus.split_at(usize::from(nal_type(&nalus[0]) == 9));
+    out.extend(aud.iter().flat_map(|nalu| nalu.iter()));
+    if has_idr && !has_sps {
+        out.extend(cached_sps.iter().flatten());
     }
-    if !has_sps {
-        if let Some(sps) = cached_sps.as_deref() {
-            out.extend_from_slice(sps);
-        }
+    if has_idr && !has_pps {
+        out.extend(cached_pps.iter().flatten());
     }
-    if !has_pps {
-        if let Some(pps) = cached_pps.as_deref() {
-            out.extend_from_slice(pps);
-        }
+    for nalu in rest {
+        out.extend_from_slice(nalu);
     }
-    if first_is_aud {
-        for nalu in &nalus[1..] {
-            out.extend_from_slice(nalu);
-        }
-    } else {
-        out.extend_from_slice(au);
-    }
-    (out, true)
+    (out, has_idr)
 }
 
 /// Wire packet magic for `0x04` Dirty-Tile Delta Frame.
@@ -2499,15 +2469,17 @@ pub fn scaled_even_dimensions(src_w: u32, src_h: u32, max_edge: u32) -> (u32, u3
     ((w & !1).max(2), (h & !1).max(2))
 }
 
+/// BT.709 with the limited range, in 1/65536. This is what players expect of HD video if they do not
+/// read the description in the stream (see [`crate::h264_color`]).
 #[inline(always)]
 fn rgb_to_y(r: i32, g: i32, b: i32) -> u8 {
-    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8
+    (((11966 * r + 40254 * g + 4064 * b + 32768) >> 16) + 16).clamp(0, 255) as u8
 }
 
 #[inline(always)]
 fn rgb_to_uv(r: i32, g: i32, b: i32) -> (u8, u8) {
-    let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-    let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+    let u = (((-6596 * r - 22188 * g + 28784 * b + 32768) >> 16) + 128).clamp(0, 255) as u8;
+    let v = (((28784 * r - 26145 * g - 2639 * b + 32768) >> 16) + 128).clamp(0, 255) as u8;
     (u, v)
 }
 

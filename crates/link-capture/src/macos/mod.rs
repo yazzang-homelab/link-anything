@@ -62,17 +62,9 @@ fn enumerate_displays() -> Result<Vec<DisplayInfo>, CaptureError> {
         out.push(DisplayInfo {
             id: id.to_string(),
             name: if disp.is_main() {
-                format!(
-                    "Main Display ({}x{})",
-                    bounds.size.width as u32, bounds.size.height as u32
-                )
+                "Main Display".into()
             } else {
-                format!(
-                    "Display {} ({}x{})",
-                    idx + 1,
-                    bounds.size.width as u32,
-                    bounds.size.height as u32
-                )
+                format!("Display {}", idx + 1)
             },
             width: bounds.size.width.max(1.0) as u32,
             height: bounds.size.height.max(1.0) as u32,
@@ -195,6 +187,7 @@ impl ScreenCapturer for MacOsCapturer {
 
 pub struct MacOsInputInjector {
     displays: Vec<DisplayInfo>,
+    displays_read: Instant,
     last_point: CGPoint,
     clicks: Clicks,
     modifiers: Modifiers,
@@ -210,6 +203,7 @@ impl MacOsInputInjector {
             .map_or(CGPoint::new(100.0, 100.0), |ev| ev.location());
         Self {
             displays: enumerate_displays().unwrap_or_default(),
+            displays_read: Instant::now(),
             last_point,
             clicks: Clicks::default(),
             modifiers: Modifiers::default(),
@@ -300,12 +294,15 @@ impl InputInjector for MacOsInputInjector {
     fn inject(&mut self, event: &InputEvent) -> Result<(), CaptureError> {
         match event {
             InputEvent::MouseMoveAbs { x, y, display_id } => {
-                if let Some(id) = display_id.as_deref() {
-                    if !self.displays.iter().any(|d| d.id == id) {
-                        if let Ok(refreshed) = enumerate_displays() {
-                            self.displays = refreshed;
-                        }
+                let unknown = display_id
+                    .as_deref()
+                    .is_some_and(|id| !self.displays.iter().any(|d| d.id == id));
+                // Their places may change while a viewer is connected.
+                if unknown || self.displays_read.elapsed() >= Duration::from_secs(1) {
+                    if let Ok(displays) = enumerate_displays() {
+                        self.displays = displays;
                     }
+                    self.displays_read = Instant::now();
                 }
                 let disp = select_display(&self.displays, display_id.as_deref())
                     .or_else(|| select_display(&self.displays, None));

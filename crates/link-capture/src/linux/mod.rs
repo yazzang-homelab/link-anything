@@ -22,7 +22,7 @@ use crate::{
 use wayland_portal::{SetupError, WaylandPortalCapturer};
 
 /// Whether this is a Wayland session. A service may have been started without `WAYLAND_DISPLAY`.
-fn is_wayland_session() -> bool {
+pub fn is_wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
         || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland")
 }

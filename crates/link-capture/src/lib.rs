@@ -4,6 +4,7 @@
 pub mod activity;
 pub mod displays;
 pub mod encoder;
+pub mod h264_color;
 pub mod headless;
 pub mod keep_awake;
 #[cfg(any(target_os = "macos", test))]

@@ -2,19 +2,23 @@
 
 use std::collections::HashMap;
 use std::ptr::copy_nonoverlapping;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use link_protocol::DisplayInfo;
 use x11rb::connection::Connection;
+use x11rb::errors::{ConnectionError, ReplyError};
 use x11rb::protocol::randr;
 use x11rb::protocol::shm;
-use x11rb::protocol::xproto::{self, ConnectionExt as _, ImageFormat};
+use x11rb::protocol::xproto::{
+    self, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask,
+    ImageFormat,
+};
 use x11rb::protocol::xtest;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use super::input::Scroll;
-use super::x11_keymap::{symbol_of, Keymap, Press};
+use super::x11_keymap::{symbol_of, Keymap, NoKey, Press};
 use crate::displays::{map_normalized_to_desktop_px, select_display};
 use crate::motion::Rest;
 use crate::{
@@ -84,9 +88,9 @@ impl Drop for ShmSegment {
 pub struct X11Capturer {
     conn: RustConnection,
     root: u32,
-    fallback_w: u32,
-    fallback_h: u32,
     displays: Vec<DisplayInfo>,
+    /// Whether to look them up again, even if the server did not announce a change.
+    displays_outdated: bool,
     shm_supported: bool,
     shm_buf: Option<ShmSegment>,
     last_display_id: Option<String>,
@@ -104,10 +108,8 @@ impl X11Capturer {
             .get(screen_num)
             .ok_or_else(|| CaptureError::Unavailable("missing X11 screen".into()))?;
         let root = screen.root;
-        let fallback_w = screen.width_in_pixels as u32;
-        let fallback_h = screen.height_in_pixels as u32;
-
-        let displays = enumerate_randr_displays(&conn, root, fallback_w, fallback_h);
+        watch_displays(&conn, root);
+        let displays = enumerate_randr_displays(&conn, root, &[]);
 
         let mut shm_supported = shm::query_version(&conn)
             .ok()
@@ -127,15 +129,26 @@ impl X11Capturer {
         Ok(Self {
             conn,
             root,
-            fallback_w,
-            fallback_h,
             displays,
+            displays_outdated: false,
             shm_supported,
             shm_buf,
             last_display_id: None,
             last_hash: None,
             frame_seq: 0,
         })
+    }
+
+    /// Looks up the displays again if a monitor or its mode has changed.
+    fn follow_displays(&mut self) -> Result<(), CaptureError> {
+        let mut changed = std::mem::take(&mut self.displays_outdated);
+        while let Some(event) = self.conn.poll_for_event().map_err(server_gone)? {
+            changed |= matches!(event, Event::RandrScreenChangeNotify(_));
+        }
+        if changed {
+            self.refresh_displays();
+        }
+        Ok(())
     }
 
     fn capture_via_shm(
@@ -172,9 +185,9 @@ impl X11Capturer {
             seg_ref.seg,
             0,
         )
-        .map_err(|e| CaptureError::Unavailable(format!("X11 shm_get_image failed: {e}")))?
+        .map_err(server_gone)?
         .reply()
-        .map_err(|e| CaptureError::Unavailable(format!("X11 shm_get_image reply failed: {e}")))?;
+        .map_err(|e| reply_error("shm_get_image", e))?;
 
         out.data.resize(expected, 0);
         unsafe {
@@ -199,9 +212,9 @@ impl X11Capturer {
                 disp.height as u16,
                 u32::MAX,
             )
-            .map_err(|e| CaptureError::Unavailable(format!("X11 get_image failed: {e}")))?
+            .map_err(server_gone)?
             .reply()
-            .map_err(|e| CaptureError::Unavailable(format!("X11 get_image reply failed: {e}")))?;
+            .map_err(|e| reply_error("get_image", e))?;
 
         let expected = (disp.width as usize) * (disp.height as usize) * 4;
         if reply.data.len() < expected {
@@ -232,8 +245,7 @@ impl ScreenCapturer for X11Capturer {
     }
 
     fn refresh_displays(&mut self) -> Vec<DisplayInfo> {
-        self.displays =
-            enumerate_randr_displays(&self.conn, self.root, self.fallback_w, self.fallback_h);
+        self.displays = enumerate_randr_displays(&self.conn, self.root, &self.displays);
         self.displays.clone()
     }
 
@@ -248,6 +260,7 @@ impl ScreenCapturer for X11Capturer {
         display_id: Option<&str>,
         out: &mut RawFrame,
     ) -> Result<CaptureStatus, CaptureError> {
+        self.follow_displays()?;
         let disp = match display_id {
             Some(id) => self
                 .displays
@@ -265,17 +278,23 @@ impl ScreenCapturer for X11Capturer {
             && out.height == disp.height
             && self.last_display_id.as_deref() == Some(disp.id.as_str());
 
-        if self.shm_supported {
-            if let Err(e) = self.capture_via_shm(&disp, out) {
-                tracing::warn!("X11 MIT-SHM capture failed ({e}); falling back to GetImage");
+        let via_shm = match self.shm_supported {
+            true => self.capture_via_shm(&disp, out),
+            false => Err(CaptureError::Unavailable("MIT-SHM is not supported".into())),
+        };
+        if let Err(shm_error) = via_shm {
+            if let Err(e) = self.capture_via_get_image(&disp, out) {
+                // Most likely the display has just become smaller.
+                self.displays_outdated = true;
+                return Err(e);
+            }
+            if self.shm_supported {
+                tracing::warn!("X11 MIT-SHM capture failed ({shm_error}); using GetImage");
                 self.shm_supported = false;
                 if let Some(old) = self.shm_buf.take() {
                     let _ = shm::detach(&self.conn, old.seg);
                 }
-                self.capture_via_get_image(&disp, out)?;
             }
-        } else {
-            self.capture_via_get_image(&disp, out)?;
         }
 
         let timestamp_ms = SystemTime::now()
@@ -386,11 +405,27 @@ pub(crate) fn finalize_randr_displays(
     out
 }
 
+fn server_gone(e: ConnectionError) -> CaptureError {
+    CaptureError::Lost(format!("the X server is gone: {e}"))
+}
+
+fn reply_error(request: &str, e: ReplyError) -> CaptureError {
+    match e {
+        ReplyError::ConnectionError(e) => server_gone(e),
+        e => CaptureError::Unavailable(format!("X11 {request} failed: {e}")),
+    }
+}
+
+/// Asks the server to announce when monitors come, go or change their mode.
+fn watch_displays(conn: &RustConnection, root: u32) {
+    let _ = randr::select_input(conn, root, randr::NotifyMask::SCREEN_CHANGE);
+}
+
+/// The monitors that are on. If all are off, the picture is still there and `last` stays valid.
 pub fn enumerate_randr_displays(
     conn: &RustConnection,
     root: u32,
-    fallback_w: u32,
-    fallback_h: u32,
+    last: &[DisplayInfo],
 ) -> Vec<DisplayInfo> {
     let mut entries = Vec::new();
     let mut primary_out = 0u32;
@@ -436,20 +471,33 @@ pub fn enumerate_randr_displays(
         }
     }
 
-    finalize_randr_displays(entries, primary_out, fallback_w, fallback_h)
+    if entries.is_empty() && !last.is_empty() {
+        return last.to_vec();
+    }
+    let size = conn.get_geometry(root).ok().and_then(|c| c.reply().ok());
+    let (width, height) = size.map_or((0, 0), |g| (g.width.into(), g.height.into()));
+    finalize_randr_displays(entries, primary_out, width, height)
 }
 
 /// How long programs take to notice a change of the keymap.
 const KEYMAP_SETTLES: Duration = Duration::from_millis(30);
 
+/// How long programs that cannot be asked get for looking up the keys that were pressed.
+const KEYS_ARE_READ: Duration = Duration::from_millis(250);
+
+/// How long to wait for programs that can be asked. Those that hang do not answer.
+const LONGEST_LAG: Duration = Duration::from_secs(1);
+
 /// Pure-Rust XTest input injector via `x11rb`.
 pub struct X11InputInjector {
     conn: RustConnection,
     root: u32,
-    fallback_w: u32,
-    fallback_h: u32,
     displays: Vec<DisplayInfo>,
     keymap: Keymap,
+    /// The atoms `WM_PROTOCOLS` and `_NET_WM_PING`.
+    ping_atoms: (u32, u32),
+    /// The numbers of the last ping and of the last answer.
+    pings: (u32, u32),
     motion: (Rest, Rest),
     pub(super) scroll: Scroll,
 }
@@ -488,9 +536,8 @@ impl X11InputInjector {
             .get(screen_num)
             .ok_or_else(|| CaptureError::Unavailable("missing X11 screen".into()))?;
         let root = screen.root;
-        let fallback_w = screen.width_in_pixels as u32;
-        let fallback_h = screen.height_in_pixels as u32;
-        let displays = enumerate_randr_displays(&conn, root, fallback_w, fallback_h);
+        watch_displays(&conn, root);
+        let displays = enumerate_randr_displays(&conn, root, &[]);
 
         let mapping = read_keymap(&conn)?;
         let keymap = Keymap::new(
@@ -505,13 +552,19 @@ impl X11InputInjector {
             .reply()
             .map_err(|e| CaptureError::Unavailable(format!("XTest unavailable: {e}")))?;
 
+        let atom = |name: &str| -> Result<u32, CaptureError> {
+            let cookie = conn.intern_atom(false, name.as_bytes());
+            Ok(cookie.map_err(x11_error)?.reply().map_err(x11_error)?.atom)
+        };
+        let ping_atoms = (atom("WM_PROTOCOLS")?, atom("_NET_WM_PING")?);
+
         Ok(Self {
             conn,
             root,
-            fallback_w,
-            fallback_h,
             displays,
             keymap,
+            ping_atoms,
+            pings: (0, 0),
             motion: Default::default(),
             scroll: Scroll::default(),
         })
@@ -529,14 +582,10 @@ impl X11InputInjector {
         y: f64,
         display_id: Option<&str>,
     ) -> Result<(), CaptureError> {
+        self.follow_server()?;
         if let Some(id) = display_id {
             if !self.displays.iter().any(|d| d.id == id) {
-                self.displays = enumerate_randr_displays(
-                    &self.conn,
-                    self.root,
-                    self.fallback_w,
-                    self.fallback_h,
-                );
+                self.displays = enumerate_randr_displays(&self.conn, self.root, &self.displays);
             }
         }
         let (px, py) = map_normalized_to_desktop_px(&self.displays, display_id, x, y);
@@ -610,26 +659,37 @@ impl X11InputInjector {
     }
 
     pub(super) fn right_alt_is_altgr(&mut self) -> bool {
-        self.follow_keymap().is_ok() && self.keymap.right_alt_is_altgr()
+        self.follow_server().is_ok() && self.keymap.right_alt_is_altgr()
     }
 
-    /// Reads the keymap again if it has changed. The server tells every client.
-    fn follow_keymap(&mut self) -> Result<(), CaptureError> {
-        let mut changed = false;
+    /// Reads the keymap and the displays again if the server announced a change. Returns the displays
+    /// if they may be new.
+    pub(super) fn follow_server(&mut self) -> Result<Option<&[DisplayInfo]>, CaptureError> {
+        let (mut new_keymap, mut new_displays) = (false, false);
         while let Some(event) = self.conn.poll_for_event().map_err(x11_error)? {
-            changed |= matches!(event, Event::MappingNotify(_));
+            new_keymap |= matches!(event, Event::MappingNotify(_));
+            new_displays |= matches!(event, Event::RandrScreenChangeNotify(_));
+            if let Event::ClientMessage(message) = event {
+                let [protocol, number, ..] = message.data.as_data32();
+                if (message.type_, protocol) == self.ping_atoms {
+                    self.pings.1 = number;
+                }
+            }
         }
-        if changed {
+        if new_keymap {
             let mapping = read_keymap(&self.conn)?;
             self.keymap
                 .update(mapping.keysyms_per_keycode, mapping.keysyms);
         }
-        Ok(())
+        if new_displays {
+            self.displays = enumerate_randr_displays(&self.conn, self.root, &self.displays);
+        }
+        Ok(new_displays.then_some(&self.displays[..]))
     }
 
     /// Types any text. Unused keys stand in for characters that are not on the keyboard.
     pub(super) fn type_text(&mut self, text: &str) -> Result<(), CaptureError> {
-        self.follow_keymap()?;
+        self.follow_server()?;
         // Bit 1 is Caps Lock, bits 13 and 14 are the active layout.
         let pointer = self.conn.query_pointer(self.root).map_err(x11_error)?;
         let state = u16::from(pointer.reply().map_err(x11_error)?.mask);
@@ -638,22 +698,26 @@ impl X11InputInjector {
 
         let mut presses: Vec<Press> = Vec::new();
         let mut new_keys = false;
+        let mut patience = LONGEST_LAG;
         for symbol in text.replace("\r\n", "\n").chars().filter_map(symbol_of) {
             if let Some(press) = self.keymap.press_for(symbol, layout, caps_lock) {
-                self.keymap.just_used(press.0);
+                self.keymap.needed(press.0);
                 presses.push(press);
                 continue;
             }
-            let mut key = self.keymap.borrow_key(symbol, &presses);
-            if key.is_none() {
-                // All unused keys are taken. Programs have to see what is typed before they change.
-                self.press_all(&presses, new_keys)?;
-                std::thread::sleep(KEYMAP_SETTLES);
-                presses.clear();
-                key = self.keymap.borrow_key(symbol, &[]);
-            }
-            let Some(key) = key else {
-                return Err(CaptureError::Unavailable("X11: no unused key".into()));
+            let key = loop {
+                match self.keymap.borrow_key(symbol, Instant::now()) {
+                    Ok(key) => break key,
+                    Err(NoKey::Unread) => self.wait_until_read(&mut patience)?,
+                    Err(NoKey::Unpressed) if presses.is_empty() => {
+                        return Err(CaptureError::Unavailable("X11: no unused key".into()));
+                    }
+                    Err(NoKey::Unpressed) => {
+                        self.press_all(&presses, new_keys)?;
+                        presses.clear();
+                        new_keys = false;
+                    }
+                }
             };
             // The same symbol on both levels, so that neither Shift nor Caps Lock matters.
             self.conn
@@ -665,7 +729,65 @@ impl X11InputInjector {
         self.press_all(&presses, new_keys)
     }
 
-    fn press_all(&self, presses: &[Press], new_keys: bool) -> Result<(), CaptureError> {
+    /// Waits until the program in front has looked up what the keys mean that were pressed. A program
+    /// that is behind would otherwise see the symbols that they get next.
+    fn wait_until_read(&mut self, patience: &mut Duration) -> Result<(), CaptureError> {
+        // Input methods may read them too.
+        std::thread::sleep(KEYMAP_SETTLES);
+        if let Some(window) = self.window_to_ping() {
+            // The answer goes to the root window. Programs give it when they get to the ping, which is
+            // after everything that was sent before.
+            let listen = |mask| ChangeWindowAttributesAux::new().event_mask(mask);
+            let number = self.pings.0 % 0xffff + 1;
+            self.pings.0 = number;
+            let data = [self.ping_atoms.1, number, window, 0, 0];
+            let ping = ClientMessageEvent::new(32, window, self.ping_atoms.0, data);
+            self.conn
+                .change_window_attributes(self.root, &listen(EventMask::SUBSTRUCTURE_NOTIFY))
+                .map_err(x11_error)?;
+            self.conn
+                .send_event(false, window, EventMask::NO_EVENT, ping)
+                .map_err(x11_error)?;
+            self.conn.flush().map_err(x11_error)?;
+            let give_up = Instant::now() + *patience;
+            while self.pings.1 != number {
+                if Instant::now() >= give_up {
+                    *patience = Duration::ZERO;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                self.follow_server()?;
+            }
+            self.conn
+                .change_window_attributes(self.root, &listen(EventMask::NO_EVENT))
+                .map_err(x11_error)?;
+        } else {
+            std::thread::sleep(KEYS_ARE_READ);
+        }
+        self.keymap.read(Instant::now());
+        Ok(())
+    }
+
+    /// The window that gets the keys, if its program answers pings.
+    fn window_to_ping(&self) -> Option<u32> {
+        let mut window = self.conn.get_input_focus().ok()?.reply().ok()?.focus;
+        // 0 means none, and 1 the one below the pointer.
+        while window > 1 && window != self.root {
+            let (protocols, ping) = self.ping_atoms;
+            let list = self
+                .conn
+                .get_property(false, window, protocols, AtomEnum::ATOM, 0, 32);
+            let list = list.ok()?.reply().ok()?;
+            let mut list = list.value32().into_iter().flatten();
+            if list.any(|protocol| protocol == ping) {
+                return Some(window);
+            }
+            window = self.conn.query_tree(window).ok()?.reply().ok()?.parent;
+        }
+        None
+    }
+
+    fn press_all(&mut self, presses: &[Press], new_keys: bool) -> Result<(), CaptureError> {
         const SHIFT_L: u32 = 0xffe1;
         if new_keys {
             // The reply shows that the server has the new keymap. Programs get it a bit later.
@@ -685,6 +807,7 @@ impl X11InputInjector {
                 self.key(shift, false);
             }
         }
+        self.keymap.pressed(Instant::now() + LONGEST_LAG);
         self.conn.flush().map_err(x11_error)
     }
 }

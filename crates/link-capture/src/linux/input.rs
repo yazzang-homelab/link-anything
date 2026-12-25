@@ -366,6 +366,10 @@ impl<D: Write + Send> InputInjector for UInputInjector<D> {
         match event {
             InputEvent::MouseMoveAbs { x, y, display_id } => {
                 self.last_pointer_abs = true;
+                if let Some(Ok(Some(new))) = self.x11.as_mut().map(X11InputInjector::follow_server)
+                {
+                    self.displays = new.to_vec();
+                }
                 let (ax, ay) =
                     map_normalized_to_u16_virtual(&self.displays, display_id.as_deref(), *x, *y);
                 emit_to_file(&mut self.abs_dev, EV_ABS, ABS_X, ax)?;

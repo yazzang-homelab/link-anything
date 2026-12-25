@@ -1554,9 +1554,7 @@ fn decode_jpeg_frame(jpeg_bytes: &[u8]) -> Option<egui::ColorImage> {
 pub struct H264StreamDecoder {
     decoder: Option<OpenH264Decoder>,
     awaiting_keyframe: bool,
-    y_scratch: Vec<u8>,
-    u_scratch: Vec<u8>,
-    v_scratch: Vec<u8>,
+    color_space: YuvColorSpace,
 }
 
 impl Default for H264StreamDecoder {
@@ -1570,9 +1568,7 @@ impl H264StreamDecoder {
         Self {
             decoder: OpenH264Decoder::new().ok(),
             awaiting_keyframe: true,
-            y_scratch: Vec::new(),
-            u_scratch: Vec::new(),
-            v_scratch: Vec::new(),
+            color_space: YuvColorSpace::default(),
         }
     }
 
@@ -1607,27 +1603,28 @@ impl H264StreamDecoder {
             );
         }
         let dec = self.decoder.as_mut().expect("decoder initialized");
+        if is_keyframe {
+            // Hosts before 0.7 did not say it, and used BT.601.
+            self.color_space = match link_capture::h264_color::color_matrix(annex_b) {
+                Some(link_capture::h264_color::BT709) => YuvColorSpace::Bt709Limited,
+                Some(_) => YuvColorSpace::Bt601Limited,
+                None => self.color_space,
+            };
+        }
 
         match dec.decode(annex_b) {
             Ok(Some(yuv)) => {
                 let (w, h) = yuv.dimensions();
                 let (y_stride, uv_stride, _) = yuv.strides();
-                self.y_scratch.clear();
-                self.y_scratch.extend_from_slice(yuv.y());
-                self.u_scratch.clear();
-                self.u_scratch.extend_from_slice(yuv.u());
-                self.v_scratch.clear();
-                self.v_scratch.extend_from_slice(yuv.v());
-
                 let frame = YuvFrame {
                     width: w as u32,
                     height: h as u32,
                     y_stride,
                     uv_stride,
-                    y: self.y_scratch.clone(),
-                    u: self.u_scratch.clone(),
-                    v: self.v_scratch.clone(),
-                    color_space: YuvColorSpace::Bt601Limited,
+                    y: yuv.y().to_vec(),
+                    u: yuv.u().to_vec(),
+                    v: yuv.v().to_vec(),
+                    color_space: self.color_space,
                 };
                 Ok(Some((frame, hw_encoded)))
             }
@@ -1887,7 +1884,9 @@ pub fn resolve_egui_key_code(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use link_capture::encoder::{OpenH264Encoder, TileDeltaEncoder};
+    use link_capture::encoder::{
+        AdaptiveH264Encoder, OpenH264Encoder, TileDeltaEncoder, VideoEncoder,
+    };
     use link_capture::{PixelFormat, RawFrame};
 
     #[test]
@@ -2065,6 +2064,70 @@ mod tests {
         // Subsequent P-frame decodes cleanly
         let (yuv2, _) = dec.decode_packet(&ws_p2).unwrap().expect("decoded P");
         assert_eq!((yuv2.width, yuv2.height), (128, 128));
+    }
+
+    /// Encodes a picture of colored bars, decodes it like a viewer, and compares.
+    fn assert_colors_survive(enc: &mut dyn VideoEncoder, width: usize, height: usize) {
+        const COLORS: [[u8; 3]; 8] = [
+            [255, 255, 255],
+            [0, 255, 0],
+            [255, 0, 0],
+            [0, 0, 255],
+            [255, 0, 255],
+            [59, 130, 246],
+            [245, 158, 11],
+            [32, 33, 36],
+        ];
+        let bar = width / COLORS.len();
+        let row: Vec<u8> = COLORS
+            .iter()
+            .flat_map(|[r, g, b]| [*b, *g, *r, 255].repeat(bar))
+            .collect();
+        let frame = RawFrame {
+            width: width as u32,
+            height: height as u32,
+            stride: width as u32 * 4,
+            format: PixelFormat::Bgra,
+            data: row.repeat(height),
+            timestamp_ms: 1,
+        };
+        let mut dec = H264StreamDecoder::new();
+        let mut last = None;
+        for _ in 0..5 {
+            let encoded = enc.encode_h264(&frame).expect("encode");
+            let mut packet = vec![0x03, u8::from(encoded.is_keyframe)];
+            packet.resize(18, 0);
+            packet.extend(encoded.data);
+            last = dec.decode_packet(&packet).unwrap().or(last);
+        }
+        let (yuv, _) = last.expect("a picture");
+        assert_eq!(yuv.color_space, YuvColorSpace::Bt709Limited);
+        let picture = super::super::gl_video::yuv_to_color_image(&yuv);
+        let [width, height] = picture.size;
+        for (i, want) in COLORS.iter().enumerate() {
+            let middle = (2 * i + 1) * width / COLORS.len() / 2;
+            let got = picture.pixels[height / 2 * width + middle].to_array();
+            for (got, want) in got.iter().zip(want) {
+                assert!(got.abs_diff(*want) <= 6, "{want:?} became {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn colors_survive_h264() {
+        let mut enc = OpenH264Encoder::new(20_000, 60, 1920).expect("encoder");
+        assert_colors_survive(&mut enc, 512, 64);
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg and a hardware encoder"]
+    fn colors_survive_the_hardware_encoder() {
+        for (width, height) in [(1920, 1080), (2560, 1440)] {
+            let mut enc = AdaptiveH264Encoder::new(20_000, 60, 1920).expect("encoder");
+            assert_colors_survive(&mut enc, width, height);
+            assert!(enc.is_hardware());
+            println!("{} at {width}x{height}: right", enc.backend_name());
+        }
     }
 
     #[test]
