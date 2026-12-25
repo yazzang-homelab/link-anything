@@ -6,48 +6,190 @@ pub fn srt_to_vtt(input: &str) -> String {
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
+    let mut lines = cleaned.lines().peekable();
     let mut out = String::from("WEBVTT\n\n");
 
-    for block in cleaned.split("\n\n") {
-        let lines: Vec<&str> = block.lines().collect();
-        if lines.is_empty() {
+    while let Some(line) = lines.next() {
+        let Some(timing) = srt_timing(line) else {
             continue;
+        };
+        let mut text = Vec::new();
+        while let Some(line) = lines.next_if(|l| srt_timing(l).is_none()) {
+            text.push(line.trim_end());
         }
-        let mut idx = 0;
-        if lines[0].trim().chars().all(|c| c.is_ascii_digit()) && lines.len() > 1 {
-            idx = 1;
+        // The number of the next cue stands right above its timing.
+        if lines.peek().is_some()
+            && text
+                .last()
+                .is_some_and(|l| !l.is_empty() && l.trim().bytes().all(|b| b.is_ascii_digit()))
+        {
+            text.pop();
         }
-        if idx >= lines.len() {
-            continue;
+        // A blank line would end the cue in WebVTT.
+        text.retain(|l| !l.trim().is_empty());
+        if !text.is_empty() {
+            out.push_str(&format!("{timing}\n{}\n\n", text.join("\n")));
         }
-        let time_line = lines[idx];
-        if !time_line.contains("-->") {
-            continue;
-        }
-        out.push_str(&convert_srt_timestamp_line(time_line));
-        out.push('\n');
-        for line in &lines[idx + 1..] {
-            out.push_str(line);
-            out.push('\n');
-        }
-        out.push('\n');
     }
 
     out
 }
 
-fn convert_srt_timestamp_line(line: &str) -> String {
-    let mut parts = line.splitn(2, "-->");
-    let start = parts.next().unwrap_or("").trim().replace(',', ".");
-    let rest = parts.next().unwrap_or("").trim();
-    // Preserve optional cue settings after the end timestamp while fixing the comma in the end timestamp.
-    let mut rest_tokens = rest.splitn(2, char::is_whitespace);
-    let end = rest_tokens.next().unwrap_or("").replace(',', ".");
-    if let Some(settings) = rest_tokens.next() {
-        format!("{start} --> {end} {settings}")
-    } else {
-        format!("{start} --> {end}")
+/// `00:00:01,250 --> 00:00:04,500 align:start` in WebVTT notation, or `None` for any other line.
+fn srt_timing(line: &str) -> Option<String> {
+    let (start, rest) = line.split_once("-->")?;
+    let (end, settings) = rest
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((rest.trim(), ""));
+    let (start, end) = (vtt_time(srt_time_ms(start)?), vtt_time(srt_time_ms(end)?));
+    // Positions of other players (`X1:63 X2:223`) mean nothing to a browser.
+    let settings: Vec<&str> = settings
+        .split_whitespace()
+        .filter(|s| !s.starts_with(['X', 'Y']))
+        .collect();
+    Some(
+        format!("{start} --> {end} {}", settings.join(" "))
+            .trim_end()
+            .to_string(),
+    )
+}
+
+/// Accepts what is found in real files: one-digit hours, `.` for `,`, missing or short fractions.
+fn srt_time_ms(raw: &str) -> Option<u64> {
+    let (clock, fraction) = raw
+        .trim()
+        .split_once([',', '.'])
+        .unwrap_or((raw.trim(), ""));
+    let mut seconds = 0u64;
+    for part in clock.split(':') {
+        seconds = seconds
+            .checked_mul(60)?
+            .checked_add(part.trim().parse().ok()?)?;
     }
+    let fraction: String = fraction.chars().chain("000".chars()).take(3).collect();
+    seconds
+        .checked_mul(1000)?
+        .checked_add(fraction.trim().parse().ok()?)
+}
+
+fn vtt_time(ms: u64) -> String {
+    let (h, m, s) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60);
+    format!("{h:02}:{m:02}:{s:02}.{:03}", ms % 1000)
+}
+
+/// Converts a SAMI (`.smi`) subtitle file, the usual format in Korea, into WebVTT format.
+///
+/// Files with several languages mark each paragraph with a class. The language of the first
+/// paragraph with text is used.
+pub fn smi_to_vtt(input: &str) -> String {
+    const LAST_CUE_MS: u64 = 5000;
+    // Same length as `input`, so positions found here are valid there.
+    let lower = input.to_ascii_lowercase();
+    let mut cues: Vec<(u64, String)> = Vec::new();
+    let mut language: Option<&str> = None;
+
+    let syncs: Vec<usize> = lower.match_indices("<sync").map(|(i, _)| i).collect();
+    for (n, &at) in syncs.iter().enumerate() {
+        let until = syncs.get(n + 1).copied().unwrap_or(lower.len());
+        let Some(tag_end) = lower[at..until].find('>').map(|i| at + i + 1) else {
+            continue;
+        };
+        let Some(start) = attribute(&lower[at..tag_end], "start").and_then(|v| v.parse().ok())
+        else {
+            continue;
+        };
+        let body = tag_end..until;
+        let mut paragraphs: Vec<usize> = lower[body.clone()]
+            .match_indices("<p")
+            .map(|(i, _)| body.start + i)
+            .filter(|i| lower[i + 2..].starts_with([' ', '>', '\t', '\r', '\n']))
+            .collect();
+        if paragraphs.is_empty() {
+            paragraphs.push(body.start);
+        }
+        for (k, &from) in paragraphs.iter().enumerate() {
+            let to = paragraphs.get(k + 1).copied().unwrap_or(body.end);
+            let tag = lower[from..to]
+                .starts_with("<p")
+                .then(|| lower[from..to].split('>').next())
+                .flatten();
+            let class = tag.and_then(|t| attribute(t, "class"));
+            let text = sami_text(&input[from..to]);
+            if class.is_some() && !text.is_empty() {
+                language = language.or(class);
+            }
+            if class.is_none() || language.is_none() || class == language {
+                cues.push((start, text));
+            }
+        }
+    }
+    cues.sort_by_key(|(start, _)| *start);
+
+    let mut out = String::from("WEBVTT\n\n");
+    for (i, (start, text)) in cues.iter().enumerate() {
+        if text.is_empty() {
+            continue; // Only clears the screen.
+        }
+        let end = cues[i + 1..]
+            .iter()
+            .map(|(next, _)| *next)
+            .find(|next| next > start)
+            .unwrap_or(start + LAST_CUE_MS);
+        out.push_str(&format!(
+            "{} --> {}\n{text}\n\n",
+            vtt_time(*start),
+            vtt_time(end)
+        ));
+    }
+    out
+}
+
+/// The value of `name=value` in a lower-case tag, with or without quotes.
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = tag.split_once(name)?;
+    let value = rest
+        .trim_start()
+        .strip_prefix('=')?
+        .trim_start_matches([' ', '"', '\'']);
+    let end = value
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | '/'))
+        .unwrap_or(value.len());
+    Some(&value[..end]).filter(|v| !v.is_empty())
+}
+
+/// The text of a SAMI paragraph as WebVTT cue text.
+fn sami_text(raw: &str) -> String {
+    let mut text = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find('<') {
+        text.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find('>') else {
+            rest = "";
+            break;
+        };
+        let tag = &rest[open + 1..open + close];
+        if tag.get(..2).is_some_and(|t| t.eq_ignore_ascii_case("br")) {
+            text.push('\u{1}');
+        }
+        rest = &rest[open + close + 1..];
+    }
+    text.push_str(rest);
+
+    let text = text.replace(['\r', '\n'], " ");
+    text.split('\u{1}')
+        .map(|line| {
+            line.replace("&nbsp;", " ")
+                .replace("&nbsp", " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+        // "-->" may not appear in cue text.
+        .replace("-->", "--&gt;")
 }
 
 /// Converts an ASS/SSA subtitle file into WebVTT format.
@@ -147,11 +289,12 @@ fn clean_ass_text(raw: &str) -> String {
         .to_string()
 }
 
-/// Converts `.vtt`, `.srt`, `.ass`, or `.ssa` subtitle contents into WebVTT.
+/// Converts `.vtt`, `.srt`, `.smi`, `.ass`, or `.ssa` subtitle contents into WebVTT.
 pub fn convert_subtitle_to_vtt(ext: &str, content: &str) -> Result<String, ProtocolError> {
     match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
         "vtt" => Ok(content.trim_start_matches('\u{feff}').to_string()),
         "srt" => Ok(srt_to_vtt(content)),
+        "smi" => Ok(smi_to_vtt(content)),
         "ass" | "ssa" => Ok(ass_to_vtt(content)),
         other => Err(ProtocolError::UnsupportedSubtitleFormat(other.to_string())),
     }
@@ -168,6 +311,48 @@ mod tests {
         assert!(vtt.starts_with("WEBVTT\n\n"));
         assert!(vtt.contains("00:00:01.250 --> 00:00:04.500\nHello world\nSecond line"));
         assert!(vtt.contains("00:01:00.000 --> 00:01:02.100 align:start\nAnother line"));
+    }
+
+    #[test]
+    fn keeps_every_cue_of_an_untidy_srt() {
+        let srt = "1\n0:00:01,5 --> 0:00:02\nOne\n\n\n2\n00:00:03.000 --> 00:00:04.000 X1:10 X2:20\nTwo\n \nstill two\n3\n00:01:00,000 --> 00:01:01,000\n1984\n";
+        assert_eq!(
+            srt_to_vtt(srt),
+            "WEBVTT\n\n\
+             00:00:01.500 --> 00:00:02.000\nOne\n\n\
+             00:00:03.000 --> 00:00:04.000\nTwo\nstill two\n\n\
+             00:01:00.000 --> 00:01:01.000\n1984\n\n"
+        );
+    }
+
+    #[test]
+    fn converts_smi_with_two_languages() {
+        let smi = "<SAMI><HEAD><STYLE><!-- .KRCC {lang:ko-KR;} --></STYLE></HEAD><BODY>\r\n\
+            <SYNC Start=1000><P Class=KRCC>\r\n안녕하세요<br>반갑습니다\r\n\
+            <SYNC Start=1000><P Class=ENCC>Hello\r\n\
+            <SYNC Start=\"3000\"><P Class=\"KRCC\">&nbsp;\r\n\
+            <sync start=61500><p class=krcc><font color=\"#ff0000\">다음</font> --> 장면\r\n\
+            <SYNC Start=62000><P Class=ENCC>Next\r\n</BODY></SAMI>";
+        assert_eq!(
+            convert_subtitle_to_vtt("SMI", smi).unwrap(),
+            "WEBVTT\n\n\
+             00:00:01.000 --> 00:00:03.000\n안녕하세요\n반갑습니다\n\n\
+             00:01:01.500 --> 00:01:06.500\n다음 --&gt; 장면\n\n"
+        );
+    }
+
+    #[test]
+    fn damaged_smi_files_do_not_panic() {
+        for smi in [
+            "",
+            "<SYNC",
+            "<SYNC Start=>가",
+            "<SYNC Start=99999999999999999999><P>가",
+            "<SYNC Start=1><P Class=KRCC",
+            "<SYNC Start=1><P><가나",
+        ] {
+            assert!(smi_to_vtt(smi).starts_with("WEBVTT"));
+        }
     }
 
     #[test]

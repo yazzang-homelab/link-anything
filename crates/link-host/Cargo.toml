@@ -27,6 +27,8 @@ eframe = { workspace = true, optional = true }
 egui = { workspace = true, optional = true }
 futures-util.workspace = true
 image.workspace = true
+chardetng.workspace = true
+encoding_rs.workspace = true
 link-capture = { path = "../link-capture" }
 link-protocol = { path = "../link-protocol" }
 link-relay = { path = "../link-relay" }

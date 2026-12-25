@@ -87,6 +87,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/files/rename", post(files::rename_item))
         .route("/api/files/item", delete(files::delete_item))
         .route(
+            "/api/files/favorites",
+            post(files::add_favorite).delete(files::remove_favorite),
+        )
+        .route(
             "/api/remote/clipboard",
             get(rtc::get_clipboard).post(rtc::set_clipboard),
         )
@@ -120,12 +124,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/files/list", get(files::list_dir))
         .route("/api/files/download", get(files::download_file))
         .route("/api/files/thumbnail", get(files::thumbnail))
-        .route(
-            "/api/files/favorites",
-            get(files::get_favorites)
-                .post(files::add_favorite)
-                .delete(files::remove_favorite),
-        )
+        .route("/api/files/favorites", get(files::get_favorites))
         .route("/api/video/library", get(video::library))
         .route("/api/video/stream", get(video::stream_video))
         .route("/api/video/subtitles", get(video::get_subtitles))
@@ -1827,6 +1826,61 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_a_shared_folder_can_be_opened() {
+        use std::os::unix::fs::symlink;
+        let (_cfg, root, state) = test_state();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("photos")).unwrap();
+        symlink(root.path().join("photos"), root.path().join("inside")).unwrap();
+        symlink(outside.path(), root.path().join("outside")).unwrap();
+        let app = build_router(state.clone());
+        let token = pair_test_token(&app, &state.auth.current_code()).await;
+
+        let (status, list) = call(&app, "GET", "/api/files/list", &token, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let is_dir = |name: &str| {
+            let entries = list["entries"].as_array().unwrap();
+            let entry = entries.iter().find(|e| e["name"] == name).unwrap();
+            entry["is_dir"].as_bool().unwrap()
+        };
+        assert!(is_dir("photos") && is_dir("inside"));
+        assert!(!is_dir("outside"));
+    }
+
+    #[tokio::test]
+    async fn thumbnails_of_phone_photos_are_upright() {
+        let (_cfg, root, state) = test_state();
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(200, 100)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        // "Turn right by 90 degrees" as the only entry of an EXIF block.
+        let exif = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let mut photo = jpeg.into_inner();
+        photo.splice(2..2, exif.iter().copied());
+        let path = root.path().join("photo.jpg");
+        std::fs::write(&path, photo).unwrap();
+
+        let app = build_router(state.clone());
+        let token = pair_test_token(&app, &state.auth.current_code()).await;
+        let uri = format!(
+            "/api/files/thumbnail?path={}",
+            url_encode_query(&path.to_string_lossy())
+        );
+        let req = Request::builder()
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let thumb = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (128, 256));
+    }
+
     #[tokio::test]
     async fn deleting_or_renaming_a_link_leaves_its_target_alone() {
         let (_cfg, root, state) = test_state();

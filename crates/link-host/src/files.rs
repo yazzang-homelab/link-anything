@@ -8,7 +8,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use chrono::{DateTime, Utc};
-use image::ImageReader;
+use image::{DynamicImage, ImageDecoder, ImageReader};
 use link_protocol::{FavoriteEntry, FileEntry, FileListResponse};
 use serde::Deserialize;
 use serde_json::json;
@@ -83,7 +83,7 @@ pub fn resolve_safe_new_child(
     Ok(dir.join(child_name))
 }
 
-fn ensure_files_allowed(state: &AppState) -> Result<(), ApiErr> {
+pub(crate) fn ensure_files_allowed(state: &AppState) -> Result<(), ApiErr> {
     if !state.store.permissions().allow_files {
         return Err(err(StatusCode::FORBIDDEN, "File browsing disabled by host"));
     }
@@ -135,51 +135,63 @@ pub async fn list_dir(
             .into_owned(),
     };
 
-    let dir = resolve_safe_path(&roots, &req_path)?;
-    if !dir.is_dir() {
-        return Err(err(StatusCode::BAD_REQUEST, "Not a directory"));
-    }
+    let filter = query.q.unwrap_or_default().trim().to_lowercase();
+    let sort = query.sort.unwrap_or_default();
+    let writable = state.store.permissions().allow_file_write;
+    // A network drive can take seconds to answer; that must not hold up the screen stream.
+    tokio::task::spawn_blocking(move || {
+        let dir = resolve_safe_path(&roots, &req_path)?;
+        if !dir.is_dir() {
+            return Err(err(StatusCode::BAD_REQUEST, "Not a directory"));
+        }
+        let entries = read_entries(&roots, &dir, &filter, &sort)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let parent = dir.parent().and_then(|p| {
+            let p_str = p.to_string_lossy().into_owned();
+            resolve_safe_path(&roots, &p_str).ok().map(|_| p_str)
+        });
+        Ok(Json(FileListResponse {
+            path: dir.to_string_lossy().into_owned(),
+            parent,
+            entries,
+            writable,
+        }))
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
 
-    let filter_q = query.q.unwrap_or_default().trim().to_ascii_lowercase();
+/// Lists `dir`, folders first. Links within the shared folders count as what they point to, so that
+/// a link to a folder can be opened.
+fn read_entries(
+    roots: &[PathBuf],
+    dir: &Path,
+    filter: &str,
+    sort: &str,
+) -> std::io::Result<Vec<FileEntry>> {
     let mut entries = Vec::new();
-    let read_dir =
-        fs::read_dir(&dir).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    for item in read_dir.flatten() {
+    for item in fs::read_dir(dir)?.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
-        if !filter_q.is_empty() && !name.to_ascii_lowercase().contains(&filter_q) {
+        if !filter.is_empty() && !name.to_lowercase().contains(filter) {
             continue;
         }
-        let Ok(meta) = item.metadata() else { continue };
+        let Ok(mut meta) = item.metadata() else {
+            continue;
+        };
         let path = item.path();
+        if meta.is_symlink() && resolve_safe_path(roots, &path.to_string_lossy()).is_ok() {
+            meta = fs::metadata(&path).unwrap_or(meta);
+        }
         entries.push(build_file_entry(&name, &path, &meta));
     }
-
-    let sort_mode = query.sort.unwrap_or_else(|| "name".into());
     entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| match sort_mode.as_str() {
-                "size" => b.size.cmp(&a.size),
-                "mtime" => b.modified_ts.cmp(&a.modified_ts),
-                _ => a
-                    .name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase()),
-            })
+        b.is_dir.cmp(&a.is_dir).then_with(|| match sort {
+            "size" => b.size.cmp(&a.size),
+            "mtime" => b.modified_ts.cmp(&a.modified_ts),
+            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        })
     });
-
-    let parent = dir.parent().and_then(|p| {
-        let p_str = p.to_string_lossy().into_owned();
-        resolve_safe_path(&roots, &p_str).ok().map(|_| p_str)
-    });
-
-    Ok(Json(FileListResponse {
-        path: dir.to_string_lossy().into_owned(),
-        parent,
-        entries,
-        writable: state.store.permissions().allow_file_write,
-    }))
+    Ok(entries)
 }
 
 #[derive(Debug, Deserialize)]
@@ -328,9 +340,13 @@ pub async fn thumbnail(
     let max_edge = query.size.unwrap_or(256).clamp(64, 512);
 
     let img_bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        let reader = ImageReader::open(&path)?.with_guessed_format()?;
-        let img = reader.decode()?;
-        let thumb = img.thumbnail(max_edge, max_edge);
+        let mut decoder = ImageReader::open(&path)?
+            .with_guessed_format()?
+            .into_decoder()?;
+        // Phones store photos as the sensor saw them and note which way is up.
+        let orientation = decoder.orientation()?;
+        let mut thumb = DynamicImage::from_decoder(decoder)?.thumbnail(max_edge, max_edge);
+        thumb.apply_orientation(orientation);
         let mut buf = std::io::Cursor::new(Vec::new());
         thumb.write_to(&mut buf, image::ImageFormat::Jpeg)?;
         Ok(buf.into_inner())
