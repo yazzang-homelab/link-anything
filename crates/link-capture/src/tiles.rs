@@ -53,8 +53,62 @@ pub struct EncodedTileFrame {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Coding {
     Png,
-    RoughJpeg,
+    RoughJpeg(u8),
     GoodJpeg,
+}
+
+/// The quality of photos while they move. A short movement looks the way the viewer chose. A video that
+/// goes on would take many times the data of H.264, so its quality falls until it fits the data rate.
+struct MovingPhotos {
+    best: f32,
+    quality: f32,
+    /// Bytes per second that a video may take.
+    goal: f32,
+    /// Bytes per second lately.
+    rate: f32,
+    last: Instant,
+}
+
+impl MovingPhotos {
+    /// The quality never falls below this share of the best one.
+    const LOWEST: f32 = 0.55;
+    /// How much the quality changes at most, per second.
+    const FASTEST: f32 = 30.0;
+    /// How much it changes per second, times how far `rate` is from `goal`. With more, it swings.
+    const GAIN: f32 = 75.0;
+    /// The time in seconds that `rate` looks back.
+    const LATELY: f32 = 0.3;
+    /// What moves after such a pause is something new.
+    const PAUSE: Duration = Duration::from_secs(1);
+
+    fn new(best: u8) -> Self {
+        let best = f32::from(best.clamp(25, 95));
+        Self {
+            best,
+            quality: best,
+            goal: f32::INFINITY,
+            rate: 0.0,
+            last: Instant::now(),
+        }
+    }
+
+    fn quality(&mut self, now: Instant) -> u8 {
+        if now.saturating_duration_since(self.last) > Self::PAUSE {
+            self.quality = self.best;
+        }
+        self.quality as u8
+    }
+
+    fn on_sent(&mut self, bytes: usize, now: Instant) {
+        let passed = now.saturating_duration_since(self.last).as_secs_f32();
+        let passed = passed.max(0.001);
+        self.last = now;
+        let keep = (-passed / Self::LATELY).exp();
+        self.rate = self.rate * keep + bytes as f32 / passed * (1.0 - keep);
+        let change = Self::GAIN * (self.goal / self.rate - 1.0);
+        self.quality += change.clamp(-Self::FASTEST, Self::FASTEST) * passed.min(0.1);
+        self.quality = self.quality.clamp(self.best * Self::LOWEST, self.best);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,7 +269,7 @@ impl<'a> Pixels<'a> {
 /// Dirty-tile delta encoder producing `0x04` binary packets.
 pub struct TileDeltaEncoder {
     max_edge: u32,
-    jpeg_quality: u8,
+    moving: MovingPhotos,
     seq: u32,
     grid: Grid,
     format: PixelFormat,
@@ -232,7 +286,7 @@ impl TileDeltaEncoder {
     pub fn new(jpeg_quality: u8, max_edge: u32) -> Self {
         Self {
             max_edge: max_edge.clamp(240, 3840),
-            jpeg_quality: jpeg_quality.clamp(25, 95),
+            moving: MovingPhotos::new(jpeg_quality),
             seq: 0,
             grid: Grid::default(),
             format: PixelFormat::Bgra,
@@ -250,9 +304,12 @@ impl TileDeltaEncoder {
         self
     }
 
-    pub fn reconfigure(&mut self, jpeg_quality: u8, max_edge: u32) {
-        self.jpeg_quality = jpeg_quality.clamp(25, 95);
-        self.max_edge = max_edge.clamp(240, 3840);
+    /// Videos will not take much more than this.
+    pub fn with_data_rate(mut self, kbps: u32) -> Self {
+        if kbps > 0 {
+            self.moving.goal = kbps as f32 * 1000.0 / 8.0 * 1.5;
+        }
+        self
     }
 
     pub fn force_keyframe(&mut self) {
@@ -350,15 +407,15 @@ impl TileDeltaEncoder {
         let photo: Vec<bool> = rows.into_iter().flat_map(|(.., photo)| photo).collect();
         let photos = grid.join(|i| photo[i]);
         let photo_pixels: usize = photos.iter().map(Area::pixels).sum();
+        let now = Instant::now();
         let jpeg = if photo_pixels <= SMALL_PHOTO {
             Coding::GoodJpeg
         } else {
-            Coding::RoughJpeg
+            Coding::RoughJpeg(self.moving.quality(now))
         };
-        let now = Instant::now();
         for (i, rough) in self.rough.iter_mut().enumerate() {
             if changed[i] {
-                *rough = (photo[i] && jpeg == Coding::RoughJpeg).then_some(now);
+                *rough = (photo[i] && jpeg != Coding::GoodJpeg).then_some(now);
             }
         }
 
@@ -471,7 +528,7 @@ impl TileDeltaEncoder {
     }
 
     fn packet(
-        &self,
+        &mut self,
         moved: Option<Move>,
         areas: &[(Area, Coding)],
         base_seq: u32,
@@ -506,12 +563,20 @@ impl TileDeltaEncoder {
             let from = (to.x << 16 | from).to_be_bytes();
             add(&to, TILE_CODEC_MOVE, &from);
         }
+        let mut rough = 0;
         for ((area, coding), payload) in areas.iter().zip(encoded) {
+            let payload = payload?;
             let codec = match coding {
                 Coding::Png => TILE_CODEC_PNG,
-                Coding::RoughJpeg | Coding::GoodJpeg => TILE_CODEC_JPEG,
+                Coding::RoughJpeg(_) | Coding::GoodJpeg => TILE_CODEC_JPEG,
             };
-            add(area, codec, &payload?);
+            if matches!(coding, Coding::RoughJpeg(_)) {
+                rough += payload.len();
+            }
+            add(area, codec, &payload);
+        }
+        if rough > 0 {
+            self.moving.on_sent(rough, Instant::now());
         }
         Ok(EncodedTileFrame {
             packet,
@@ -548,7 +613,7 @@ impl TileDeltaEncoder {
                     .map_err(|e| CaptureError::Encoder(e.to_string()))?;
                 return Ok(png);
             }
-            Coding::RoughJpeg => (self.jpeg_quality, SamplingFactor::F_2_2),
+            Coding::RoughJpeg(quality) => (quality, SamplingFactor::F_2_2),
             Coding::GoodJpeg => (GOOD_JPEG, SamplingFactor::F_1_1),
         };
         let size = (area.width, area.height);
@@ -737,6 +802,55 @@ mod tests {
         assert!(still.0 <= 12, "{still:?}");
         assert!(encoder.refine(48, 7).unwrap().is_none());
         assert!(encoder.encode(&last).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_long_video_gets_smaller_until_it_fits_the_data_rate() {
+        let mut encoder = TileDeltaEncoder::new(78, 1920).with_data_rate(100);
+        let pictures: Vec<RawFrame> = (0..4).map(|i| desktop(640, 480, 0, i * 9)).collect();
+        let start = Instant::now();
+        let mut sizes = Vec::new();
+        for picture in pictures.iter().cycle() {
+            let packet = encoder.encode(picture).unwrap().expect("it moves");
+            sizes.push(packet.packet.len());
+            if start.elapsed() > Duration::from_millis(1300) && sizes.len() > 14 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (first, last) = (sizes[0], sizes[sizes.len() - 1]);
+        assert!(last * 10 < first * 8, "from {first} to {last} bytes");
+    }
+
+    #[test]
+    fn the_quality_of_a_video_settles() {
+        // How much a picture takes, about as JPEG does.
+        let bytes = |quality: u8| {
+            let quality = f32::from(quality);
+            let coarse = if quality < 50.0 {
+                50.0 / quality
+            } else {
+                2.0 - quality / 50.0
+            };
+            (70_000.0 * coarse.powf(-0.7)) as usize
+        };
+        for fps in [12, 30, 60] {
+            let mut photos = MovingPhotos::new(78);
+            photos.goal = bytes(60) as f32 * fps as f32;
+            let start = Instant::now();
+            let at = |i: u32| start + Duration::from_secs(1) * i / fps;
+            let mut seen = Vec::new();
+            for i in 1..fps * 8 {
+                let quality = photos.quality(at(i));
+                photos.on_sent(bytes(quality), at(i));
+                seen.push(quality);
+            }
+            assert_eq!(seen[0], 78);
+            let settled = &seen[fps as usize * 3..];
+            let (low, high) = (settled.iter().min().unwrap(), settled.iter().max().unwrap());
+            assert!(*low >= 57 && *high <= 62, "{fps}: {low}..{high}");
+            assert_eq!(photos.quality(at(fps * 8 + fps * 2)), 78);
+        }
     }
 
     #[test]

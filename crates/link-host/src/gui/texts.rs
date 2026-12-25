@@ -306,6 +306,7 @@ pub static TEXTS: &[[&str; 3]] = &[
     ["글을 보냈습니다. 상대 PC에서 붙여넣을 수 있습니다.", "Sent. You can paste it on the other PC now.", "已发送，现在可以在对方电脑上粘贴。"],
     ["화질과 연결 상태", "Picture and connection", "画质和连接状态"],
     ["초당 프레임", "Frame rate", "帧率"],
+    ["변화 없음", "No change", "无变化"],
     ["왕복 지연", "Delay (round trip)", "往返延迟"],
     ["화질", "Quality", "画质"],
     ["선명하게", "Sharp", "清晰"],

@@ -193,8 +193,7 @@ export function mountDevicesView(container: HTMLElement, host: HostInfo, lang: L
       const display = host.displays.find((d) => d.id === viewer.display_id)?.name ?? viewer.display_id;
       el!.textContent = [
         display,
-        `${Math.round(viewer.fps)} fps`,
-        `${viewer.bitrate_kbps} kbps`,
+        ...(viewer.fps > 0 ? [`${Math.ceil(viewer.fps)} fps`, `${viewer.bitrate_kbps} kbps`] : [tr.stillPicture]),
         viewer.rtt_ms != null ? `${viewer.rtt_ms} ms` : '',
       ]
         .filter(Boolean)

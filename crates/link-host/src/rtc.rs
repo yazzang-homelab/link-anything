@@ -138,7 +138,10 @@ impl StreamQualitySettings {
             CodecKind::TileDelta | CodecKind::Jpeg => QualityBucket {
                 fps: self.fps,
                 max_edge: self.max_edge,
-                bitrate_kbps: 0,
+                bitrate_kbps: match codec {
+                    CodecKind::TileDelta => self.bitrate_kbps,
+                    _ => 0,
+                },
                 jpeg_quality: self.jpeg_quality,
             },
         }
@@ -751,8 +754,10 @@ impl WorkerEncoder {
                 b.max_edge,
             )?)),
             CodecKind::TileDelta => {
-                let enc = TileDeltaEncoder::new(b.jpeg_quality, b.max_edge);
-                Self::Tile(Box::new(enc.with_moves(key.moves)))
+                let enc = TileDeltaEncoder::new(b.jpeg_quality, b.max_edge)
+                    .with_data_rate(b.bitrate_kbps)
+                    .with_moves(key.moves);
+                Self::Tile(Box::new(enc))
             }
             CodecKind::Jpeg => Self::Jpeg(JpegEncoder::new(b.jpeg_quality, b.max_edge)),
         })
@@ -3263,6 +3268,8 @@ pub async fn handle_webrtc_offer_with_auth(
             ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             let mut last_stats = Instant::now();
+            // How many frames the viewer was told about last. It has to know when they stop.
+            let mut told_frames = 0;
             let mut frames = 0u64;
             let mut bytes_sent = 0u64;
             let mut dropped_frames = 0u64;
@@ -3369,7 +3376,8 @@ pub async fn handle_webrtc_offer_with_auth(
                         let fps = frames as f32 / secs;
                         let bitrate_kbps = ((bytes_sent * 8) as f32 / (secs * 1000.0)) as u32;
                         hub_vid.update_session_telemetry(&sess_vid, fps, bitrate_kbps, dropped_frames);
-                        if frames > 0 {
+                        if frames > 0 || told_frames > 0 {
+                            told_frames = frames;
                             let _ = out_vid.send(ControlMessage::Stats(StreamStats {
                                 transport: "webrtc".into(),
                                 fps,
@@ -4085,6 +4093,8 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
 
     let mut last_heard = Instant::now();
     let mut last_stats = Instant::now();
+    // How many frames the viewer was told about last. It has to know when they stop.
+    let mut told_frames = 0;
     let mut frames = 0u64;
     let mut bytes_sent = 0u64;
     let mut dropped_frames = 0u64;
@@ -4507,7 +4517,8 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                     let fps = frames as f32 / secs;
                     let bitrate_kbps = ((bytes_sent * 8) as f32 / (secs * 1000.0)) as u32;
                     hub.update_session_telemetry(&session_id, fps, bitrate_kbps, dropped_frames);
-                    if frames > 0 {
+                    if frames > 0 || told_frames > 0 {
+                        told_frames = frames;
                         let (transport_str, codec_str) = match (feed.enabled, feed.codec) {
                             (false, _) => ("webrtc", "h264"),
                             (true, CodecKind::H264) => ("ws-h264", "h264"),

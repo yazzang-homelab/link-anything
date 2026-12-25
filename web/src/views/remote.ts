@@ -443,11 +443,11 @@ export function mountRemoteView(
 
   const showStats = () => {
     const delay = stats?.input_rtt_ms ?? stats?.rtt_ms;
-    const text = stats
-      ? `${Math.round(stats.fps)} fps${delay != null ? ` · ${delay} ms` : ''}`
-      : '– fps';
+    // Nothing is sent while nothing changes. "0 fps" would look like a fault.
+    const fps = stats && stats.fps > 0 ? `${Math.ceil(stats.fps)} fps` : '– fps';
+    const text = delay != null ? `${fps} · ${delay} ms` : fps;
     each(['rm-stats', 'hud-stats'], (el) => (el.textContent = text));
-    $('mp-fps').textContent = stats ? `${Math.round(stats.fps)} fps` : '';
+    $('mp-fps').textContent = stats ? fps : '';
   };
 
   // --- Who controls the PC ----------------------------------------------------------------------

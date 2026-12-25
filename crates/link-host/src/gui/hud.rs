@@ -187,7 +187,13 @@ pub fn picture_button(
 ) -> egui::Response {
     let text = match &facts.stats {
         Some(s) => {
-            let size = format!("{}×{} · {:.0} fps", s.width, s.height, s.fps);
+            // Nothing is sent while nothing changes. "0 fps" would look like a fault.
+            let rate = if s.fps > 0.0 {
+                format!("{:.0} fps", s.fps.ceil())
+            } else {
+                t("변화 없음").into()
+            };
+            let size = format!("{}×{} · {rate}", s.width, s.height);
             s.rtt_ms
                 .map_or(size.clone(), |ms| format!("{size} · {ms} ms"))
         }

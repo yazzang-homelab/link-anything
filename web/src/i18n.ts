@@ -186,6 +186,7 @@ const en = {
   diagInputHost: 'Input time on the PC',
   diagDecodeMs: 'Decoding time',
   fpsHistory: 'Frames per second',
+  stillPicture: 'No change',
   rttHistory: 'Delay (ms)',
 
   // Clipboard
@@ -542,6 +543,7 @@ const ko: Translations = {
   diagInputHost: 'PC의 입력 처리 시간',
   diagDecodeMs: '디코딩 시간',
   fpsHistory: '초당 프레임',
+  stillPicture: '변화 없음',
   rttHistory: '지연 (ms)',
 
   clipboardTitle: 'PC와 글 주고받기',
@@ -890,6 +892,7 @@ const zh: Translations = {
   diagInputHost: '电脑处理输入的时间',
   diagDecodeMs: '解码时间',
   fpsHistory: '每秒帧数',
+  stillPicture: '无变化',
   rttHistory: '延迟（毫秒）',
 
   clipboardTitle: '与电脑共享文字',
