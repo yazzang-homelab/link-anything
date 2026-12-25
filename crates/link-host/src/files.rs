@@ -275,6 +275,11 @@ pub async fn serve_file_with_range(
         .header(header::CONTENT_TYPE, mime)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, len.to_string());
+    // Opened on its own, a web page among the files must not get at the login of the viewer. The PDF
+    // viewers of browsers do not work with this.
+    if mime != "application/pdf" {
+        resp = resp.header(header::CONTENT_SECURITY_POLICY, "sandbox");
+    }
 
     match disposition {
         ContentDispositionMode::None => {}

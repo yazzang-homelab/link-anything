@@ -927,6 +927,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_web_page_among_the_files_cannot_use_the_login() {
+        let (_cfg, root, state) = test_state();
+        let code = state.auth.current_code();
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+        for (name, policy) in [
+            ("invoice.html", Some("sandbox")),
+            ("logo.svg", Some("sandbox")),
+            // Browsers would not show it.
+            ("manual.pdf", None),
+        ] {
+            let file = root.path().join(name);
+            std::fs::write(&file, b"<script>fetch('/api/host')</script>").unwrap();
+            let path = url_encode_query(&file.to_string_lossy());
+            let request = Request::builder()
+                .uri(format!("/api/files/download?path={path}&token={token}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let sent = response.headers().get("content-security-policy");
+            assert_eq!(sent.map(|v| v.to_str().unwrap()), policy, "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn video_library_subtitle_conversion_and_resume_work() {
         let (_cfg, root, state) = test_state();
         let code = state.auth.current_code();
