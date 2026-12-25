@@ -57,6 +57,15 @@ enum Coding {
     GoodJpeg,
 }
 
+/// What a tile looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Content {
+    Text,
+    /// Perhaps the edge of a photo or a video.
+    Unclear,
+    Photo,
+}
+
 /// The quality of photos while they move. A short movement looks the way the viewer chose. A video that
 /// goes on would take many times the data of H.264, so its quality falls until it fits the data rate.
 struct MovingPhotos {
@@ -179,6 +188,15 @@ impl Grid {
         self.area(column..column + 1, row..row + 1)
     }
 
+    /// The tile and those around it.
+    fn near(self, index: usize) -> impl Iterator<Item = usize> {
+        let columns = self.columns() as usize;
+        let (column, row) = (index % columns, index / columns);
+        let rows = row.saturating_sub(1)..(row + 2).min(self.rows() as usize);
+        let across = column.saturating_sub(1)..(column + 2).min(columns);
+        rows.flat_map(move |row| across.clone().map(move |column| row * columns + column))
+    }
+
     /// The tiles that these rectangles touch; no rectangles mean all of them.
     fn touched_by(self, damage: &[DirtyRect]) -> Vec<bool> {
         if damage.is_empty() {
@@ -252,12 +270,16 @@ impl<'a> Pixels<'a> {
     /// Photos and soft gradients change little by little, or everywhere. In text and windows, a pixel
     /// is mostly the same as the one beside or above it. Where the edges of letters are colored, some
     /// are almost the same as the paper, but the next one is not.
-    fn is_photo(self, tile: Area) -> bool {
+    ///
+    /// Not even the densest text counts as a photo. At the edge of a video, a few pixels with a grain
+    /// that goes across and down have to be enough.
+    fn content(self, tile: Area) -> Content {
         let difference = |a: &[u8; 4], b: &[u8; 4]| {
             let colors = (0..3).map(|c| a[c].abs_diff(b[c]));
             colors.max().unwrap_or(0)
         };
-        let (mut soft, mut new, mut all) = (0, 0, 0);
+        let slight = |step: u8| (1..=4).contains(&step);
+        let (mut soft, mut grain, mut new, mut all) = (0, 0, 0, 0);
         for (above, row) in self.rows(tile).zip(self.rows(tile).skip(1)).step_by(4) {
             let (above, row) = (above.as_chunks::<4>().0, row.as_chunks::<4>().0);
             let mut steps = [0; TILE_SIZE as usize];
@@ -266,14 +288,22 @@ impl<'a> Pixels<'a> {
                 *step = difference(&pair[0], &pair[1]);
             }
             for near in steps.windows(3) {
-                soft += u32::from(near[1] > 0 && near.iter().all(|step| *step <= 4));
+                soft += u32::from(slight(near[1]) && near[0] <= 4 && near[2] <= 4);
             }
-            for (step, (above, here)) in steps.iter().zip(above.iter().zip(row).skip(1)) {
-                new += u32::from(*step > 0 && difference(above, here) > 0);
+            for (across, (above, here)) in steps.iter().zip(above.iter().zip(row).skip(1)) {
+                let down = difference(above, here);
+                grain += u32::from(slight(*across) && slight(down));
+                new += u32::from(*across > 0 && down > 0);
             }
             all += steps.len() as u32;
         }
-        soft * 20 > all || new * 5 > all * 3
+        if soft * 20 > all || new * 5 > all * 3 {
+            Content::Photo
+        } else if grain * 64 > all {
+            Content::Unclear
+        } else {
+            Content::Text
+        }
     }
 }
 
@@ -402,20 +432,24 @@ impl TileDeltaEncoder {
             .chunks(columns)
             .zip(self.shown.chunks_mut(row_bytes * TILE_SIZE as usize))
             .enumerate()
-            .map(|(row, (changed, shown))| (row, changed, shown, vec![false; columns]))
+            .map(|(row, (changed, shown))| (row, changed, shown, vec![Content::Text; columns]))
             .collect();
         let much_to_do = count(&changed) >= SCROLLED_TILES;
-        parallel::for_each_if(much_to_do, &mut rows, |(row, changed, shown, photo)| {
+        parallel::for_each_if(much_to_do, &mut rows, |(row, changed, shown, content)| {
             for column in (0..columns).filter(|column| changed[*column]) {
                 let tile = grid.tile(*row * columns + column);
                 let left = tile.x as usize * 4;
                 for (shown, new) in shown.chunks_mut(row_bytes).zip(new.rows(tile)) {
                     shown[left..][..new.len()].copy_from_slice(new);
                 }
-                photo[column] = new.is_photo(tile);
+                content[column] = new.content(tile);
             }
         });
-        let photo: Vec<bool> = rows.into_iter().flat_map(|(.., photo)| photo).collect();
+        let content: Vec<_> = rows.into_iter().flat_map(|(.., content)| content).collect();
+        let is_photo = |i: usize| content[i] == Content::Photo;
+        let photo: Vec<bool> = (0..content.len())
+            .map(|i| is_photo(i) || content[i] == Content::Unclear && grid.near(i).any(is_photo))
+            .collect();
         let photos = grid.join(|i| photo[i]);
         let photo_pixels: usize = photos.iter().map(Area::pixels).sum();
         let now = Instant::now();
@@ -426,7 +460,8 @@ impl TileDeltaEncoder {
         };
         for (i, rough) in self.rough.iter_mut().enumerate() {
             if changed[i] {
-                *rough = (photo[i] && jpeg != Coding::GoodJpeg).then_some(now);
+                let good = !photo[i] || is_photo(i) && jpeg == Coding::GoodJpeg;
+                *rough = (!good).then_some(now);
             }
         }
 
@@ -513,7 +548,7 @@ impl TileDeltaEncoder {
     }
 
     /// Sends photos again in good quality that have stopped moving, but not more than `tiles` tiles.
-    /// Text that was scrolled to where a photo was is sent as it is.
+    /// What is not clearly a photo, such as text that was scrolled to where one was, is sent as it is.
     pub fn refine(
         &mut self,
         tiles: usize,
@@ -532,7 +567,7 @@ impl TileDeltaEncoder {
         }
         let (grid, shown) = (self.grid, self.shown());
         let photo: Vec<bool> = (0..chosen.len())
-            .map(|i| chosen[i] && shown.is_photo(grid.tile(i)))
+            .map(|i| chosen[i] && shown.content(grid.tile(i)) == Content::Photo)
             .collect();
         let text = grid.join(|i| chosen[i] && !photo[i]).into_iter();
         let mut areas: Vec<_> = text.map(|area| (area, Coding::Png)).collect();
@@ -776,6 +811,17 @@ mod tests {
         }
     }
 
+    /// Colors with a grain, as in most videos.
+    fn video(width: u32, height: u32, seed: u32) -> impl Iterator<Item = ((u32, u32), [u8; 3])> {
+        let mut seed = seed;
+        let pixels = (0..height).flat_map(move |y| (0..width).map(move |x| (x, y)));
+        pixels.map(move |(x, y)| {
+            seed = (u64::from(seed) * 48271 % 2_147_483_647) as u32;
+            let light = 90 + ((x / 5 + y / 7) % 100 + seed / 8 % 13 + seed / 512 % 13) as u8;
+            ((x, y), [light, light - 40, light / 2])
+        })
+    }
+
     fn refine_all(encoder: &mut TileDeltaEncoder, viewer: &mut Viewer) -> usize {
         let mut packets = 0;
         while let Some(at) = encoder.refine_at() {
@@ -805,6 +851,67 @@ mod tests {
         let last = desktop(1280, 720, 1280, 14);
         assert!(encoder.encode(&last).unwrap().is_none());
         assert_eq!(encoder.refine_at(), None);
+    }
+
+    #[test]
+    fn text_and_videos_are_told_apart() {
+        let text = desktop(1280, 720, 1280, 5);
+        let pixels = Pixels {
+            data: &text.data,
+            stride: text.stride as usize,
+        };
+        let grid = Grid {
+            width: text.width,
+            height: text.height,
+        };
+        for i in 0..grid.tiles() {
+            assert_ne!(pixels.content(grid.tile(i)), Content::Photo);
+        }
+
+        let tile = Area {
+            x: 0,
+            y: 0,
+            width: TILE_SIZE,
+            height: TILE_SIZE,
+        };
+        let covered = |columns: u32| {
+            let mut data = [44, 36, 32, 0].repeat((TILE_SIZE * TILE_SIZE) as usize);
+            for ((x, y), color) in video(columns, TILE_SIZE, 7) {
+                data[((y * TILE_SIZE + x) * 4) as usize..][..3].copy_from_slice(&color);
+            }
+            let stride = TILE_SIZE as usize * 4;
+            Pixels {
+                data: &data,
+                stride,
+            }
+            .content(tile)
+        };
+        assert_eq!(covered(0), Content::Text);
+        assert_eq!(covered(16), Content::Unclear);
+        assert_eq!(covered(64), Content::Photo);
+    }
+
+    #[test]
+    fn the_edges_of_a_video_are_small_as_well() {
+        let mut encoder = TileDeltaEncoder::new(60, 1920);
+        let mut viewer = Viewer::default();
+        let mut frame = desktop(1280, 720, 1280, 0);
+        for i in (0..frame.data.len()).step_by(4) {
+            frame.data[i..i + 3].copy_from_slice(&[44, 36, 32]);
+        }
+        viewer.show(&encoder.encode(&frame).unwrap().unwrap());
+        for seed in 1..4 {
+            for ((x, y), color) in video(640, 360, seed) {
+                let at = ((y + 150) * frame.stride + (x + 240) * 4) as usize;
+                frame.data[at..at + 3].copy_from_slice(&color);
+            }
+            viewer.show(&encoder.encode(&frame).unwrap().expect("it moves"));
+            assert!(viewer.codecs.iter().all(|c| *c == TILE_CODEC_JPEG));
+        }
+        // Afterwards they are exact.
+        refine_all(&mut encoder, &mut viewer);
+        assert!(viewer.codecs.contains(&TILE_CODEC_PNG));
+        assert_eq!(viewer.error(&frame, 0, 256).0, 0);
     }
 
     #[test]
@@ -902,7 +1009,7 @@ mod tests {
             let new_rows = by.unsigned_abs() as usize + 2 * TILE_SIZE as usize;
             let most = first.packet.len() * new_rows / 720 + 3000;
             assert!(packet.packet.len() < most, "{by}: {}", packet.packet.len());
-            assert_eq!(viewer.error(&frame, 0, 640).0, 0, "{by}");
+            assert_eq!(viewer.error(&frame, 0, 576).0, 0, "{by}");
         }
         assert!(
             viewer
