@@ -5,6 +5,7 @@ pub mod activity;
 pub mod displays;
 pub mod encoder;
 pub mod headless;
+pub mod keep_awake;
 
 #[cfg(target_os = "linux")]
 pub mod linux;

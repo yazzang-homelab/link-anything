@@ -39,6 +39,9 @@ enum Commands {
     Gui {
         #[arg(long)]
         start_host: bool,
+        /// Start with the window minimized
+        #[arg(long)]
+        minimized: bool,
         #[arg(long)]
         bind: Option<String>,
         #[arg(long)]
@@ -207,6 +210,7 @@ fn main() -> Result<()> {
     match cmd {
         Commands::Gui {
             start_host,
+            minimized,
             bind,
             tls,
             relay,
@@ -220,6 +224,7 @@ fn main() -> Result<()> {
             {
                 gui::run_gui(gui::GuiLaunchOptions {
                     start_host,
+                    minimized,
                     bind,
                     tls,
                     relay,
@@ -234,6 +239,7 @@ fn main() -> Result<()> {
             {
                 let _ = (
                     start_host,
+                    minimized,
                     bind,
                     tls,
                     relay,

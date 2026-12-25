@@ -1,4 +1,6 @@
 pub mod auth;
+#[cfg(feature = "gui")]
+pub mod autostart;
 pub mod client_cli;
 pub mod config;
 pub mod discovery;
@@ -11,6 +13,7 @@ pub mod known_hosts;
 pub mod local_admin;
 pub mod rtc;
 pub mod server;
+pub mod stay_awake;
 pub mod tls;
 pub mod video;
 pub mod video_backlog;

@@ -59,7 +59,11 @@ webrtc.workspace = true
 winit = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+] }
 
 [dev-dependencies]
 http-body-util.workspace = true

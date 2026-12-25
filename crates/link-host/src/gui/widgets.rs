@@ -604,11 +604,17 @@ pub fn pill_badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
         });
 }
 
+/// Shows that something is going on. While `active` it also keeps the window up to date: often in the
+/// window that is being used, now and then in others, which may stay open for days.
 pub fn pulsing_dot(ui: &mut Ui, color: Color32, active: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+    let in_use = ui.input(|i| i.focused);
+    if active && !in_use {
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
     if ui.is_rect_visible(rect) {
         let c = rect.center();
-        if active {
+        if active && in_use {
             let t = ui.input(|i| i.time) as f32;
             let pulse = (t * 2.6).sin() * 0.5 + 0.5;
             let ring_r = 3.5 + pulse * 3.0;

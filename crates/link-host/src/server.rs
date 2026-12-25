@@ -25,6 +25,7 @@ use crate::discovery::discover_lan_hosts;
 use crate::files::{self, err, ApiErr};
 use crate::host_priority;
 use crate::rtc::{self, RemoteHub};
+use crate::stay_awake::{self, count_transfer, Transfers};
 use crate::video;
 
 #[derive(RustEmbed)]
@@ -36,17 +37,21 @@ pub struct AppState {
     pub store: Arc<HostStore>,
     pub auth: Arc<AuthManager>,
     pub remote: Arc<RemoteHub>,
+    transfers: Transfers,
 }
 
 impl AppState {
     pub fn new(store: Arc<HostStore>) -> Self {
         let auth = Arc::new(AuthManager::new(Arc::clone(&store)));
         let remote = Arc::new(RemoteHub::new(Arc::clone(&store)));
+        let transfers = Transfers::default();
         host_priority::watch(&remote);
+        stay_awake::watch(&remote, transfers.clone());
         Self {
             store,
             auth,
             remote,
+            transfers,
         }
     }
 
@@ -56,6 +61,7 @@ impl AppState {
             store,
             auth,
             remote,
+            transfers: Transfers::default(),
         }
     }
 
@@ -79,11 +85,15 @@ impl AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let transfer = from_fn_with_state(state.transfers.clone(), count_transfer);
+
     // Changes files or copies the clipboard: not for view-only devices.
     let controller_only = Router::new()
         .route(
             "/api/files/upload",
-            post(files::upload_files).layer(axum::extract::DefaultBodyLimit::disable()),
+            post(files::upload_files)
+                .layer(axum::extract::DefaultBodyLimit::disable())
+                .layer(transfer.clone()),
         )
         .route("/api/files/mkdir", post(files::mkdir))
         .route("/api/files/rename", post(files::rename_item))
@@ -124,11 +134,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/host", get(get_host_info))
         .route("/api/files/roots", get(files::get_roots))
         .route("/api/files/list", get(files::list_dir))
-        .route("/api/files/download", get(files::download_file))
+        .route(
+            "/api/files/download",
+            get(files::download_file).layer(transfer.clone()),
+        )
         .route("/api/files/thumbnail", get(files::thumbnail))
         .route("/api/files/favorites", get(files::get_favorites))
         .route("/api/video/library", get(video::library))
-        .route("/api/video/stream", get(video::stream_video))
+        .route(
+            "/api/video/stream",
+            get(video::stream_video).layer(transfer),
+        )
         .route("/api/video/subtitles", get(video::get_subtitles))
         .route("/api/video/subtitle", get(video::serve_subtitle_vtt))
         .route(

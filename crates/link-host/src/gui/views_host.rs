@@ -484,6 +484,19 @@ impl LinkAnythingApp {
             if changed {
                 self.save_host_settings();
             }
+
+            ui.add_space(6.0);
+            let start_at_login = toggle_setting_row(
+                ui,
+                pal,
+                Icon::Power,
+                "로그인할 때 자동으로 시작",
+                "이 컴퓨터에 로그인하면 최소화된 창으로 열려 바로 접속을 받음",
+                &mut self.starts_at_login,
+            );
+            if start_at_login.changed() {
+                self.save_start_at_login();
+            }
         });
 
         ui.add_space(14.0);

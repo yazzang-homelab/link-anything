@@ -33,9 +33,10 @@ use qrcode::{Color as QrColor, QrCode};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::formatted_code;
+use crate::autostart;
 use crate::config::HostStore;
 use crate::discovery::MdnsAdvertiser;
-use crate::local_admin::LocalAdminFile;
+use crate::local_admin::{LocalAdminClient, LocalAdminFile};
 use crate::rtc::run_relay_bridge;
 use crate::server::{build_router, collect_host_urls, is_tailscale_ipv4, pairing_url, AppState};
 use crate::tls::load_or_create_tls_config;
@@ -61,6 +62,7 @@ use self::widgets::{
 #[derive(Debug, Clone, Default)]
 pub struct GuiLaunchOptions {
     pub start_host: bool,
+    pub minimized: bool,
     pub bind: Option<String>,
     pub tls: bool,
     pub relay: Option<String>,
@@ -348,6 +350,7 @@ pub(crate) struct LinkAnythingApp {
     pub(crate) auto_approve_input: bool,
     pub(crate) tls_input: bool,
     pub(crate) permissions: HostPermissions,
+    pub(crate) starts_at_login: bool,
     pub(crate) new_share_path: String,
     pub(crate) qr_texture: Option<egui::TextureHandle>,
     pub(crate) qr_url: String,
@@ -446,6 +449,7 @@ impl LinkAnythingApp {
             auto_approve_input,
             tls_input,
             permissions,
+            starts_at_login: autostart::refresh(),
             new_share_path: String::new(),
             qr_texture: None,
             qr_url: String::new(),
@@ -494,6 +498,10 @@ impl LinkAnythingApp {
         app.commander.left.roots = local_roots();
         app.trigger_load_local_dir(None);
 
+        if opts.minimized {
+            app.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         if opts.start_host {
             app.start_host();
         }
@@ -535,6 +543,7 @@ impl LinkAnythingApp {
             auto_approve_input: false,
             tls_input: false,
             permissions: cfg.permissions,
+            starts_at_login: false,
             new_share_path: String::new(),
             qr_texture: None,
             qr_url: String::new(),
@@ -619,6 +628,36 @@ impl LinkAnythingApp {
         }
     }
 
+    pub(crate) fn save_start_at_login(&mut self) {
+        let wanted = self.starts_at_login;
+        match autostart::set_enabled(wanted) {
+            Ok(()) if wanted => self.push_toast(
+                ToastKind::Success,
+                "이제 로그인하면 최소화된 창으로 시작해 바로 접속을 받습니다.",
+            ),
+            Ok(()) => self.push_toast(ToastKind::Info, "로그인할 때 자동으로 시작하지 않습니다."),
+            Err(e) => {
+                self.starts_at_login = !wanted;
+                self.push_toast(ToastKind::Error, format!("자동 시작 설정 실패: {e:#}"));
+            }
+        }
+    }
+
+    fn why_not_listening(&self, addr: SocketAddr, error: &std::io::Error) -> String {
+        let running_already = error.kind() == std::io::ErrorKind::AddrInUse
+            && self
+                .rt
+                .block_on(LocalAdminClient::connect(&self.store.config_dir))
+                .is_some();
+        if running_already {
+            "이 컴퓨터에서 Link Anything이 이미 접속을 받고 있습니다. 다른 창이나 백그라운드 \
+             서비스에서 먼저 중지하세요."
+                .into()
+        } else {
+            format!("포트 바인딩 실패 ({addr}): {error}")
+        }
+    }
+
     pub(crate) fn start_host(&mut self) {
         if self.running_host.is_some() {
             return;
@@ -630,6 +669,16 @@ impl LinkAnythingApp {
             Ok(a) => a,
             Err(e) => {
                 self.host_error = Some(format!("잘못된 바인드 주소: {e}"));
+                return;
+            }
+        };
+
+        let listener =
+            std::net::TcpListener::bind(addr).and_then(|l| l.set_nonblocking(true).map(|()| l));
+        let listener = match listener {
+            Ok(l) => l,
+            Err(e) => {
+                self.host_error = Some(self.why_not_listening(addr, &e));
                 return;
             }
         };
@@ -656,7 +705,7 @@ impl LinkAnythingApp {
             tls_handle = Some(handle.clone());
             self.rt.spawn(async move {
                 let acceptor = crate::tls::build_tls_acceptor(tls_cfg);
-                if let Err(e) = axum_server::bind(addr)
+                if let Err(e) = axum_server::from_tcp(listener)
                     .acceptor(acceptor)
                     .handle(handle)
                     .serve(router.into_make_service_with_connect_info::<SocketAddr>())
@@ -666,13 +715,14 @@ impl LinkAnythingApp {
                 }
             });
         } else {
-            let bind_res = self
-                .rt
-                .block_on(async { tokio::net::TcpListener::bind(addr).await });
-            let listener = match bind_res {
+            let registered = {
+                let _runtime = self.rt.enter();
+                tokio::net::TcpListener::from_std(listener)
+            };
+            let listener = match registered {
                 Ok(l) => l,
                 Err(e) => {
-                    self.host_error = Some(format!("포트 바인딩 실패 ({addr}): {e}"));
+                    self.host_error = Some(self.why_not_listening(addr, &e));
                     return;
                 }
             };
@@ -2163,6 +2213,39 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_port_in_use_is_reported_with_and_without_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().to_path_buf();
+        let mut app = LinkAnythingApp::new_for_test(egui::Context::default(), config_dir.clone());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        app.bind_input = addr.to_string();
+        let mut start = |tls| {
+            app.tls_input = tls;
+            app.start_host();
+            assert!(app.running_host.is_none());
+            app.host_error.take().unwrap()
+        };
+        for tls in [false, true] {
+            assert!(start(tls).contains(&addr.to_string()));
+        }
+
+        // Now it is this app that has the port, in another window.
+        let store = HostStore::load_or_init(Some(config_dir)).unwrap();
+        store.config.write().unwrap().capture_backend = "headless".into();
+        let _inside = rt.enter();
+        let state = AppState::new(store);
+        let _file = LocalAdminFile::publish(&state, addr, false);
+        let router = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+        rt.spawn(async move { axum::serve(listener, router).await });
+        drop(_inside);
+        assert!(start(false).contains("이미 접속을 받고 있습니다"));
+    }
 
     fn key_ev(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key {
