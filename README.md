@@ -229,3 +229,5 @@ Install [Tailscale](https://tailscale.com) on both devices; Link Anything finds 
 ### License
 
 Dual-licensed under either **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)) at your option.
+
+The programs contain a JPEG encoder that is based in part on the work of the Independent JPEG Group.

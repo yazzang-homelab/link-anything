@@ -229,3 +229,5 @@ systemctl --user enable --now link-anything
 ### 라이선스
 
 **MIT** ([LICENSE-MIT](LICENSE-MIT)) 또는 **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)) 듀얼 라이선스입니다.
+
+프로그램에 들어 있는 JPEG 인코더는 일부가 Independent JPEG Group의 작업을 바탕으로 합니다(based in part on the work of the Independent JPEG Group).

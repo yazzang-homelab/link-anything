@@ -229,3 +229,5 @@ systemctl --user enable --now link-anything
 ### 开源协议
 
 采用 **MIT**（[LICENSE-MIT](LICENSE-MIT)）或 **Apache-2.0**（[LICENSE-APACHE](LICENSE-APACHE)）双重开源协议，任选其一。
+
+程序中的 JPEG 编码器部分基于 Independent JPEG Group 的成果（based in part on the work of the Independent JPEG Group）。

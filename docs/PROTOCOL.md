@@ -16,6 +16,7 @@ Everything else needs the token, as `Authorization: Bearer <token>` or `?token=<
 - A pairing code works once. Repeated wrong codes give `429`.
 - Tokens end 30 days after their last use.
 - `GET /api/host` tells the device what it may do: `permissions` and `view_only`.
+- A host that encrypts answers plain HTTP on the same port with `307` and its `https://` address.
 - Two URL fragments sign a viewer in: `#pair=<10 digits>` starts pairing with that code (the QR code contains such an address) and `#token=<token>` uses an existing login. The web app removes either from the address bar.
 
 ## Remote Desktop
@@ -23,7 +24,7 @@ Everything else needs the token, as `Authorization: Bearer <token>` or `?token=<
 ### Video
 
 1. **WebRTC H.264** — `POST /api/remote/webrtc/offer` with `{ "sdp", "viewer_id" }` → `{ "sdp" }`. The offer has a `recvonly` video transceiver and a `control` DataChannel. The host sends H.264 Constrained Baseline (`profile-level-id=42e01f;packetization-mode=1`).
-2. **WebSocket** — `GET /ws/remote`. The viewer starts with a `hello` message that says which formats it can show; `switch_transport` changes the format later (`auto`, `web-rtc`, `ws-h264`, `ws-tile`, `ws-mjpeg`).
+2. **WebSocket** — `GET /ws/remote`. The viewer starts with a `hello` message that says which formats it can show (`supports_h264`, `supports_tile`, `supports_tile_moves`); `switch_transport` changes the format later (`auto`, `web-rtc`, `ws-h264`, `ws-tile`, `ws-mjpeg`). With `auto`, the host may change between H.264 and tiles at any time. Either starts with a complete picture.
 
 Binary frames from the host on `/ws/remote` (numbers are big-endian):
 
@@ -32,9 +33,13 @@ Binary frames from the host on `/ws/remote` (numbers are big-endian):
 | `0x01` | JPEG picture | `width: u16, height: u16, timestamp_ms: u64`, JPEG |
 | `0x02` | Sound, PCM16 | `sample_rate: u32, channels: u8`, samples (little-endian) |
 | `0x03` | H.264 access unit | `flags: u8` (1 keyframe, 2 hardware encoder), `seq: u32, width: u16, height: u16, timestamp_ms: u64`, Annex B |
-| `0x04` | Changed tiles | `flags: u8` (1 full picture), `seq: u32, base_seq: u32, width: u16, height: u16, timestamp_ms: u64, tile_count: u16`, then per tile `x: u16, y: u16, width: u16, height: u16, codec: u8` (0 RGBA, 1 PNG, 2 JPEG), `length: u32`, data |
+| `0x04` | Changed tiles | `flags: u8` (1 full picture), `seq: u32, base_seq: u32, width: u16, height: u16, timestamp_ms: u64, tile_count: u16`, then per tile `x: u16, y: u16, width: u16, height: u16, codec: u8` (0 RGBA, 1 PNG, 2 JPEG, 3 move), `length: u32`, data |
 
-Tiles apply to the picture with the number `base_seq`. A viewer that does not have it sends `request_keyframe`.
+- H.264 is BT.709 in limited range, and the stream says so.
+- Tiles apply to the picture with the number `base_seq`, one after the other. A viewer that does not have that picture sends `request_keyframe`.
+- A tile may have any size, up to the whole picture.
+- `move` is not a picture. Its data, `x: u16, y: u16`, is the corner in the current picture from where the tile is copied. Only viewers that sent `supports_tile_moves` get it.
+- If `seq` and `base_seq` are equal, the tiles only improve photos that are on the screen already. Such a packet may be left out.
 
 ### Control messages
 
@@ -46,6 +51,7 @@ JSON text frames on `/ws/remote` and on the DataChannel, tagged by `"type"`.
 | Host | `display_selected`, `displays_updated`, `session_state`, `viewers_updated`, `stats`, `clipboard_data`, `capture_state`, `session_ended`, `pong` |
 
 - `capture_state` says why there is no fresh picture. `state` is `live`, `locked`, `awaiting_permission`, `denied` or `unavailable`; `detail` is an optional explanation. The host sends it after `hello` and whenever it changes.
+- `displays_updated` comes whenever a monitor, its resolution or its position changes.
 - `session_ended` comes right before the host closes a connection on purpose. `reason` is `kicked`, `revoked` or `remote_disabled`. The viewer must not reconnect on its own.
 - `session_state` carries the viewer's `role` (`controller` or `view_only`) and the `policy` for input from several viewers: `shared`, `single_lock` or `host_priority`. Under `host_priority`, viewers wait while someone uses the host computer itself. `POST /api/remote/sessions/policy` answers `409` where the host cannot notice that.
 
@@ -67,6 +73,13 @@ JSON text frames on `/ws/remote` and on the DataChannel, tagged by `"type"`.
 
 - Host → viewer: 14-byte ACK frames `[0x06, status: u8, seq: u32 BE, client_ts_ms: u32 BE, host_exec_us: u32 BE]` (status 0 injected, 1 denied, 2 failed) and JSON text frames (`clipboard_data`, session updates).
 - Clipboard sync requires the host's `allow_clipboard` permission and the input lock; denied requests are ACKed with status `denied`. Viewers publish their clipboard with `clipboard_set` immediately before forwarding a paste chord, and request `clipboard_readback` immediately after forwarding a copy/cut chord. JSON `clipboard_set`/`clipboard_get` on the DataChannel or `/ws/remote` are queued on the same ordered executor.
+
+### The web app inside the phone apps
+
+The apps show the web app of the host. They rely on two things in it:
+
+- The title of the page is `<name of the PC> – Link Anything` as soon as the device is signed in.
+- `window.linkAnythingBack()` does what the Back button should do, and returns `closed` if it closed something, `leave` if there was nothing to close, or `ask` if leaving would also end a connection.
 
 ## Files & Video
 
