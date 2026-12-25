@@ -4,299 +4,298 @@ import {
   fetchHostInfo,
   getSavedToken,
   HostInfo,
-  pairWithCode,
-  pollApproval,
+  probeHost,
+  setLoginRejectedHandler,
   setSavedToken,
 } from './api';
-import { detectLang, Lang, setLang, t } from './i18n';
-import { icon } from './icons';
-import { showToast } from './toast';
+import { Gate } from './gate';
+import { applyDocumentLang, detectLang, Lang, setLang, t, Translations } from './i18n';
+import { icon, IconName } from './icons';
+import { openConfirmDialog } from './modal';
+import { initTheme, isDarkTheme, toggleTheme } from './theme';
 import { mountDevicesView } from './views/devices';
 import { mountFilesView } from './views/files';
 import { mountRemoteView } from './views/remote';
 import { mountSettingsView } from './views/settings';
 import { mountVideoView } from './views/video';
 
-type Tab = 'remote' | 'files' | 'video' | 'devices' | 'settings';
+export type Tab = 'remote' | 'files' | 'video' | 'devices' | 'settings';
+
+const TABS: Array<{ id: Tab; icon: IconName; label: keyof Translations }> = [
+  { id: 'remote', icon: 'monitor', label: 'tabRemote' },
+  { id: 'files', icon: 'folder', label: 'tabFiles' },
+  { id: 'video', icon: 'video', label: 'tabVideo' },
+  { id: 'devices', icon: 'users', label: 'tabDevices' },
+  { id: 'settings', icon: 'settings', label: 'tabSettings' },
+];
+
+/** Pauses between the attempts to reach a PC that does not answer. */
+const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
 
 let lang: Lang = detectLang();
 let activeTab: Tab = 'remote';
 let hostInfo: HostInfo | null = null;
-let cleanupCurrentView: (() => void) | null = null;
-
-function getEffectiveTheme(): 'dark' | 'light' {
-  const saved = localStorage.getItem('link_theme') || 'auto';
-  if (saved === 'dark' || saved === 'light') return saved;
-  return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-}
-
-function applyTheme(theme: string): void {
-  localStorage.setItem('link_theme', theme);
-  document.documentElement.setAttribute('data-theme', theme);
-}
-
-function toggleQuickTheme(): void {
-  const next = getEffectiveTheme() === 'dark' ? 'light' : 'dark';
-  applyTheme(next);
-}
-
-document.documentElement.setAttribute('data-theme', localStorage.getItem('link_theme') || 'auto');
-
-if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('./sw.js').catch(() => {});
-}
+let gate: Gate | null = null;
+let cleanupView: (() => void) | null = null;
+let loginRetry: number | null = null;
+let loginAttempt = 0;
+/** The code of the scanned link, in case the PC answers later and does not accept the login. */
+let pendingCode: string | null = null;
 
 const app = document.getElementById('app') as HTMLElement;
 
-async function bootstrap() {
-  // Support automatic token hydration if launched via CLI `--open` URL fragment `#token=...`
-  if (location.hash.startsWith('#token=')) {
-    const tk = decodeURIComponent(location.hash.slice('#token='.length));
-    if (tk) setSavedToken(tk);
+// --- Start and login -----------------------------------------------------------------------------
+
+/**
+ * Reads what a link brought along after `#`: a login from `--open`, or a code from the QR code. It is
+ * removed from the address, so that it is not used again or passed on by accident.
+ */
+function takeLink(): { token: string | null; code: string | null } {
+  const value = (name: string) => {
+    const match = new RegExp(`[#&]${name}=([^&]*)`).exec(location.hash);
+    return match ? decodeURIComponent(match[1]) : null;
+  };
+  const token = value('token');
+  const code = value('pair');
+  if (token !== null || code !== null) {
     history.replaceState(null, '', location.pathname + location.search);
   }
-
-  if (getSavedToken()) {
-    try {
-      hostInfo = await fetchHostInfo();
-      renderShell();
-      return;
-    } catch {
-      setSavedToken(null);
-    }
-  }
-  renderAuthGate();
+  return { token, code };
 }
 
-function formatPairingInput(raw: string): string {
-  const digits = raw.replace(/\D/g, '').slice(0, 10);
-  if (digits.length > 5) {
-    return `${digits.slice(0, 5)}-${digits.slice(5)}`;
-  }
-  return digits;
+async function start(): Promise<void> {
+  const link = takeLink();
+  if (link.token) setSavedToken(link.token);
+  if (getSavedToken()) await logIn(link.code);
+  else showGate().begin(link.code);
 }
 
-function renderAuthGate(errorMsg = '') {
-  if (cleanupCurrentView) {
-    cleanupCurrentView();
-    cleanupCurrentView = null;
-  }
-  const tr = t(lang);
-  const savedName = localStorage.getItem('link_device_name') || navigator.platform || 'Browser Viewer';
-  const isDark = getEffectiveTheme() === 'dark';
-
-  app.innerHTML = `
-    <header class="topbar">
-      <div class="brand">
-        <img src="./icon.svg" alt="">
-        <span>${escapeHtml(tr.appName)}</span>
-        <span class="badge violet">${escapeHtml(tr.studioBadge)}</span>
-      </div>
-      <div class="topbar-actions">
-        <button type="button" class="btn sm icon-btn ghost" id="gate-theme" title="${escapeHtml(tr.theme)}" aria-label="${escapeHtml(tr.theme)}">
-          ${icon(isDark ? 'sun' : 'moon', 16)}
-        </button>
-        <select id="gate-lang" style="width:auto;padding:5px 10px;font-size:12px" aria-label="${escapeHtml(tr.language)}">
-          <option value="ko" ${lang === 'ko' ? 'selected' : ''}>한국어</option>
-          <option value="en" ${lang === 'en' ? 'selected' : ''}>English</option>
-          <option value="zh" ${lang === 'zh' ? 'selected' : ''}>简体中文</option>
-        </select>
-      </div>
-    </header>
-    <main class="auth-backdrop">
-      <svg class="auth-bg-net" viewBox="0 0 1440 820" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
-        <path class="net-ln" stroke="#f8b47e" d="M-60 220 C 320 150, 740 290, 1500 180"/>
-        <path class="net-ln" stroke="#60a5fa" d="M-60 360 C 380 280, 780 430, 1500 320"/>
-        <path class="net-ln" stroke="#cbd5e1" d="M-60 510 C 340 440, 820 570, 1500 470"/>
-        <path class="net-ln" stroke="#2dd4bf" d="M-60 660 C 400 590, 840 710, 1500 610"/>
-      </svg>
-      <div class="auth-wrap">
-        <div class="auth-hero">
-          <div class="auth-logo-glow">
-            <img src="./icon.svg" alt="">
-          </div>
-          <h1 style="margin:0;font-size:26px;letter-spacing:-0.02em">${escapeHtml(tr.pairTitle)}</h1>
-          <p class="auth-tagline-bar">${escapeHtml(tr.tagline)}</p>
-          <div class="auth-trust-strip">
-            <span class="trust-pill">${icon('shield', 12)} ${escapeHtml(tr.trustEd25519)}</span>
-            <span class="trust-pill cyan">${icon('sliders', 12)} ${escapeHtml(tr.trustControlIsland)}</span>
-            <span class="trust-pill">${icon('monitor', 12)} ${escapeHtml(tr.trustHwCodec)}</span>
-            <span class="trust-pill">${icon('globe', 12)} ${escapeHtml(tr.trustZeroCloud)}</span>
-          </div>
-        </div>
-        <div class="auth-card">
-          <p style="margin:0 0 16px;color:var(--muted);font-size:13px;text-align:center">${escapeHtml(tr.pairSubtitle)}</p>
-          ${errorMsg ? `<div class="badge err" style="width:100%;justify-content:center;padding:8px 12px;margin-bottom:14px">${icon('alert', 14)} ${escapeHtml(errorMsg)}</div>` : ''}
-          <form id="pair-form">
-            <div class="field">
-              <label for="pair-code">${icon('key', 13)} ${escapeHtml(tr.pairingCode)}</label>
-              <input type="text" class="otp-code-input" id="pair-code" inputmode="numeric" autocomplete="one-time-code" maxlength="11" placeholder="${escapeHtml(tr.pairingPlaceholder)}" required>
-            </div>
-            <div class="field">
-              <label for="pair-name">${icon('monitor', 13)} ${escapeHtml(tr.deviceName)}</label>
-              <input type="text" id="pair-name" value="${escapeHtml(savedName)}" placeholder="${escapeHtml(tr.deviceNamePlaceholder)}" required>
-            </div>
-            <button type="submit" class="btn cta" style="width:100%">
-              ${icon('shield', 16)} ${escapeHtml(tr.connectBtn)}
-            </button>
-          </form>
-          <div id="pair-wait"></div>
-        </div>
-      </div>
-    </main>
-  `;
-
-  (document.getElementById('gate-theme') as HTMLButtonElement).onclick = () => {
-    toggleQuickTheme();
-    renderAuthGate(errorMsg);
-  };
-
-  (document.getElementById('gate-lang') as HTMLSelectElement).onchange = (e) => {
-    lang = (e.target as HTMLSelectElement).value as Lang;
-    setLang(lang);
-    renderAuthGate(errorMsg);
-  };
-
-  const codeInput = document.getElementById('pair-code') as HTMLInputElement;
-  codeInput.addEventListener('input', () => {
-    const formatted = formatPairingInput(codeInput.value);
-    if (codeInput.value !== formatted) {
-      codeInput.value = formatted;
-    }
+function showGate(): Gate {
+  stopLoginRetry();
+  closeShell();
+  gate ??= new Gate(app, lang, {
+    onLang: useLang,
+    onPaired: () => void logIn(null),
+    onRetry: retryLogIn,
   });
-
-  const form = document.getElementById('pair-form') as HTMLFormElement;
-  const waitEl = document.getElementById('pair-wait') as HTMLElement;
-  form.onsubmit = async (e) => {
-    e.preventDefault();
-    const code = codeInput.value;
-    const name = (document.getElementById('pair-name') as HTMLInputElement).value.trim() || 'Viewer';
-    localStorage.setItem('link_device_name', name);
-
-    try {
-      const res = await pairWithCode(code, name);
-      if (res.status === 'approved' && res.token) {
-        setSavedToken(res.token);
-        hostInfo = res.host || (await fetchHostInfo());
-        showToast(`${tr.connectedTo}: ${hostInfo.name}`, 'success');
-        renderShell();
-      } else if (res.status === 'pending' && res.request_id) {
-        waitEl.innerHTML = `<div class="waiting-pill"><span class="waiting-spinner"></span><span>${escapeHtml(tr.waitingApproval)}</span></div>`;
-        pollLoop(res.request_id);
-      }
-    } catch (err) {
-      renderAuthGate(err instanceof Error ? err.message : String(err));
-    }
-  };
+  return gate;
 }
 
-async function pollLoop(requestId: string) {
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 1500));
-    try {
-      const st = await pollApproval(requestId);
-      if (st.status === 'approved' && st.token) {
-        setSavedToken(st.token);
-        hostInfo = st.host || (await fetchHostInfo());
-        showToast(`${t(lang).connectedTo}: ${hostInfo.name}`, 'success');
-        renderShell();
-        return;
-      }
-    } catch (err) {
-      renderAuthGate(err instanceof Error ? err.message : String(err));
-      return;
-    }
+/** Opens the app with the saved login. A PC that does not answer is tried again and again. */
+async function logIn(scannedCode: string | null): Promise<void> {
+  stopLoginRetry();
+  showGate().showConnecting();
+  const probe = await probeHost();
+  if (!gate) return;
+  if (probe.kind === 'unauthorized') {
+    gate.begin(scannedCode, (tr) => tr.noticeLoginExpired);
+  } else if (probe.kind === 'unreachable') {
+    const delay = RETRY_DELAYS_MS[Math.min(loginAttempt++, RETRY_DELAYS_MS.length - 1)];
+    gate.showOffline(performance.now() + delay);
+    pendingCode = scannedCode;
+    loginRetry = window.setTimeout(() => void logIn(scannedCode), delay);
+  } else {
+    loginAttempt = 0;
+    gate.dispose();
+    gate = null;
+    openShell(probe.host);
   }
 }
 
-function renderShell() {
+function stopLoginRetry(): void {
+  if (loginRetry !== null) window.clearTimeout(loginRetry);
+  loginRetry = null;
+}
+
+function retryLogIn(): void {
+  loginAttempt = 0;
+  void logIn(pendingCode);
+}
+
+/** The network or the page is back: do not wait for the next attempt. */
+function onWake(): void {
+  if (loginRetry !== null && document.visibilityState === 'visible') retryLogIn();
+}
+
+window.addEventListener('online', onWake);
+window.addEventListener('pageshow', onWake);
+document.addEventListener('visibilitychange', onWake);
+
+// The apps open the page again with a new code while it is still there.
+window.addEventListener('hashchange', () => {
+  const link = takeLink();
+  if (link.token) {
+    setSavedToken(link.token);
+    void logIn(null);
+  } else if (link.code && !getSavedToken()) {
+    showGate().begin(link.code);
+  }
+});
+
+function onLoginRejected(notice: (tr: Translations) => string): void {
+  if (hostInfo) showGate().begin(null, notice);
+}
+
+setLoginRejectedHandler(() => onLoginRejected((tr) => tr.noticeLoginExpired));
+
+function useLang(next: Lang): void {
+  lang = next;
+  setLang(next);
+  applyDocumentLang(next);
+}
+
+// --- App -----------------------------------------------------------------------------------------
+
+function closeShell(): void {
+  hostInfo = null;
+  cleanupView?.();
+  cleanupView = null;
+  app.classList.remove('remote-open');
+}
+
+function openShell(host: HostInfo): void {
+  hostInfo = host;
+  renderShell();
+}
+
+function renderShell(): void {
   if (!hostInfo) return;
   const tr = t(lang);
-  const isDark = getEffectiveTheme() === 'dark';
-
   app.innerHTML = `
     <header class="topbar">
       <div class="brand">
         <img src="./icon.svg" alt="">
         <div class="topbar-host-pill" title="${escapeHtml(hostInfo.name)}">
-          <span class="live-dot"></span>
+          <span class="live-dot" id="shell-dot"></span>
           <span>${escapeHtml(hostInfo.name)}</span>
         </div>
       </div>
-      <nav class="nav-tabs" role="tablist">
-        <button class="tab-btn ${activeTab === 'remote' ? 'active' : ''}" data-tab="remote">${icon('monitor', 15)}<span>${escapeHtml(tr.tabRemote)}</span></button>
-        <button class="tab-btn ${activeTab === 'files' ? 'active' : ''}" data-tab="files">${icon('folder', 15)}<span>${escapeHtml(tr.tabFiles)}</span></button>
-        <button class="tab-btn ${activeTab === 'video' ? 'active' : ''}" data-tab="video">${icon('video', 15)}<span>${escapeHtml(tr.tabVideo)}</span></button>
-        <button class="tab-btn ${activeTab === 'devices' ? 'active' : ''}" data-tab="devices">${icon('users', 15)}<span>${escapeHtml(tr.tabDevices)}</span></button>
-        <button class="tab-btn ${activeTab === 'settings' ? 'active' : ''}" data-tab="settings">${icon('settings', 15)}<span>${escapeHtml(tr.tabSettings)}</span></button>
+      <nav class="nav-tabs" aria-label="${escapeHtml(tr.mainMenu)}">
+        ${TABS.map(
+          (tab) =>
+            `<button type="button" class="tab-btn" data-tab="${tab.id}">${icon(tab.icon, 16)}<span>${escapeHtml(tr[tab.label])}</span></button>`,
+        ).join('')}
       </nav>
       <div class="topbar-actions">
-        <button type="button" class="btn sm icon-btn ghost" id="shell-theme" title="${escapeHtml(tr.theme)}" aria-label="${escapeHtml(tr.theme)}">
-          ${icon(isDark ? 'sun' : 'moon', 16)}
-        </button>
-        <button type="button" class="btn sm icon-btn danger" id="logout-btn" title="${escapeHtml(tr.disconnect)}" aria-label="${escapeHtml(tr.disconnect)}">
-          ${icon('power', 15)}
+        <button type="button" class="btn icon-btn ghost" id="shell-theme" title="${escapeHtml(tr.switchTheme)}" aria-label="${escapeHtml(tr.switchTheme)}"></button>
+        <button type="button" class="btn icon-btn ghost" id="logout-btn" title="${escapeHtml(tr.disconnect)}" aria-label="${escapeHtml(tr.disconnect)}">
+          ${icon('power', 17)}
         </button>
       </div>
     </header>
-    <main id="tab-root" class="main-content ${activeTab === 'remote' ? 'remote-full' : ''}"></main>
+    <main id="tab-root" class="main-content"></main>
+    <div id="shell-modal"></div>
   `;
 
   app.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-    btn.onclick = () => {
-      activeTab = btn.dataset.tab as Tab;
-      renderShell();
-    };
+    btn.onclick = () => selectTab(btn.dataset.tab as Tab);
   });
 
-  (document.getElementById('shell-theme') as HTMLButtonElement).onclick = () => {
-    toggleQuickTheme();
-    const themeBtn = document.getElementById('shell-theme');
-    if (themeBtn) {
-      themeBtn.innerHTML = icon(getEffectiveTheme() === 'dark' ? 'sun' : 'moon', 16);
-    }
+  const themeBtn = document.getElementById('shell-theme') as HTMLButtonElement;
+  const showThemeIcon = () => {
+    themeBtn.innerHTML = icon(isDarkTheme() ? 'sun' : 'moon', 17);
+  };
+  showThemeIcon();
+  themeBtn.onclick = () => {
+    toggleTheme();
+    showThemeIcon();
   };
 
-  (document.getElementById('logout-btn') as HTMLButtonElement).onclick = () => {
-    document.body.classList.remove('mobile-immersive');
-    setSavedToken(null);
-    hostInfo = null;
-    renderAuthGate();
-  };
-
-  if (cleanupCurrentView) {
-    cleanupCurrentView();
-    cleanupCurrentView = null;
-  }
-  document.body.classList.remove('mobile-immersive');
-
-  const root = document.getElementById('tab-root') as HTMLElement;
-  if (activeTab === 'remote') {
-    const h = mountRemoteView(root, hostInfo, lang, (nextTab) => {
-      activeTab = nextTab;
-      renderShell();
+  (document.getElementById('logout-btn') as HTMLButtonElement).onclick = async () => {
+    const sure = await openConfirmDialog(document.getElementById('shell-modal') as HTMLElement, {
+      title: tr.disconnectTitle,
+      message: tr.disconnectMessage,
+      confirmLabel: tr.disconnect,
+      cancelLabel: tr.cancel,
+      danger: true,
     });
-    cleanupCurrentView = h.dispose;
-  } else if (activeTab === 'files') {
-    cleanupCurrentView = mountFilesView(root, hostInfo, lang);
-  } else if (activeTab === 'video') {
-    cleanupCurrentView = mountVideoView(root, hostInfo, lang);
-  } else if (activeTab === 'devices') {
-    cleanupCurrentView = mountDevicesView(root, hostInfo, lang);
-  } else if (activeTab === 'settings') {
-    cleanupCurrentView = mountSettingsView(
-      root,
-      hostInfo,
-      lang,
-      (newLang) => {
-        lang = newLang;
-        renderShell();
-      },
-      (updated) => {
-        hostInfo = updated;
-      },
-    );
+    if (!sure) return;
+    setSavedToken(null);
+    showGate().begin(null);
+  };
+
+  mountTab();
+}
+
+function selectTab(tab: Tab): void {
+  if (tab === activeTab) return;
+  activeTab = tab;
+  mountTab();
+  void refreshHost();
+}
+
+/** What this device may do can have changed on the PC since the page was opened. */
+async function refreshHost(): Promise<void> {
+  const tab = activeTab;
+  const before = hostInfo;
+  const now = await fetchHostInfo().catch(() => null);
+  if (!now || !before || hostInfo !== before) return;
+  hostInfo = now;
+  const changed =
+    JSON.stringify(now.permissions) !== JSON.stringify(before.permissions) ||
+    Boolean(now.view_only) !== Boolean(before.view_only);
+  if (changed && tab === activeTab) mountTab();
+}
+
+function mountTab(): void {
+  if (!hostInfo) return;
+  cleanupView?.();
+  cleanupView = null;
+  app.classList.toggle('remote-open', activeTab === 'remote');
+  app.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+    const active = btn.dataset.tab === activeTab;
+    btn.classList.toggle('active', active);
+    if (active) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
+  });
+
+  const old = document.getElementById('tab-root') as HTMLElement;
+  // A fresh element, so that nothing of the last view stays behind.
+  const root = old.cloneNode(false) as HTMLElement;
+  old.replaceWith(root);
+  root.classList.toggle('remote-full', activeTab === 'remote');
+  const dot = document.getElementById('shell-dot') as HTMLElement;
+  dot.classList.remove('is-off');
+
+  switch (activeTab) {
+    case 'remote':
+      cleanupView = mountRemoteView(root, hostInfo, lang, {
+        onSwitchTab: selectTab,
+        onLink: (live) => dot.classList.toggle('is-off', !live),
+        onRefresh: () => void refreshHost(),
+        onLoginRejected: (revoked) =>
+          onLoginRejected((tr) => (revoked ? tr.noticeRevoked : tr.noticeLoginExpired)),
+      });
+      break;
+    case 'files':
+      cleanupView = mountFilesView(root, hostInfo, lang);
+      break;
+    case 'video':
+      cleanupView = mountVideoView(root, hostInfo, lang);
+      break;
+    case 'devices':
+      cleanupView = mountDevicesView(root, hostInfo, lang);
+      break;
+    case 'settings':
+      cleanupView = mountSettingsView(
+        root,
+        hostInfo,
+        lang,
+        (newLang) => {
+          useLang(newLang);
+          renderShell();
+        },
+        (updated) => {
+          hostInfo = updated;
+        },
+      );
+      break;
   }
 }
 
-bootstrap();
+initTheme();
+applyDocumentLang(lang);
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
+void start();

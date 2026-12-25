@@ -5,238 +5,242 @@ import {
   formatBytes,
   formatDuration,
   HostInfo,
+  ResumeState,
   VideoItem,
 } from '../api';
-import { Lang, t } from '../i18n';
+import { describeError } from '../errors';
+import { fill, Lang, t, Translations } from '../i18n';
 import { icon } from '../icons';
+
+const SAVE_POSITION_MS = 5000;
+const SKIP_SEC = 10;
+const SPEEDS = [0.75, 1, 1.25, 1.5, 2];
+
+/** Where to go on, unless the video has only just begun or is over. */
+function resumePosition(resume: ResumeState | undefined): number | null {
+  if (!resume || resume.position_sec <= 5) return null;
+  if (resume.duration_sec && resume.position_sec > resume.duration_sec - 10) return null;
+  return resume.position_sec;
+}
+
+function cardHtml(tr: Translations, item: VideoItem, index: number): string {
+  const position = resumePosition(item.resume);
+  const total = item.resume?.duration_sec;
+  return `
+    <button type="button" class="card video-card" data-video="${index}" aria-label="${escapeHtml(fill(tr.videoPlay, { name: item.name }))}">
+      <span class="video-poster">
+        <span class="video-poster-pills">
+          <span class="badge">${escapeHtml(item.extension.toUpperCase())}</span>
+          ${item.subtitles.length > 0 ? `<span class="badge">${escapeHtml(tr.videoSubtitles)} ${item.subtitles.length}</span>` : ''}
+        </span>
+        <span class="video-play-badge">${icon('play', 20)}</span>
+        ${position !== null && total ? `<span class="resume-progress"><span class="resume-progress-fill" style="width:${Math.round((position / total) * 100)}%"></span></span>` : ''}
+      </span>
+      <span class="video-card-body">
+        <strong>${escapeHtml(item.name)}</strong>
+        <small>${formatBytes(item.size)}${position !== null ? ` · ${escapeHtml(fill(tr.videoResumePrompt, { time: formatDuration(position) }))}` : ''}</small>
+      </span>
+    </button>
+  `;
+}
+
+function playerHtml(tr: Translations, item: VideoItem, converted: boolean, position: number | null): string {
+  const e = escapeHtml;
+  const pathQuery = `path=${encodeURIComponent(item.path)}`;
+  const source = authQueryUrl(`/api/video/stream?${pathQuery}${converted ? '&transmux=1' : ''}`);
+  const file = authQueryUrl(`/api/files/download?${pathQuery}&download=1`);
+  const convertible = item.transmux_available && !converted;
+  const convertButton = `<button type="button" class="btn primary" data-convert>${icon('play', 14)} ${e(tr.videoConvert)}</button>`;
+  return `
+    <div class="card">
+      <div class="card-title-row">
+        <h2 class="card-title">${icon('play', 16)} <span>${e(item.name)}</span></h2>
+        <button type="button" class="btn icon-btn" id="v-close" aria-label="${e(tr.close)}">${icon('x', 15)}</button>
+      </div>
+      ${
+        position !== null
+          ? `<div class="video-notice" id="v-resume">
+              <span>${e(fill(tr.videoResumePrompt, { time: formatDuration(position) }))}</span>
+              <button type="button" class="btn primary" id="v-resume-yes">${icon('play', 14)} ${e(tr.videoResumeBtn)}</button>
+              <button type="button" class="btn" id="v-resume-no">${e(tr.videoRestartBtn)}</button>
+            </div>`
+          : ''
+      }
+      <div class="video-notice warn" id="v-problem" role="alert" hidden>
+        <span>${e(converted ? tr.videoConvertFailed : tr.videoCantPlay)}</span>
+        ${convertible ? convertButton : ''}
+      </div>
+      <video class="cinema-player" id="v-video" src="${e(source)}" controls playsinline>
+        ${item.subtitles
+          .map(
+            (sub, i) =>
+              `<track kind="subtitles" label="${e(sub.label)}" srclang="${e(sub.lang)}" src="${e(authQueryUrl(`/api/video/subtitle?path=${encodeURIComponent(sub.path)}`))}" ${i === 0 ? 'default' : ''}>`,
+          )
+          .join('')}
+      </video>
+      <div class="video-controls">
+        <button type="button" class="btn" data-skip="${-SKIP_SEC}">−${SKIP_SEC} s</button>
+        <button type="button" class="btn" data-skip="${SKIP_SEC}">+${SKIP_SEC} s</button>
+        <select id="v-speed" aria-label="${e(tr.videoSpeed)}">
+          ${SPEEDS.map((speed) => `<option value="${speed}" ${speed === 1 ? 'selected' : ''}>${speed}×</option>`).join('')}
+        </select>
+        ${
+          item.subtitles.length > 0
+            ? `<select id="v-subtitles" aria-label="${e(tr.videoSubtitles)}">
+                ${item.subtitles.map((sub, i) => `<option value="${i}">${e(tr.videoSubtitles)}: ${e(sub.label)}</option>`).join('')}
+                <option value="-1">${e(tr.videoNoSubtitles)}</option>
+              </select>`
+            : ''
+        }
+        ${document.pictureInPictureEnabled ? `<button type="button" class="btn" id="v-pip">${icon('pip', 15)} ${e(tr.videoPip)}</button>` : ''}
+        <a class="btn" href="${e(file)}" download="${e(item.name)}">${icon('download', 15)} ${e(tr.download)}</a>
+      </div>
+    </div>
+  `;
+}
 
 export function mountVideoView(container: HTMLElement, host: HostInfo, lang: Lang): () => void {
   const tr = t(lang);
   if (!host.permissions.allow_files) {
-    container.innerHTML = `<div class="card"><p>${escapeHtml(tr.filesDisabled)}</p></div>`;
+    container.innerHTML = `<div class="empty-state">${icon('video', 30)}<p>${escapeHtml(tr.filesDisabled)}</p></div>`;
     return () => {};
   }
 
-  let resumeInterval: number | null = null;
-  let activeVideo: VideoItem | null = null;
-
   container.innerHTML = `
-    <div id="v-player-wrap" style="display:none;margin-bottom:16px"></div>
+    <div class="video-player" id="v-player" hidden></div>
     <div class="card">
       <div class="card-title-row">
         <h2 class="card-title">${icon('video', 18)} ${escapeHtml(tr.videoTitle)}</h2>
-        <button type="button" class="btn sm" id="v-refresh">${icon('refresh', 13)} ${escapeHtml(tr.scanLan)}</button>
+        <button type="button" class="btn icon-btn" id="v-refresh" title="${escapeHtml(tr.scanLan)}" aria-label="${escapeHtml(tr.scanLan)}">${icon('refresh', 15)}</button>
       </div>
       <div id="v-grid" class="video-grid"></div>
     </div>
   `;
+  const player = container.querySelector<HTMLElement>('#v-player')!;
+  const grid = container.querySelector<HTMLElement>('#v-grid')!;
 
-  const playerWrap = container.querySelector('#v-player-wrap') as HTMLElement;
-  const grid = container.querySelector('#v-grid') as HTMLElement;
+  let items: VideoItem[] = [];
+  let playing: { item: VideoItem; video: HTMLVideoElement; timer: number } | null = null;
+  let disposed = false;
 
-  const saveResume = async (vid: VideoItem, pos: number, dur: number) => {
-    if (!Number.isFinite(pos) || pos < 1) return;
+  /** Remembers the position on the PC, so that any device can go on from there. */
+  const savePosition = async () => {
+    if (!playing) return;
+    const { item, video } = playing;
+    if (video.currentTime < 1) return;
     await apiFetch('/api/video/resume', {
       method: 'PUT',
       body: JSON.stringify({
-        path: vid.path,
-        position_sec: pos,
-        duration_sec: Number.isFinite(dur) ? dur : null,
+        path: item.path,
+        position_sec: video.currentTime,
+        duration_sec: Number.isFinite(video.duration) ? video.duration : null,
       }),
     }).catch(() => {});
   };
 
-  const stopPlayer = () => {
-    if (resumeInterval !== null) {
-      window.clearInterval(resumeInterval);
-      resumeInterval = null;
-    }
-    const vidEl = playerWrap.querySelector('video') as HTMLVideoElement | null;
-    if (vidEl && activeVideo) {
-      saveResume(activeVideo, vidEl.currentTime, vidEl.duration);
-    }
-    playerWrap.style.display = 'none';
-    playerWrap.innerHTML = '';
-    activeVideo = null;
+  const stop = async () => {
+    if (!playing) return;
+    window.clearInterval(playing.timer);
+    playing.video.onpause = null;
+    playing.video.onerror = null;
+    const saved = savePosition();
+    playing.video.pause();
+    playing = null;
+    player.hidden = true;
+    player.innerHTML = '';
+    await saved;
   };
 
-  const playVideo = (item: VideoItem, transmux = false) => {
-    stopPlayer();
-    activeVideo = item;
-    const streamUrl = authQueryUrl(
-      `/api/video/stream?path=${encodeURIComponent(item.path)}${transmux ? '&transmux=1' : ''}`,
-    );
-    const dlUrl = authQueryUrl(
-      `/api/files/download?path=${encodeURIComponent(item.path)}&download=1`,
-    );
+  const play = (item: VideoItem, converted = false) => {
+    void stop();
+    // A video that is converted on the way cannot start in the middle.
+    const position = converted ? null : resumePosition(item.resume);
+    player.innerHTML = playerHtml(tr, item, converted, position);
+    player.hidden = false;
+    const video = player.querySelector('video')!;
+    playing = { item, video, timer: window.setInterval(() => !video.paused && void savePosition(), SAVE_POSITION_MS) };
 
-    playerWrap.style.display = 'block';
-    playerWrap.innerHTML = `
-      <div class="card">
-        <div class="card-title-row" style="margin-bottom:12px">
-          <strong style="display:inline-flex;align-items:center;gap:8px;word-break:break-word">${icon('play', 16)} ${escapeHtml(item.name)}</strong>
-          <button type="button" class="btn sm icon-btn" id="v-close" title="${escapeHtml(tr.close)}" aria-label="${escapeHtml(tr.close)}">${icon('x', 15)}</button>
-        </div>
-        ${
-          item.resume && item.resume.position_sec > 5
-            ? `<div class="row" id="v-resume-bar" style="margin-bottom:12px;padding:10px 14px;border-radius:10px;background:rgba(99,102,241,0.14);border:1px solid rgba(99,102,241,0.28)">
-                <span style="font-size:13px">${escapeHtml(tr.videoResumePrompt)} <strong>${formatDuration(item.resume.position_sec)}</strong></span>
-                <button type="button" class="btn sm primary" id="v-do-resume">${icon('play', 13)} ${escapeHtml(tr.videoResumeBtn)}</button>
-                <button type="button" class="btn sm" id="v-do-restart">${escapeHtml(tr.videoRestartBtn)}</button>
-              </div>`
-            : ''
-        }
-        <video class="cinema-player" id="v-video" controls playsinline crossorigin="anonymous">
-          <source src="${streamUrl}" type="${transmux ? 'video/mp4' : guessMime(item.extension)}">
-          ${item.subtitles
-            .map(
-              (sub, idx) =>
-                `<track kind="subtitles" label="${escapeHtml(sub.label)}" srclang="${escapeHtml(sub.lang)}" src="${authQueryUrl(`/api/video/subtitle?path=${encodeURIComponent(sub.path)}`)}" ${idx === 0 ? 'default' : ''}>`,
-            )
-            .join('')}
-        </video>
-        <div class="row" style="margin-top:12px">
-          <button type="button" class="btn sm" id="v-back10">-10s</button>
-          <button type="button" class="btn sm" id="v-fwd10">+10s</button>
-          <select id="v-speed" style="width:auto">
-            <option value="0.75">0.75x</option>
-            <option value="1" selected>1.0x</option>
-            <option value="1.25">1.25x</option>
-            <option value="1.5">1.5x</option>
-            <option value="2">2.0x</option>
-          </select>
-          <select id="v-sub-sel" style="width:auto">
-            <option value="-1">${escapeHtml(tr.videoNoSubtitles)}</option>
-            ${item.subtitles
-              .map((sub, i) => `<option value="${i}" ${i === 0 ? 'selected' : ''}>${escapeHtml(tr.videoSubtitles)}: ${escapeHtml(sub.label)}</option>`)
-              .join('')}
-          </select>
-          <button type="button" class="btn sm" id="v-pip">${icon('pip', 14)} ${escapeHtml(tr.videoPip)}</button>
-          ${!item.native_playable && !transmux && item.transmux_available ? `<button type="button" class="btn sm primary" id="v-transmux">${icon('play', 13)} ${escapeHtml(tr.videoTransmuxTry)}</button>` : ''}
-          <a class="btn sm" href="${escapeHtml(dlUrl)}" download="${escapeHtml(item.name)}" style="text-decoration:none">${icon('download', 13)} ${escapeHtml(tr.download)}</a>
-        </div>
-        ${!item.native_playable ? `<p style="font-size:12px;color:var(--muted);margin:10px 0 0">${escapeHtml(tr.videoTransmuxNote)}</p>` : ''}
-      </div>
-    `;
+    const start = () => void video.play().catch(() => {});
+    const showProblem = () => {
+      player.querySelector<HTMLElement>('#v-problem')!.hidden = false;
+      player.querySelector('#v-resume')?.remove();
+    };
+    video.onerror = showProblem;
+    // Sound without a picture: the browser does not know this kind of video.
+    video.onloadedmetadata = () => video.videoWidth === 0 && showProblem();
+    video.onpause = () => void savePosition();
 
-    const videoEl = playerWrap.querySelector('#v-video') as HTMLVideoElement;
-    (playerWrap.querySelector('#v-close') as HTMLButtonElement).onclick = () => stopPlayer();
-    (playerWrap.querySelector('#v-back10') as HTMLButtonElement).onclick = () => {
-      videoEl.currentTime = Math.max(0, videoEl.currentTime - 10);
+    player.querySelector<HTMLElement>('#v-close')!.onclick = async () => {
+      await stop();
+      void loadLibrary();
     };
-    (playerWrap.querySelector('#v-fwd10') as HTMLButtonElement).onclick = () => {
-      videoEl.currentTime += 10;
+    player.querySelector<HTMLElement>('[data-convert]')?.addEventListener('click', () => play(item, true));
+    player.querySelectorAll<HTMLElement>('[data-skip]').forEach((button) => {
+      button.onclick = () => (video.currentTime = Math.max(0, video.currentTime + Number(button.dataset.skip)));
+    });
+    player.querySelector<HTMLSelectElement>('#v-speed')!.onchange = (e) => {
+      video.playbackRate = Number((e.target as HTMLSelectElement).value);
     };
-    (playerWrap.querySelector('#v-speed') as HTMLSelectElement).onchange = (e) => {
-      videoEl.playbackRate = Number((e.target as HTMLSelectElement).value);
-    };
-    (playerWrap.querySelector('#v-sub-sel') as HTMLSelectElement).onchange = (e) => {
-      const idx = Number((e.target as HTMLSelectElement).value);
-      for (let i = 0; i < videoEl.textTracks.length; i++) {
-        videoEl.textTracks[i].mode = i === idx ? 'showing' : 'disabled';
-      }
-    };
-    (playerWrap.querySelector('#v-pip') as HTMLButtonElement).onclick = () => {
-      if (document.pictureInPictureElement) {
-        document.exitPictureInPicture().catch(() => {});
-      } else {
-        videoEl.requestPictureInPicture?.().catch(() => {});
-      }
-    };
+    player.querySelector('#v-subtitles')?.addEventListener('change', (e) => {
+      const index = Number((e.target as HTMLSelectElement).value);
+      Array.from(video.textTracks).forEach((track, i) => (track.mode = i === index ? 'showing' : 'disabled'));
+    });
+    player.querySelector('#v-pip')?.addEventListener('click', () => {
+      const change = document.pictureInPictureElement ? document.exitPictureInPicture() : video.requestPictureInPicture();
+      change.catch(() => {});
+    });
 
-    const txBtn = playerWrap.querySelector('#v-transmux') as HTMLButtonElement | null;
-    if (txBtn) txBtn.onclick = () => playVideo(item, true);
-
-    const resumeBtn = playerWrap.querySelector('#v-do-resume') as HTMLButtonElement | null;
-    const restartBtn = playerWrap.querySelector('#v-do-restart') as HTMLButtonElement | null;
-    if (resumeBtn && item.resume) {
-      const targetPos = item.resume.position_sec;
-      resumeBtn.onclick = () => {
-        videoEl.currentTime = targetPos;
-        videoEl.play().catch(() => {});
-        playerWrap.querySelector('#v-resume-bar')?.remove();
+    if (position === null) {
+      start();
+    } else {
+      const resumeBar = player.querySelector<HTMLElement>('#v-resume')!;
+      const startAt = (seconds: number) => {
+        resumeBar.hidden = true;
+        video.currentTime = seconds;
+        start();
       };
+      player.querySelector<HTMLElement>('#v-resume-yes')!.onclick = () => startAt(position);
+      player.querySelector<HTMLElement>('#v-resume-no')!.onclick = () => startAt(0);
+      video.onplay = () => (resumeBar.hidden = true);
     }
-    if (restartBtn) {
-      restartBtn.onclick = () => {
-        videoEl.currentTime = 0;
-        videoEl.play().catch(() => {});
-        playerWrap.querySelector('#v-resume-bar')?.remove();
-      };
-    }
-
-    videoEl.onpause = () => saveResume(item, videoEl.currentTime, videoEl.duration);
-    resumeInterval = window.setInterval(() => {
-      if (!videoEl.paused) {
-        saveResume(item, videoEl.currentTime, videoEl.duration);
-      }
-    }, 5000);
+    const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    player.scrollIntoView({ block: 'start', behavior: calm ? 'auto' : 'smooth' });
+    video.focus({ preventScroll: true });
   };
 
+  const showNote = (html: string) => (grid.innerHTML = `<div class="empty-state">${html}</div>`);
   const loadLibrary = async () => {
-    const items = await apiFetch<VideoItem[]>('/api/video/library').catch(() => []);
-    if (items.length === 0) {
-      grid.innerHTML = `<p style="color:var(--muted)">${escapeHtml(tr.videoEmpty)}</p>`;
+    if (items.length === 0) showNote(`<p>${escapeHtml(tr.loading)}</p>`);
+    try {
+      const list = await apiFetch<VideoItem[]>('/api/video/library');
+      if (disposed) return;
+      items = list;
+    } catch (err) {
+      if (disposed) return;
+      items = [];
+      showNote(`
+        <strong>${escapeHtml(tr.videoLoadFailed)}</strong>
+        <p>${escapeHtml(describeError(tr, err))}</p>
+        <button type="button" class="btn primary">${icon('refresh', 15)} ${escapeHtml(tr.retry)}</button>
+      `);
+      grid.querySelector('button')!.onclick = () => void loadLibrary();
       return;
     }
-    grid.innerHTML = items
-      .map((v, idx) => {
-        const resumePct =
-          v.resume && v.resume.duration_sec && v.resume.duration_sec > 0
-            ? Math.min(100, Math.max(2, Math.round((v.resume.position_sec / v.resume.duration_sec) * 100)))
-            : v.resume && v.resume.position_sec > 5
-              ? 35
-              : 0;
-        return `
-          <div class="card video-card" data-vid-idx="${idx}">
-            <div class="video-poster">
-              <div class="video-poster-pills">
-                <span class="badge">${escapeHtml(v.extension.toUpperCase())}</span>
-                ${v.subtitles.length > 0 ? `<span class="badge ok">${escapeHtml(tr.videoSubtitles)} ${v.subtitles.length}</span>` : ''}
-              </div>
-              <div class="video-play-badge">${icon('play', 20)}</div>
-              ${resumePct > 0 ? `<div class="resume-progress"><div class="resume-progress-fill" style="width:${resumePct}%"></div></div>` : ''}
-            </div>
-            <div class="video-card-body">
-              <div style="font-weight:600;font-size:13.5px;margin-bottom:6px;word-break:break-word;line-height:1.35">${escapeHtml(v.name)}</div>
-              <div class="row" style="font-size:12px;color:var(--muted);justify-content:space-between">
-                <span>${formatBytes(v.size)}</span>
-                ${v.resume ? `<span class="badge warn">${formatDuration(v.resume.position_sec)}</span>` : ''}
-              </div>
-            </div>
-          </div>
-        `;
-      })
-      .join('');
-
-    grid.querySelectorAll<HTMLElement>('[data-vid-idx]').forEach((card) => {
-      card.onclick = () => {
-        const idx = Number(card.dataset.vidIdx);
-        if (items[idx]) playVideo(items[idx]);
-      };
+    if (items.length === 0) {
+      showNote(`${icon('video', 30)}<p>${escapeHtml(tr.videoEmpty)}</p>`);
+      return;
+    }
+    grid.innerHTML = items.map((item, i) => cardHtml(tr, item, i)).join('');
+    grid.querySelectorAll<HTMLElement>('[data-video]').forEach((card) => {
+      card.onclick = () => play(items[Number(card.dataset.video)]);
     });
   };
 
-  (container.querySelector('#v-refresh') as HTMLButtonElement).onclick = () => loadLibrary();
-  loadLibrary();
+  container.querySelector<HTMLElement>('#v-refresh')!.onclick = () => void loadLibrary();
+  void loadLibrary();
 
-  return () => stopPlayer();
-}
-
-function guessMime(ext: string): string {
-  switch (ext.toLowerCase()) {
-    case 'mp4':
-    case 'm4v':
-      return 'video/mp4';
-    case 'mov':
-      return 'video/quicktime';
-    case 'webm':
-      return 'video/webm';
-    case 'mkv':
-      return 'video/x-matroska';
-    case 'avi':
-      return 'video/x-msvideo';
-    default:
-      return 'video/mp4';
-  }
+  return () => {
+    disposed = true;
+    void stop();
+  };
 }

@@ -6,7 +6,6 @@ import {
   getOrCreateViewerId,
   getSavedDeviceName,
   getSavedToken,
-  HostSessionSummary,
   InputRole,
   TransportMode,
 } from './api';
@@ -49,15 +48,40 @@ export interface DisplaySelectedInfo {
   height: number;
 }
 
+export type StreamState = 'connecting' | 'connected' | 'fallback' | 'disconnected';
+export type SessionEndReason = 'kicked' | 'revoked' | 'remote_disabled';
+export type CaptureState = 'live' | 'locked' | 'awaiting_permission' | 'denied' | 'unavailable';
+
+export interface QualitySettings {
+  preset: string;
+  fps?: number;
+  max_edge?: number;
+  bitrate_kbps?: number;
+}
+
 export interface RemoteClientCallbacks {
-  onState: (state: 'connecting' | 'connected' | 'fallback' | 'disconnected', detail?: string) => void;
+  onState: (state: StreamState, detail?: string) => void;
+  /** The host is about to close this session on purpose. */
+  onSessionEnded: (reason: SessionEndReason) => void;
+  onCaptureState: (state: CaptureState, detail: string) => void;
+  /** The first picture of this connection was painted. */
+  onFirstFrame: () => void;
+  onMediaSize: (width: number, height: number) => void;
+  /** The host has let go of every key and button that this device held. */
+  onInputReset: () => void;
   onStats: (stats: StreamStats) => void;
   onClipboard: (text: string) => void;
   onDisplays: (displays: DisplayInfo[]) => void;
-  onDisplaySelected?: (sel: DisplaySelectedInfo) => void;
-  onSessionState?: (state: SessionStateInfo) => void;
-  onViewersUpdated?: (summary: HostSessionSummary) => void;
+  onDisplaySelected: (sel: DisplaySelectedInfo) => void;
+  onSessionState: (state: SessionStateInfo) => void;
 }
+
+const PING_MS = 2000;
+/** The input channel is reopened when it stays silent for this long while the picture still comes. */
+const INPUT_SILENCE_MS = 8000;
+const INPUT_REOPEN_MAX_MS = 8000;
+/** Hosts capture sound at this rate. */
+const AUDIO_RATE = 48000;
 
 export async function isWebCodecsH264Supported(): Promise<boolean> {
   if (typeof window === 'undefined' || !window.isSecureContext) {
@@ -89,17 +113,27 @@ export class RemoteStreamClient {
   private audioCtx: AudioContext | null = null;
   private nextAudioTime = 0;
   private audioEnabled = false;
-  private transport: TransportMode = 'auto';
   private activeWsMode: TransportMode = 'ws-tile';
   private closed = false;
   private connGen = 0;
   private rttTimer: number | null = null;
-  private rtcVideoWatchdog: number | null = null;
   private lastRttMs: number | undefined;
   private lastInputRttMs: number | undefined;
   private lastHostExecMs: number | undefined;
   private lastDecodeMs: number | undefined;
-  private initialDisplayId: string | undefined;
+
+  // What the user chose. Sent again on every connection.
+  private displayId: string | undefined;
+  private quality: QualitySettings | null = null;
+  /** Our `select_display` is not answered yet, so the display in `session_state` is outdated. */
+  private displayPending = false;
+
+  private sessionId = '';
+  private lastMainRxMs = 0;
+  private lastInputRxMs = 0;
+  private inputReopenTimer: number | null = null;
+  private inputReopenTries = 0;
+  private framePainted = false;
   private webCodecsSupported = false;
   private canvasCtx: CanvasRenderingContext2D | null = null;
 
@@ -113,6 +147,8 @@ export class RemoteStreamClient {
   private lastKeyframeReqMs = 0;
   private h264FallbackTriggered = false;
   private lastH264FeedMs = 0;
+  /** Chrome takes this as an order: without a hardware decoder it refuses, instead of using another. */
+  private acceleration: HardwareAcceleration = 'prefer-hardware';
 
   // Dirty-tile (0x04) state — direct zero-blit bounded compositor
   private lastTileSeq: number | null = null;
@@ -127,20 +163,48 @@ export class RemoteStreamClient {
     private videoEl: HTMLVideoElement,
     private canvasEl: HTMLCanvasElement,
     private callbacks: RemoteClientCallbacks,
-  ) {}
-
-  setInitialDisplay(displayId: string | undefined): void {
-    this.initialDisplayId = displayId || undefined;
+  ) {
+    videoEl.addEventListener('resize', this.onVideoFrame);
+    videoEl.addEventListener('playing', this.onVideoFrame);
   }
 
-  async connect(mode: TransportMode = 'auto', displayId?: string): Promise<void> {
-    if (displayId !== undefined) {
-      this.initialDisplayId = displayId || undefined;
-    }
-    this.disconnect();
+  private readonly onVideoFrame = (): void => {
+    if (!this.pc || this.videoEl.videoWidth === 0) return;
+    this.callbacks.onMediaSize(this.videoEl.videoWidth, this.videoEl.videoHeight);
+    this.markFrame();
+  };
+
+  private markFrame(): void {
+    if (this.framePainted) return;
+    this.framePainted = true;
+    this.callbacks.onFirstFrame();
+  }
+
+  /** `performance.now()` of the last message on the link that carries the picture. */
+  get lastHeardMs(): number {
+    return this.lastMainRxMs;
+  }
+
+  /** Before the first connection: which display to show. */
+  setInitialDisplay(displayId: string | undefined): void {
+    this.displayId = displayId || undefined;
+  }
+
+  selectDisplay(displayId: string): void {
+    this.displayId = displayId;
+    this.displayPending = true;
+    this.sendControl({ type: 'select_display', id: displayId });
+  }
+
+  setQuality(quality: QualitySettings): void {
+    this.quality = quality;
+    this.sendControl({ type: 'set_quality', ...quality });
+  }
+
+  async connect(mode: TransportMode = 'auto'): Promise<void> {
+    this.closeLink();
     this.closed = false;
     const gen = ++this.connGen;
-    this.transport = mode;
     this.callbacks.onState('connecting');
 
     this.webCodecsSupported = await isWebCodecsH264Supported();
@@ -169,17 +233,29 @@ export class RemoteStreamClient {
 
     if (mode === 'web-rtc') {
       if (typeof RTCPeerConnection === 'undefined') {
-        this.callbacks.onState('disconnected', 'WebRTC unsupported');
+        this.linkClosed(gen, 'WebRTC unsupported');
         return;
       }
 
       try {
         await this.connectWebRtc(gen);
       } catch (err) {
-        if (this.closed || gen !== this.connGen) return;
-        this.callbacks.onState('disconnected', String(err));
+        this.linkClosed(gen, String(err));
       }
     }
+  }
+
+  private linkClosed(gen: number, detail?: string): void {
+    if (this.closed || gen !== this.connGen) return;
+    this.closeLink();
+    this.callbacks.onState('disconnected', detail);
+  }
+
+  /** Tells the host what the user chose, right after `hello`. */
+  private sendChoices(): void {
+    if (this.quality) this.sendControl({ type: 'set_quality', ...this.quality });
+    if (this.displayId) this.selectDisplay(this.displayId);
+    this.startPingLoop();
   }
 
   private async connectWebRtc(gen: number): Promise<void> {
@@ -202,22 +278,24 @@ export class RemoteStreamClient {
 
     dc.onopen = () => {
       if (this.closed || gen !== this.connGen) return;
+      this.lastMainRxMs = performance.now();
       this.callbacks.onState('connected', 'WebRTC H.264');
       this.sendHello(dc, 'web-rtc', false);
-      if (this.initialDisplayId) {
-        this.sendControl({ type: 'select_display', id: this.initialDisplayId });
-      }
-      this.startPingLoop();
+      this.sendChoices();
       if (this.audioEnabled) {
         this.connectAudioWs();
       }
     };
 
     dc.onmessage = (ev) => {
+      if (this.closed || gen !== this.connGen) return;
+      this.lastMainRxMs = performance.now();
       if (typeof ev.data === 'string') {
         this.handleControlJson(ev.data);
       }
     };
+
+    dc.onclose = () => this.linkClosed(gen, 'Data channel closed');
 
     pc.ontrack = (ev) => {
       if (this.closed || gen !== this.connGen) return;
@@ -240,16 +318,7 @@ export class RemoteStreamClient {
     };
 
     pc.oniceconnectionstatechange = () => {
-      if (this.closed || gen !== this.connGen) return;
-      if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
-        if (this.transport === 'auto') {
-          this.cleanupWebRtc();
-          const fallbackMode: TransportMode = this.webCodecsSupported ? 'ws-h264' : 'ws-tile';
-          this.connectWs(fallbackMode, gen);
-        } else if (pc.iceConnectionState === 'failed') {
-          this.callbacks.onState('disconnected', 'ICE failed');
-        }
-      }
+      if (pc.iceConnectionState === 'failed') this.linkClosed(gen, 'ICE failed');
     };
 
     const offer = await pc.createOffer();
@@ -276,27 +345,6 @@ export class RemoteStreamClient {
     const { sdp } = (await answerRes.json()) as { sdp: string };
     if (this.closed || gen !== this.connGen) return;
     await pc.setRemoteDescription({ type: 'answer', sdp });
-
-    // If WebRTC ICE stalls or no video frame renders within 3.5s in Auto mode, fall back cleanly to WS.
-    if (this.transport === 'auto') {
-      if (this.rtcVideoWatchdog !== null) window.clearTimeout(this.rtcVideoWatchdog);
-      const clearWatchdog = () => {
-        if (this.rtcVideoWatchdog !== null) {
-          window.clearTimeout(this.rtcVideoWatchdog);
-          this.rtcVideoWatchdog = null;
-        }
-      };
-      this.videoEl.addEventListener('loadeddata', clearWatchdog, { once: true });
-      this.videoEl.addEventListener('playing', clearWatchdog, { once: true });
-      this.rtcVideoWatchdog = window.setTimeout(() => {
-        this.rtcVideoWatchdog = null;
-        if (this.closed || gen !== this.connGen) return;
-        if (this.videoEl.videoWidth > 0) return;
-        this.cleanupWebRtc();
-        const fallbackMode: TransportMode = this.webCodecsSupported ? 'ws-h264' : 'ws-tile';
-        this.connectWs(fallbackMode, gen);
-      }, 3500);
-    }
   }
 
   private connectWs(preferredMode: TransportMode, gen: number): void {
@@ -325,6 +373,7 @@ export class RemoteStreamClient {
 
     ws.onopen = () => {
       if (this.closed || gen !== this.connGen) return;
+      this.lastMainRxMs = performance.now();
       this.callbacks.onState(
         gatedMode === 'ws-mjpeg' ? 'fallback' : 'connected',
         modeLabel,
@@ -333,10 +382,7 @@ export class RemoteStreamClient {
       if (gatedMode === 'ws-h264' || gatedMode === 'ws-tile' || gatedMode === 'ws-mjpeg') {
         this.sendControl({ type: 'switch_transport', mode: gatedMode, audio_only: false });
       }
-      if (this.initialDisplayId) {
-        this.sendControl({ type: 'select_display', id: this.initialDisplayId });
-      }
-      this.startPingLoop();
+      this.sendChoices();
       if (this.audioEnabled) {
         this.sendControl({ type: 'set_audio', enabled: true });
       }
@@ -344,6 +390,7 @@ export class RemoteStreamClient {
 
     ws.onmessage = (ev) => {
       if (this.closed || gen !== this.connGen) return;
+      this.lastMainRxMs = performance.now();
       if (typeof ev.data === 'string') {
         this.handleControlJson(ev.data);
       } else if (ev.data instanceof ArrayBuffer) {
@@ -351,11 +398,7 @@ export class RemoteStreamClient {
       }
     };
 
-    ws.onclose = () => {
-      if (!this.closed && gen === this.connGen) {
-        this.callbacks.onState('disconnected');
-      }
-    };
+    ws.onclose = () => this.linkClosed(gen);
   }
 
   private sendHello(
@@ -414,22 +457,37 @@ export class RemoteStreamClient {
         case 'clipboard_data':
           this.callbacks.onClipboard(String(msg.text || ''));
           break;
-        case 'displays_updated':
-          this.callbacks.onDisplays(Array.isArray(msg.displays) ? msg.displays : []);
+        case 'displays_updated': {
+          const displays: DisplayInfo[] = Array.isArray(msg.displays) ? msg.displays : [];
+          // A display that was unplugged is never confirmed.
+          if (!displays.some((d) => d.id === this.displayId)) this.displayPending = false;
+          this.callbacks.onDisplays(displays);
           break;
+        }
         case 'display_selected':
-          this.callbacks.onDisplaySelected?.({
-            id: String(msg.id || ''),
+          this.displayId = String(msg.id || '');
+          this.displayPending = false;
+          this.callbacks.onDisplaySelected({
+            id: this.displayId,
             width: Number(msg.width || 0),
             height: Number(msg.height || 0),
           });
           break;
+        case 'session_ended':
+          this.callbacks.onSessionEnded(
+            msg.reason === 'revoked' || msg.reason === 'remote_disabled' ? msg.reason : 'kicked',
+          );
+          break;
+        case 'capture_state':
+          this.callbacks.onCaptureState(msg.state as CaptureState, String(msg.detail ?? ''));
+          break;
         case 'session_state': {
           const sid = String(msg.session_id || '');
-          if (sid && !this.controlWs && !this.closed) {
-            this.connectControlWs(sid);
+          if (sid && sid !== this.sessionId) {
+            this.sessionId = sid;
+            this.openInputWs();
           }
-          this.callbacks.onSessionState?.({
+          this.callbacks.onSessionState({
             session_id: sid,
             role: msg.role === 'view_only' ? 'view_only' : 'controller',
             policy:
@@ -437,18 +495,13 @@ export class RemoteStreamClient {
                 ? msg.policy
                 : 'shared',
             lock_holder: msg.lock_holder ?? null,
-            active_display: String(msg.active_display || ''),
+            active_display: this.displayPending ? '' : String(msg.active_display || ''),
             encoder_backend: String(msg.encoder_backend || ''),
             capture_backend: String(msg.capture_backend || ''),
             viewer_count: Number(msg.viewer_count || 0),
           });
           break;
         }
-        case 'viewers_updated':
-          if (msg.summary) {
-            this.callbacks.onViewersUpdated?.(msg.summary as HostSessionSummary);
-          }
-          break;
         case 'ping':
           if (typeof msg.ts === 'number') {
             this.sendControl({ type: 'pong', ts: msg.ts });
@@ -505,11 +558,7 @@ export class RemoteStreamClient {
       .then((bmp) => {
         try {
           if (this.closed || gen !== this.connGen) return;
-          this.showCanvas();
-          if (this.canvasEl.width !== bmp.width || this.canvasEl.height !== bmp.height) {
-            this.canvasEl.width = bmp.width;
-            this.canvasEl.height = bmp.height;
-          }
+          this.showCanvas(bmp.width, bmp.height);
           this.getCanvasCtx()?.drawImage(bmp, 0, 0);
           this.lastDecodeMs = Math.round((performance.now() - t0) * 10) / 10;
         } finally {
@@ -592,7 +641,7 @@ export class RemoteStreamClient {
       decoder.decode(chunk);
       this.lastH264Seq = seq;
     } catch {
-      this.fallbackToTile('WebCodecs decode error');
+      this.decoderFailed('WebCodecs decode error');
     }
   }
 
@@ -602,14 +651,7 @@ export class RemoteStreamClient {
         output: (frame) => {
           try {
             if (this.closed || gen !== this.connGen) return;
-            this.showCanvas();
-            if (
-              this.canvasEl.width !== frame.displayWidth ||
-              this.canvasEl.height !== frame.displayHeight
-            ) {
-              this.canvasEl.width = frame.displayWidth;
-              this.canvasEl.height = frame.displayHeight;
-            }
+            this.showCanvas(frame.displayWidth, frame.displayHeight);
             this.getCanvasCtx()?.drawImage(frame, 0, 0);
             if (this.lastH264FeedMs > 0) {
               this.lastDecodeMs = Math.round((performance.now() - this.lastH264FeedMs) * 10) / 10;
@@ -620,7 +662,7 @@ export class RemoteStreamClient {
         },
         error: () => {
           if (this.closed || gen !== this.connGen) return;
-          this.fallbackToTile('WebCodecs error');
+          this.decoderFailed('WebCodecs error');
         },
       });
     } else if (this.videoDecoder.state === 'configured') {
@@ -642,12 +684,23 @@ export class RemoteStreamClient {
         codec,
         codedWidth: width,
         codedHeight: height,
-        hardwareAcceleration: 'prefer-hardware',
+        hardwareAcceleration: this.acceleration,
         optimizeForLatency: true,
       });
     } catch {
-      this.fallbackToTile('WebCodecs unsupported config');
+      this.decoderFailed('WebCodecs unsupported config');
     }
+  }
+
+  /** Tries any decoder of the browser before giving up H.264. The next keyframe sets it up. */
+  private decoderFailed(reason: string): void {
+    if (this.acceleration === 'no-preference') {
+      this.fallbackToTile(reason);
+      return;
+    }
+    this.acceleration = 'no-preference';
+    this.closeVideoDecoder();
+    this.requestKeyframeThrottled();
   }
 
   private fallbackToTile(reason: string): void {
@@ -745,11 +798,7 @@ export class RemoteStreamClient {
 
         try {
           if (this.closed || gen !== this.connGen || frameEpoch !== this.tileEpoch) return;
-          this.showCanvas();
-          if (this.canvasEl.width !== fbW || this.canvasEl.height !== fbH) {
-            this.canvasEl.width = fbW;
-            this.canvasEl.height = fbH;
-          }
+          this.showCanvas(fbW, fbH);
           const ctx = this.getCanvasCtx();
           if (!ctx) return;
 
@@ -788,13 +837,20 @@ export class RemoteStreamClient {
       });
   }
 
-  private showCanvas(): void {
+  /** Prepares the canvas for a picture of this size that is painted right after. */
+  private showCanvas(width: number, height: number): void {
     if (this.videoEl.style.display !== 'none') {
       this.videoEl.style.display = 'none';
     }
     if (this.canvasEl.style.display !== 'block') {
       this.canvasEl.style.display = 'block';
     }
+    if (this.canvasEl.width !== width || this.canvasEl.height !== height) {
+      this.canvasEl.width = width;
+      this.canvasEl.height = height;
+      this.callbacks.onMediaSize(width, height);
+    }
+    this.markFrame();
   }
 
   private requestKeyframeThrottled(): void {
@@ -806,28 +862,22 @@ export class RemoteStreamClient {
 
   private playPcm16(pcmBuf: ArrayBuffer, rate: number, channels: number): void {
     if (channels <= 0 || rate <= 0) return;
-    if (!this.audioCtx) {
-      this.audioCtx = new AudioContext({ sampleRate: rate });
-      this.nextAudioTime = this.audioCtx.currentTime;
-    }
-    if (this.audioCtx.state === 'suspended') {
-      this.audioCtx.resume().catch(() => {});
-    }
+    const audioCtx = this.openAudio(rate);
     const i16 = new Int16Array(pcmBuf);
     const frames = Math.floor(i16.length / channels);
     if (frames <= 0) return;
 
-    const audioBuffer = this.audioCtx.createBuffer(channels, frames, rate);
+    const audioBuffer = audioCtx.createBuffer(channels, frames, rate);
     for (let ch = 0; ch < channels; ch++) {
       const out = audioBuffer.getChannelData(ch);
       for (let i = 0; i < frames; i++) {
         out[i] = i16[i * channels + ch] / 32768;
       }
     }
-    const src = this.audioCtx.createBufferSource();
+    const src = audioCtx.createBufferSource();
     src.buffer = audioBuffer;
-    src.connect(this.audioCtx.destination);
-    const now = this.audioCtx.currentTime;
+    src.connect(audioCtx.destination);
+    const now = audioCtx.currentTime;
     if (this.nextAudioTime < now || this.nextAudioTime > now + 0.25) {
       this.nextAudioTime = now + 0.02;
     }
@@ -835,12 +885,27 @@ export class RemoteStreamClient {
     this.nextAudioTime += audioBuffer.duration;
   }
 
+  private openAudio(rate: number): AudioContext {
+    if (!this.audioCtx) {
+      this.audioCtx = new AudioContext({ sampleRate: rate });
+      this.nextAudioTime = this.audioCtx.currentTime;
+    }
+    if (this.audioCtx.state !== 'running') {
+      this.audioCtx.resume().catch(() => {});
+    }
+    return this.audioCtx;
+  }
+
+  private closeAudio(): void {
+    this.audioCtx?.close().catch(() => {});
+    this.audioCtx = null;
+  }
+
+  /** Call from a click: phones only allow sound that starts there. */
   setAudio(enabled: boolean): void {
     this.audioEnabled = enabled;
-    if (!enabled && this.audioCtx) {
-      this.audioCtx.close().catch(() => {});
-      this.audioCtx = null;
-    }
+    if (enabled) this.openAudio(AUDIO_RATE);
+    else this.closeAudio();
     this.sendControl({ type: 'set_audio', enabled });
     if (enabled && this.pc && !this.audioWs) {
       // Attach audio-only WS sidecar in WebRTC mode without registering a duplicate viewer session.
@@ -852,7 +917,7 @@ export class RemoteStreamClient {
   }
 
   private connectAudioWs(): void {
-    if (this.audioWs) return;
+    if (this.audioWs || this.closed) return;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${location.host}${authQueryUrl('/ws/remote')}`);
     ws.binaryType = 'arraybuffer';
@@ -877,15 +942,28 @@ export class RemoteStreamClient {
     };
   }
 
-  private connectControlWs(sessionId: string): void {
-    if (this.controlWs || this.closed) return;
+  /**
+   * Opens the fast channel for input. Only with the id of the running session: the host would take
+   * any other id for a new session without a picture.
+   */
+  private openInputWs(): void {
+    if (this.inputReopenTimer !== null) {
+      window.clearTimeout(this.inputReopenTimer);
+      this.inputReopenTimer = null;
+    }
+    this.controlWs?.close();
+    if (this.closed || !this.sessionId) return;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const base = authQueryUrl('/ws/control');
     const sep = base.includes('?') ? '&' : '?';
-    const ws = new WebSocket(`${proto}//${location.host}${base}${sep}session_id=${encodeURIComponent(sessionId)}`);
+    const ws = new WebSocket(`${proto}//${location.host}${base}${sep}session_id=${encodeURIComponent(this.sessionId)}`);
     ws.binaryType = 'arraybuffer';
     this.controlWs = ws;
+    this.lastInputRxMs = performance.now();
     ws.onmessage = (ev) => {
+      if (this.controlWs !== ws) return;
+      this.lastInputRxMs = performance.now();
+      this.inputReopenTries = 0;
       if (typeof ev.data === 'string') {
         // Ordered clipboard readback replies (`clipboard_data`) and host notices.
         this.handleControlJson(ev.data);
@@ -906,16 +984,19 @@ export class RemoteStreamClient {
         }
       }
     };
-    ws.onclose = () => {
-      if (this.controlWs === ws) {
-        this.controlWs = null;
-      }
-    };
-    ws.onerror = () => {
-      if (this.controlWs === ws) {
-        this.controlWs = null;
-      }
-    };
+    ws.onclose = () => this.inputWsClosed(ws);
+  }
+
+  private inputWsClosed(ws: WebSocket): void {
+    if (this.controlWs !== ws) return;
+    this.controlWs = null;
+    if (this.closed) return;
+    this.callbacks.onInputReset();
+    const delay = Math.min(INPUT_REOPEN_MAX_MS, 500 * 2 ** this.inputReopenTries++);
+    this.inputReopenTimer = window.setTimeout(() => {
+      this.inputReopenTimer = null;
+      this.openInputWs();
+    }, delay);
   }
 
   private encodeBinaryControlInput(msg: { type: string; [key: string]: unknown }): Uint8Array | null {
@@ -1085,6 +1166,16 @@ export class RemoteStreamClient {
       this.controlWs.send(JSON.stringify(msg));
       return;
     }
+    if (msg.kind === 'mouse_button' && typeof msg.x === 'number') {
+      // Without the fast channel the host does not read the position of a click.
+      const { x, y, display_id } = msg;
+      this.sendMain({ type: 'input', kind: 'mouse_move_abs', x, y, display_id });
+    }
+    this.sendMain(msg);
+  };
+
+  /** Sends on the link that carries the picture. */
+  private sendMain(msg: { type: string; [key: string]: unknown }): void {
     if (this.dc && this.dc.readyState === 'open') {
       this.dc.send(JSON.stringify(msg));
       return;
@@ -1092,7 +1183,7 @@ export class RemoteStreamClient {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
     }
-  };
+  }
 
   getActiveTransportLabel(): string {
     if (this.pc && this.dc?.readyState === 'open') return 'web-rtc';
@@ -1101,16 +1192,34 @@ export class RemoteStreamClient {
 
   private startPingLoop(): void {
     if (this.rttTimer !== null) window.clearInterval(this.rttTimer);
+    let last = performance.now();
     this.rttTimer = window.setInterval(() => {
-      this.sendControl({ type: 'ping', ts: Math.round(performance.now()) });
-    }, 2000);
+      const now = performance.now();
+      const suspended = now - last > PING_MS * 2;
+      last = now;
+      const input = this.controlWs;
+      if (
+        input &&
+        !suspended &&
+        now - this.lastInputRxMs > INPUT_SILENCE_MS &&
+        now - this.lastMainRxMs < PING_MS * 2
+      ) {
+        // The picture still arrives, but the input channel is dead.
+        input.close();
+        this.inputWsClosed(input);
+      }
+      this.ping();
+    }, PING_MS);
+  }
+
+  /** Asks both channels for a sign of life. */
+  ping(): void {
+    const msg = { type: 'ping', ts: Math.round(performance.now()) };
+    this.sendMain(msg);
+    if (this.controlWs?.readyState === WebSocket.OPEN) this.controlWs.send(JSON.stringify(msg));
   }
 
   private cleanupWebRtc(): void {
-    if (this.rtcVideoWatchdog !== null) {
-      window.clearTimeout(this.rtcVideoWatchdog);
-      this.rtcVideoWatchdog = null;
-    }
     if (this.dc) {
       this.dc.close();
       this.dc = null;
@@ -1151,8 +1260,28 @@ export class RemoteStreamClient {
   }
 
   disconnect(): void {
+    this.closeLink();
+    this.closeAudio();
+  }
+
+  dispose(): void {
+    this.disconnect();
+    this.videoEl.removeEventListener('resize', this.onVideoFrame);
+    this.videoEl.removeEventListener('playing', this.onVideoFrame);
+  }
+
+  /** Ends the connection. The last picture stays, and so does the permission to play sound. */
+  closeLink(): void {
     this.closed = true;
     this.connGen++;
+    this.sessionId = '';
+    this.framePainted = false;
+    this.displayPending = false;
+    this.inputReopenTries = 0;
+    if (this.inputReopenTimer !== null) {
+      window.clearTimeout(this.inputReopenTimer);
+      this.inputReopenTimer = null;
+    }
     if (this.rttTimer !== null) {
       window.clearInterval(this.rttTimer);
       this.rttTimer = null;
@@ -1171,10 +1300,6 @@ export class RemoteStreamClient {
       this.audioWs = null;
     }
     this.resetCodecs();
-    if (this.audioCtx) {
-      this.audioCtx.close().catch(() => {});
-      this.audioCtx = null;
-    }
   }
 }
 

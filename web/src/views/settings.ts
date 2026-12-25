@@ -1,7 +1,18 @@
 import { apiFetch, escapeHtml, HostInfo, HostPermissions } from '../api';
-import { Lang, setLang, t } from '../i18n';
-import { icon } from '../icons';
+import { describeError } from '../errors';
+import { Lang, t } from '../i18n';
+import { icon, IconName } from '../icons';
+import { openConfirmDialog } from '../modal';
+import { applyTheme, savedTheme, Theme } from '../theme';
 import { showToast } from '../toast';
+
+type Permission = keyof HostPermissions;
+
+const LANGUAGES: Array<[Lang, string]> = [
+  ['ko', '한국어'],
+  ['en', 'English'],
+  ['zh', '简体中文'],
+];
 
 export function mountSettingsView(
   container: HTMLElement,
@@ -11,136 +22,162 @@ export function mountSettingsView(
   onHostChange: (updated: HostInfo) => void,
 ): () => void {
   const tr = t(lang);
-  let currentTheme = localStorage.getItem('link_theme') || 'auto';
-  const currentSpeed = localStorage.getItem('link_trackpad_speed') || '1.4';
-  const currentQuality = localStorage.getItem('link_default_quality') || 'auto';
+  const e = escapeHtml;
+  let permissions = host.permissions;
+  /** The host only takes these settings from devices that may control it. */
+  const readOnly = () => host.view_only === true || !permissions.allow_remote;
 
-  const permRow = (id: string, title: string, desc: string, checked: boolean) => `
-    <div class="toggle-row">
-      <div class="toggle-meta">
-        <span class="toggle-title">${escapeHtml(title)}</span>
-        <span class="toggle-desc">${escapeHtml(desc)}</span>
-      </div>
-      <label class="toggle-switch">
-        <input type="checkbox" id="${id}" ${checked ? 'checked' : ''}>
-        <span class="toggle-slider"></span>
-      </label>
-    </div>
-  `;
+  const themes: Array<[Theme, IconName, string, string]> = [
+    ['auto', 'monitor', tr.themeAuto, tr.themeAutoDesc],
+    ['dark', 'moon', tr.themeDark, tr.themeDarkDesc],
+    ['light', 'sun', tr.themeLight, tr.themeLightDesc],
+  ];
+  const qualities = [
+    ['auto', tr.qualityAuto],
+    ['crisp', tr.qualityCrisp],
+    ['balanced', tr.qualityBalanced],
+    ['low', tr.qualityLow],
+  ];
+  const toggles: Array<[Permission, string, string]> = [
+    ['allow_remote', tr.permRemote, tr.permRemoteDesc],
+    ['allow_files', tr.permFiles, tr.permFilesDesc],
+    ['allow_file_write', tr.permWrite, tr.permWriteDesc],
+    ['allow_clipboard', tr.permClipboard, tr.permClipboardDesc],
+    ['allow_audio', tr.permAudio, tr.permAudioDesc],
+  ];
+  const speed = localStorage.getItem('link_trackpad_speed') || '1.4';
 
   container.innerHTML = `
     <div class="grid-2">
       <div class="card">
-        <div class="card-title-row">
-          <h2 class="card-title">${icon('settings', 18)} ${escapeHtml(tr.settingsTitle)}</h2>
+        <h2 class="card-title">${icon('settings', 18)} ${e(tr.settingsDevice)}</h2>
+        <div class="field">
+          <label for="s-lang">${e(tr.language)}</label>
+          <select id="s-lang">${LANGUAGES.map(([id, name]) => `<option value="${id}">${name}</option>`).join('')}</select>
         </div>
         <div class="field">
-          <label for="s-lang">${icon('globe', 13)} ${escapeHtml(tr.language)}</label>
-          <select id="s-lang">
-            <option value="ko" ${lang === 'ko' ? 'selected' : ''}>한국어</option>
-            <option value="en" ${lang === 'en' ? 'selected' : ''}>English</option>
-            <option value="zh" ${lang === 'zh' ? 'selected' : ''}>简体中文</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>${escapeHtml(tr.theme)}</label>
-          <div class="theme-cards" id="s-theme-cards">
-            <button type="button" class="theme-card ${currentTheme === 'auto' ? 'active' : ''}" data-theme-opt="auto">
-              <span class="theme-card-title">${icon('monitor', 14)} ${escapeHtml(tr.themeAuto)}</span>
-              <span class="theme-card-desc">${escapeHtml(tr.themeAutoDesc)}</span>
-            </button>
-            <button type="button" class="theme-card ${currentTheme === 'dark' ? 'active' : ''}" data-theme-opt="dark">
-              <span class="theme-card-title">${icon('moon', 14)} ${escapeHtml(tr.themeDark)}</span>
-              <span class="theme-card-desc">${escapeHtml(tr.themeDarkDesc)}</span>
-            </button>
-            <button type="button" class="theme-card ${currentTheme === 'light' ? 'active' : ''}" data-theme-opt="light">
-              <span class="theme-card-title">${icon('sun', 14)} ${escapeHtml(tr.themeLight)}</span>
-              <span class="theme-card-desc">${escapeHtml(tr.themeLightDesc)}</span>
-            </button>
+          <span class="field-label" id="s-theme-label">${e(tr.theme)}</span>
+          <div class="theme-cards" role="group" aria-labelledby="s-theme-label">
+            ${themes
+              .map(
+                ([id, name, title, desc]) => `
+                  <button type="button" class="theme-card" data-theme-choice="${id}">
+                    <span class="theme-card-title">${icon(name, 15)} ${e(title)}</span>
+                    <span class="theme-card-desc">${e(desc)}</span>
+                  </button>`,
+              )
+              .join('')}
           </div>
         </div>
         <div class="field">
-          <label for="s-speed">${escapeHtml(tr.trackpadSpeed)}: <strong id="s-speed-val">${escapeHtml(currentSpeed)}</strong>x</label>
-          <input type="range" id="s-speed" min="0.5" max="3.0" step="0.1" value="${escapeHtml(currentSpeed)}">
+          <label for="s-speed">${e(tr.trackpadSpeed)}: <strong id="s-speed-val">${e(speed)}</strong>×</label>
+          <input type="range" id="s-speed" min="0.5" max="3.0" step="0.1" value="${e(speed)}">
         </div>
-        <div class="field" style="margin-bottom:0">
-          <label for="s-quality">${escapeHtml(tr.defaultQuality)}</label>
-          <select id="s-quality">
-            <option value="auto" ${currentQuality === 'auto' ? 'selected' : ''}>${escapeHtml(tr.qualityAuto)}</option>
-            <option value="crisp" ${currentQuality === 'crisp' ? 'selected' : ''}>${escapeHtml(tr.qualityCrisp)}</option>
-            <option value="balanced" ${currentQuality === 'balanced' ? 'selected' : ''}>${escapeHtml(tr.qualityBalanced)}</option>
-            <option value="low" ${currentQuality === 'low' ? 'selected' : ''}>${escapeHtml(tr.qualityLow)}</option>
-          </select>
+        <div class="field">
+          <label for="s-quality">${e(tr.defaultQuality)}</label>
+          <select id="s-quality">${qualities.map(([id, name]) => `<option value="${id}">${e(name)}</option>`).join('')}</select>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-title-row">
-          <h2 class="card-title">${icon('shield', 18)} ${escapeHtml(tr.hostPermissions)}</h2>
-        </div>
-        <div>
-          ${permRow('p-remote', tr.permRemote, tr.permRemoteDesc, host.permissions.allow_remote)}
-          ${permRow('p-files', tr.permFiles, tr.permFilesDesc, host.permissions.allow_files)}
-          ${permRow('p-write', tr.permWrite, tr.permWriteDesc, host.permissions.allow_file_write)}
-          ${permRow('p-clip', tr.permClipboard, tr.permClipboardDesc, host.permissions.allow_clipboard)}
-          ${permRow('p-audio', tr.permAudio, tr.permAudioDesc, host.permissions.allow_audio)}
-        </div>
+        <h2 class="card-title">${icon('shield', 18)} ${e(tr.hostPermissions)}</h2>
+        <p class="card-note" id="s-readonly" hidden>${icon('lock', 15)} ${e(tr.permissionsReadOnly)}</p>
+        ${toggles
+          .map(
+            ([id, title, desc]) => `
+              <label class="toggle-row">
+                <span class="toggle-meta">
+                  <span class="toggle-title">${e(title)}</span>
+                  <span class="toggle-desc">${e(desc)}</span>
+                </span>
+                <span class="toggle-switch">
+                  <input type="checkbox" role="switch" data-permission="${id}">
+                  <span class="toggle-slider"></span>
+                </span>
+              </label>`,
+          )
+          .join('')}
       </div>
     </div>
+    <div id="s-modal"></div>
   `;
+  const $ = <T extends HTMLElement = HTMLElement>(id: string) =>
+    container.querySelector<T>(`#${id}`)!;
 
-  (container.querySelector('#s-lang') as HTMLSelectElement).onchange = (e) => {
-    const val = (e.target as HTMLSelectElement).value as Lang;
-    setLang(val);
-    onLangChange(val);
+  const langEl = $<HTMLSelectElement>('s-lang');
+  langEl.value = lang;
+  langEl.onchange = () => onLangChange(langEl.value as Lang);
+
+  const themeCards = container.querySelectorAll<HTMLElement>('[data-theme-choice]');
+  const showTheme = () => {
+    themeCards.forEach((card) => {
+      const active = card.dataset.themeChoice === savedTheme();
+      card.classList.toggle('active', active);
+      card.setAttribute('aria-pressed', String(active));
+    });
   };
-
-  const themeCards = container.querySelector('#s-theme-cards') as HTMLElement;
-  themeCards.querySelectorAll<HTMLButtonElement>('[data-theme-opt]').forEach((btn) => {
-    btn.onclick = () => {
-      const val = btn.dataset.themeOpt || 'auto';
-      currentTheme = val;
-      localStorage.setItem('link_theme', val);
-      document.documentElement.setAttribute('data-theme', val);
-      themeCards.querySelectorAll<HTMLButtonElement>('[data-theme-opt]').forEach((b) => {
-        b.classList.toggle('active', b.dataset.themeOpt === val);
-      });
-      showToast(tr.saved, 'success');
+  themeCards.forEach((card) => {
+    card.onclick = () => {
+      applyTheme(card.dataset.themeChoice as Theme);
+      showTheme();
     };
   });
+  showTheme();
 
-  const speedEl = container.querySelector('#s-speed') as HTMLInputElement;
-  const speedVal = container.querySelector('#s-speed-val') as HTMLElement;
+  const speedEl = $<HTMLInputElement>('s-speed');
   speedEl.oninput = () => {
-    speedVal.textContent = speedEl.value;
+    $('s-speed-val').textContent = speedEl.value;
     localStorage.setItem('link_trackpad_speed', speedEl.value);
   };
 
-  (container.querySelector('#s-quality') as HTMLSelectElement).onchange = (e) => {
-    localStorage.setItem('link_default_quality', (e.target as HTMLSelectElement).value);
+  const qualityEl = $<HTMLSelectElement>('s-quality');
+  qualityEl.value = localStorage.getItem('link_default_quality') || 'auto';
+  qualityEl.onchange = () => {
+    localStorage.setItem('link_default_quality', qualityEl.value);
     showToast(tr.saved, 'success');
   };
 
-  const permIds = ['p-remote', 'p-files', 'p-write', 'p-clip', 'p-audio'];
-  const savePermissions = async () => {
-    const next: HostPermissions = {
-      allow_remote: (container.querySelector('#p-remote') as HTMLInputElement).checked,
-      allow_files: (container.querySelector('#p-files') as HTMLInputElement).checked,
-      allow_file_write: (container.querySelector('#p-write') as HTMLInputElement).checked,
-      allow_clipboard: (container.querySelector('#p-clip') as HTMLInputElement).checked,
-      allow_audio: (container.querySelector('#p-audio') as HTMLInputElement).checked,
-    };
-    const updated = await apiFetch<HostPermissions>('/api/settings/permissions', {
-      method: 'PUT',
-      body: JSON.stringify(next),
+  const switches = container.querySelectorAll<HTMLInputElement>('[data-permission]');
+  const showPermissions = (saving = false) => {
+    $('s-readonly').hidden = !readOnly();
+    switches.forEach((el) => {
+      const id = el.dataset.permission as Permission;
+      el.checked = permissions[id];
+      // Files can only be changed when they can be opened.
+      el.disabled = saving || readOnly() || (id === 'allow_file_write' && !permissions.allow_files);
     });
-    onHostChange({ ...host, permissions: updated });
-    showToast(tr.saved, 'success');
   };
-
-  permIds.forEach((id) => {
-    (container.querySelector(`#${id}`) as HTMLInputElement).onchange = savePermissions;
+  const savePermission = async (id: Permission, on: boolean) => {
+    if (id === 'allow_remote' && !on) {
+      const accepted = await openConfirmDialog($('s-modal'), {
+        title: tr.permRemoteOffTitle,
+        message: tr.permRemoteOffText,
+        confirmLabel: tr.turnOff,
+        cancelLabel: tr.cancel,
+        danger: true,
+      });
+      if (!accepted) {
+        showPermissions();
+        return;
+      }
+    }
+    showPermissions(true);
+    try {
+      permissions = await apiFetch<HostPermissions>('/api/settings/permissions', {
+        method: 'PUT',
+        body: JSON.stringify({ ...permissions, [id]: on }),
+      });
+      onHostChange({ ...host, permissions });
+      showToast(tr.saved, 'success');
+    } catch (err) {
+      showToast(describeError(tr, err), 'error');
+    }
+    showPermissions();
+  };
+  switches.forEach((el) => {
+    el.onchange = () => void savePermission(el.dataset.permission as Permission, el.checked);
   });
+  showPermissions();
 
   return () => {};
 }
