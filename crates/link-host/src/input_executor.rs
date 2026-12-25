@@ -88,6 +88,33 @@ impl ExecutorPayload {
     }
 }
 
+/// How an event relates to a pointer move that is still waiting.
+enum PointerUse {
+    /// It happens wherever the pointer is, so the move has to come first.
+    Current,
+    /// It says itself where it happens. The older move would only pull the pointer back.
+    Own,
+    None,
+}
+
+impl ExecutorPayload {
+    fn pointer_use(&self) -> PointerUse {
+        match self {
+            Self::MouseButtonWithPos { pos: Some(_), .. }
+            | Self::RawEvent(InputEvent::MouseMoveAbs { .. }) => PointerUse::Own,
+            Self::MouseButtonWithPos { pos: None, .. }
+            | Self::MouseMoveRel { .. }
+            | Self::MouseScroll { .. }
+            | Self::RawEvent(
+                InputEvent::MouseButton { .. }
+                | InputEvent::MouseMoveRel { .. }
+                | InputEvent::MouseScroll { .. },
+            ) => PointerUse::Current,
+            _ => PointerUse::None,
+        }
+    }
+}
+
 impl std::fmt::Debug for ExecutorPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -163,6 +190,37 @@ struct ExecutorQueueState {
     reliable: VecDeque<QueuedReliable>,
     latest_move: Option<QueuedMove>,
     shutdown: bool,
+}
+
+impl ExecutorQueueState {
+    /// Queues an event. Moves wait in a mailbox that events overtake, so the waiting one is settled
+    /// here; otherwise a tap would land where the pointer was before. Returns whether it was dropped.
+    fn push(&mut self, item: QueuedReliable) -> bool {
+        let mut superseded = false;
+        match item.payload.pointer_use() {
+            PointerUse::Current => {
+                if let Some(mv) = self.latest_move.take() {
+                    self.reliable.push_back(QueuedReliable {
+                        epoch: Some(mv.epoch),
+                        seq: mv.seq,
+                        client_ts_ms: mv.client_ts_ms,
+                        enqueued_at: mv.enqueued_at,
+                        payload: ExecutorPayload::RawEvent(InputEvent::MouseMoveAbs {
+                            x: mv.x,
+                            y: mv.y,
+                            display_id: mv.display_id,
+                        }),
+                        ack_tx: mv.ack_tx,
+                        done_tx: None,
+                    });
+                }
+            }
+            PointerUse::Own => superseded = self.latest_move.take().is_some(),
+            PointerUse::None => {}
+        }
+        self.reliable.push_back(item);
+        superseded
+    }
 }
 
 pub struct InputExecutor {
@@ -270,7 +328,7 @@ impl InputExecutor {
                 self.dropped_reliable.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            st.reliable.push_back(QueuedReliable {
+            let superseded = st.push(QueuedReliable {
                 epoch: Some(epoch),
                 seq,
                 client_ts_ms,
@@ -279,6 +337,9 @@ impl InputExecutor {
                 ack_tx,
                 done_tx: None,
             });
+            if superseded {
+                self.coalesced_moves.fetch_add(1, Ordering::Relaxed);
+            }
             cv.notify_one();
             return true;
         }
@@ -295,7 +356,7 @@ impl InputExecutor {
             if st.shutdown {
                 return;
             }
-            st.reliable.push_back(QueuedReliable {
+            st.push(QueuedReliable {
                 epoch: None,
                 seq: 0,
                 client_ts_ms: 0,
@@ -610,11 +671,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn releases_survive_a_full_queue_and_a_leaving_viewer() {
+    type Seen = Arc<Mutex<Vec<InputEvent>>>;
+
+    fn gated_executor(
+        epoch: &Arc<AtomicU64>,
+    ) -> (InputExecutor, std::sync::mpsc::Sender<()>, Seen) {
         let (open_gate, gate) = std::sync::mpsc::channel();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let epoch = Arc::new(AtomicU64::new(1));
+        let seen = Seen::default();
         let exec = InputExecutor::new(
             Box::new(GatedInjector {
                 gate,
@@ -622,8 +685,56 @@ mod tests {
                 seen: Arc::clone(&seen),
             }),
             Arc::new(MemoryClipboard::default()),
-            Arc::clone(&epoch),
+            Arc::clone(epoch),
         );
+        (exec, open_gate, seen)
+    }
+
+    #[test]
+    fn a_click_lands_where_the_pointer_was_sent_before() {
+        let button = |down: bool, pos: Option<(f64, f64)>| ExecutorPayload::MouseButtonWithPos {
+            button: MouseBtn::Left,
+            down,
+            pos,
+            display_id: None,
+        };
+        let epoch = Arc::new(AtomicU64::new(1));
+        let (exec, open_gate, seen) = gated_executor(&epoch);
+        assert!(exec.submit_reliable(1, 0, 0, key("ShiftLeft", true), None));
+
+        // A tap: the pointer goes there, then the button without a position.
+        exec.submit_move(1, 0, 0, 0.1, 0.1, None, None);
+        exec.submit_move(1, 0, 0, 0.2, 0.2, None, None);
+        assert!(exec.submit_reliable(1, 0, 0, button(true, None), None));
+        assert!(exec.submit_reliable(1, 0, 0, button(false, None), None));
+        // A click that says where it happens must not be followed by the older move.
+        exec.submit_move(1, 0, 0, 0.3, 0.3, None, None);
+        assert!(exec.submit_reliable(1, 0, 0, button(true, Some((0.4, 0.4))), None));
+        assert!(exec.submit_reliable(1, 0, 0, button(false, Some((0.4, 0.4))), None));
+        open_gate.send(()).unwrap();
+        exec.submit_sync_event(&InputEvent::ImeToggle);
+
+        let seen: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                InputEvent::MouseMoveAbs { x, .. } => Some(format!("move {x}")),
+                InputEvent::MouseButton { down: true, .. } => Some("down".into()),
+                InputEvent::MouseButton { down: false, .. } => Some("up".into()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            ["move 0.2", "down", "up", "move 0.4", "down", "move 0.4", "up"]
+        );
+    }
+
+    #[test]
+    fn releases_survive_a_full_queue_and_a_leaving_viewer() {
+        let epoch = Arc::new(AtomicU64::new(1));
+        let (exec, open_gate, seen) = gated_executor(&epoch);
         assert!(exec.submit_reliable(1, 0, 0, key("ShiftLeft", true), None));
         // The worker takes a few events with it before it blocks; fill whatever is left.
         while exec.submit_reliable(1, 0, 0, key("KeyA", true), None) {}
