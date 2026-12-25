@@ -12,6 +12,7 @@ import {
   formatBytes,
   HostInfo,
 } from '../api';
+import { onBack } from '../back';
 import { describeError } from '../errors';
 import { fill, Lang, t, Translations } from '../i18n';
 import { icon, IconName } from '../icons';
@@ -649,6 +650,12 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
     e.preventDefault();
   };
   window.addEventListener('keydown', onKey);
+  const forgetBack = onBack(() => {
+    if (selected.size > 0) selectAll(false);
+    else if (parentPath) void load(parentPath);
+    else return false;
+    return true;
+  });
 
   // --- Start --------------------------------------------------------------------------------------
 
@@ -671,6 +678,7 @@ export function mountFilesView(container: HTMLElement, host: HostInfo, lang: Lan
     disposed = true;
     window.clearTimeout(searchTimer);
     window.removeEventListener('keydown', onKey);
+    forgetBack();
     uploads.onProgress = () => {};
     uploads.onSaved = () => {};
   };

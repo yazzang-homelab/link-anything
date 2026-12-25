@@ -8,6 +8,7 @@ import {
   ResumeState,
   VideoItem,
 } from '../api';
+import { onBack } from '../back';
 import { describeError } from '../errors';
 import { fill, Lang, t, Translations } from '../i18n';
 import { icon } from '../icons';
@@ -170,10 +171,7 @@ export function mountVideoView(container: HTMLElement, host: HostInfo, lang: Lan
     video.onloadedmetadata = () => video.videoWidth === 0 && showProblem();
     video.onpause = () => void savePosition();
 
-    player.querySelector<HTMLElement>('#v-close')!.onclick = async () => {
-      await stop();
-      void loadLibrary();
-    };
+    player.querySelector<HTMLElement>('#v-close')!.onclick = closePlayer;
     player.querySelector<HTMLElement>('[data-convert]')?.addEventListener('click', () => play(item, true));
     player.querySelectorAll<HTMLElement>('[data-skip]').forEach((button) => {
       button.onclick = () => (video.currentTime = Math.max(0, video.currentTime + Number(button.dataset.skip)));
@@ -208,6 +206,16 @@ export function mountVideoView(container: HTMLElement, host: HostInfo, lang: Lan
     video.focus({ preventScroll: true });
   };
 
+  const closePlayer = async () => {
+    await stop();
+    void loadLibrary();
+  };
+  const forgetBack = onBack(() => {
+    if (!playing) return false;
+    void closePlayer();
+    return true;
+  });
+
   const showNote = (html: string) => (grid.innerHTML = `<div class="empty-state">${html}</div>`);
   const loadLibrary = async () => {
     if (items.length === 0) showNote(`<p>${escapeHtml(tr.loading)}</p>`);
@@ -241,6 +249,7 @@ export function mountVideoView(container: HTMLElement, host: HostInfo, lang: Lan
 
   return () => {
     disposed = true;
+    forgetBack();
     void stop();
   };
 }

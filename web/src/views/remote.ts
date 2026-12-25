@@ -1,4 +1,5 @@
 import { DisplayInfo, escapeHtml, fetchRemoteDisplays, HostInfo, TransportMode } from '../api';
+import { onBack } from '../back';
 import { copyText } from '../clipboard';
 import { LinkPhase, LinkSupervisor } from '../connection';
 import { describeError } from '../errors';
@@ -900,6 +901,13 @@ export function mountRemoteView(
     button.classList.toggle('primary', open);
   });
   pill.addEventListener('pointerdown', dimPill);
+  const forgetBack = onBack(() => {
+    if (keyboard.isOpen) keyboard.close();
+    else if (sheetOpen) setSheet(false);
+    else if (panel) togglePanel(panel);
+    else return false;
+    return true;
+  });
   $('ms-tabs').onclick = (e) => {
     const target = (e.target as HTMLElement).closest<HTMLElement>('[data-ms-tab]');
     if (target) hooks.onSwitchTab(target.dataset.msTab as Tab);
@@ -961,6 +969,7 @@ export function mountRemoteView(
     window.removeEventListener('resize', onResize);
     window.removeEventListener('keydown', onKeyDown, true);
     window.removeEventListener('keyup', onKeyUp, true);
+    forgetBack();
     document.body.classList.remove('mobile-immersive');
     stageObserver.disconnect();
     overlay.dispose();

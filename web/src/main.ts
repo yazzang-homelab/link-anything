@@ -8,6 +8,7 @@ import {
   setLoginRejectedHandler,
   setSavedToken,
 } from './api';
+import { installBack, onBack } from './back';
 import { Gate } from './gate';
 import { applyDocumentLang, detectLang, Lang, setLang, t, Translations } from './i18n';
 import { icon, IconName } from './icons';
@@ -28,6 +29,8 @@ const TABS: Array<{ id: Tab; icon: IconName; label: keyof Translations }> = [
   { id: 'devices', icon: 'users', label: 'tabDevices' },
   { id: 'settings', icon: 'settings', label: 'tabSettings' },
 ];
+
+const APP_NAME = 'Link Anything';
 
 /** Pauses between the attempts to reach a PC that does not answer. */
 const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
@@ -148,6 +151,7 @@ function useLang(next: Lang): void {
 
 function closeShell(): void {
   hostInfo = null;
+  document.title = APP_NAME;
   cleanupView?.();
   cleanupView = null;
   app.classList.remove('remote-open');
@@ -155,6 +159,8 @@ function closeShell(): void {
 
 function openShell(host: HostInfo): void {
   hostInfo = host;
+  // The apps use the name for their list of PCs.
+  document.title = `${host.name} – ${APP_NAME}`;
   renderShell();
 }
 
@@ -292,6 +298,13 @@ function mountTab(): void {
       break;
   }
 }
+
+installBack(() => hostInfo !== null);
+onBack(() => {
+  if (!hostInfo || activeTab === 'remote') return false;
+  selectTab('remote');
+  return true;
+});
 
 initTheme();
 applyDocumentLang(lang);

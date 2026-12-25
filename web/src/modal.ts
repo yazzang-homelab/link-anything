@@ -1,4 +1,5 @@
 import { escapeHtml } from './api';
+import { onBack } from './back';
 import { icon } from './icons';
 
 export interface ModalOptions {
@@ -41,6 +42,7 @@ export function openModal(host: HTMLElement, opts: ModalOptions): Modal {
     if (!open) return;
     open = false;
     window.removeEventListener('keydown', onKey, true);
+    forgetBack();
     backdrop.remove();
     if (prevFocus?.isConnected) prevFocus.focus({ preventScroll: true });
     opts.onClose?.();
@@ -69,6 +71,10 @@ export function openModal(host: HTMLElement, opts: ModalOptions): Modal {
     }
   };
   window.addEventListener('keydown', onKey, true);
+  const forgetBack = onBack(() => {
+    close();
+    return true;
+  });
 
   backdrop.addEventListener('mousedown', (e) => {
     if (e.target === backdrop) close();
