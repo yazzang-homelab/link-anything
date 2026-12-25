@@ -9,12 +9,17 @@ use anyhow::Result;
 use axum_server::accept::Accept;
 use axum_server::tls_rustls::RustlsConfig;
 use rcgen::{generate_simple_self_signed, CertifiedKey};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::write_atomic;
+
+/// The first byte of every TLS connection.
+const TLS_HANDSHAKE: u8 = 0x16;
+/// Browsers send less than this when they ask for a page.
+const MAX_REQUEST_HEAD: usize = 16 * 1024;
 
 /// Server TLS stream wrapper that ensures a TLS `close_notify` alert is flushed to the kernel
 /// socket buffer on drop even when higher-level upgraded protocols (such as `axum::extract::ws::WebSocket`
@@ -101,6 +106,7 @@ impl Drop for CloseNotifyTlsStream {
 
 /// Custom `axum_server` acceptor that sets `TCP_NODELAY`, performs the rustls handshake with a
 /// 10-second timeout, and yields `CloseNotifyTlsStream` so WebSocket drops still emit TLS `close_notify`.
+/// Whoever forgot the `https://` in front of the address is sent to it.
 #[derive(Clone)]
 pub struct CloseNotifyTlsAcceptor {
     config: RustlsConfig,
@@ -127,7 +133,18 @@ where
         let timeout = self.handshake_timeout;
         Box::pin(async move {
             let _ = stream.set_nodelay(true);
-            let tls_stream = tokio::time::timeout(timeout, acceptor.accept(stream))
+            let handshake = async {
+                let mut first = [0];
+                if stream.peek(&mut first).await? == 1 && first[0] != TLS_HANDSHAKE {
+                    redirect_to_https(stream).await?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "plain HTTP on the encrypted port",
+                    ));
+                }
+                acceptor.accept(stream).await
+            };
+            let tls_stream = tokio::time::timeout(timeout, handshake)
                 .await
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out")
@@ -135,6 +152,44 @@ where
             Ok((CloseNotifyTlsStream::new(tls_stream), service))
         })
     }
+}
+
+/// Answers a plain HTTP request with the encrypted address of the same page.
+async fn redirect_to_https(mut stream: TcpStream) -> io::Result<()> {
+    let mut head = Vec::new();
+    let mut buf = [0; 2048];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut buf).await?;
+        head.extend_from_slice(&buf[..n]);
+        if n == 0 || head.len() > MAX_REQUEST_HEAD {
+            return Ok(());
+        }
+    }
+    let Some(address) = https_address(&String::from_utf8_lossy(&head)) else {
+        return Ok(());
+    };
+    // Not for ever: the encryption can be switched off again.
+    let answer = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {address}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(answer.as_bytes()).await?;
+    stream.shutdown().await
+}
+
+/// The encrypted address of what a plain HTTP request asks for.
+fn https_address(head: &str) -> Option<String> {
+    let mut lines = head.split("\r\n");
+    let path = lines.next()?.split(' ').nth(1)?;
+    let host = lines.find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("host").then(|| value.trim())
+    })?;
+    let is_host = |c: char| c.is_ascii_alphanumeric() || ".-_:[]".contains(c);
+    let valid = path.starts_with('/')
+        && path.chars().all(|c| c.is_ascii_graphic())
+        && !host.is_empty()
+        && host.chars().all(is_host);
+    valid.then(|| format!("https://{host}{path}"))
 }
 
 #[allow(deprecated)] // Only because it lacks post-quantum algorithms.
@@ -189,5 +244,56 @@ mod tests {
         assert!(cfg.is_ok(), "TLS config init failed: {:?}", cfg.err());
         assert!(dir.path().join("cert.pem").exists());
         assert!(dir.path().join("key.pem").exists());
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_sent_to_the_encrypted_address() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = load_or_create_tls_config(dir.path()).await.expect("TLS");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let host = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            build_tls_acceptor(config).accept(stream, ()).await.is_err()
+        });
+
+        let mut browser = TcpStream::connect(address).await.expect("connect");
+        for part in [
+            "GET /?a=1 HTTP/1.1\r\nAccept: */*\r\nhost: my-pc.lo",
+            "cal:8484\r\n\r\n",
+        ] {
+            browser.write_all(part.as_bytes()).await.expect("send");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut answer = String::new();
+        browser.read_to_string(&mut answer).await.expect("answer");
+        assert!(answer.starts_with("HTTP/1.1 307 "), "{answer}");
+        assert!(
+            answer.contains("\r\nLocation: https://my-pc.local:8484/?a=1\r\n"),
+            "{answer}"
+        );
+        assert!(
+            host.await.expect("host"),
+            "it must not count as a TLS connection"
+        );
+    }
+
+    #[test]
+    fn only_a_proper_request_is_redirected() {
+        let address = |request: &str, host: &str| {
+            https_address(&format!("{request}\r\nHost: {host}\r\n\r\n"))
+        };
+        assert_eq!(
+            address("GET /files HTTP/1.1", "[fd7a::1]:8484").as_deref(),
+            Some("https://[fd7a::1]:8484/files")
+        );
+        assert_eq!(address("GET /files HTTP/1.1", "evil.test/x?"), None);
+        assert_eq!(address("GET http://other.test/ HTTP/1.1", "pc:8484"), None);
+        assert_eq!(address("GET /a\u{1}b HTTP/1.1", "pc:8484"), None);
+        assert_eq!(address("GET / HTTP/1.1", ""), None);
+        assert_eq!(https_address("GET / HTTP/1.0\r\n\r\n"), None);
+        assert_eq!(https_address("nonsense"), None);
     }
 }

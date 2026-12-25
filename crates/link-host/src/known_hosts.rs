@@ -199,6 +199,11 @@ async fn health(client: &reqwest::Client, base_url: &str) -> Result<(), String> 
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    // An encrypted host answers plain HTTP with its encrypted address, which is asked separately.
+    let scheme = response.url().scheme();
+    if !base_url.starts_with(&format!("{scheme}://")) {
+        return Err(format!("sent on to {scheme}"));
+    }
     match response.status() {
         status if status.is_success() => Ok(()),
         status => Err(format!("HTTP {status}")),
@@ -257,7 +262,7 @@ impl ServerCertVerifier for Verifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::load_or_create_tls_config;
+    use crate::tls::{build_tls_acceptor, load_or_create_tls_config};
     use axum::routing::get;
     use axum::Router;
 
@@ -281,7 +286,8 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let https = url.replace("http:", "https:");
         tokio::spawn(
-            axum_server::from_tcp_rustls(listener, certificate.clone())
+            axum_server::from_tcp(listener)
+                .acceptor(build_tls_acceptor(certificate.clone()))
                 .serve(healthy().into_make_service()),
         );
 

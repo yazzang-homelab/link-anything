@@ -186,13 +186,7 @@ pub async fn discover_all_peers(own_id: String) -> Vec<DiscoveredPeer> {
         tokio::task::spawn_blocking(|| discover_lan_hosts(900)),
         tokio::task::spawn_blocking(discover_tailscale_peers),
     );
-    // Only asks whether a host is there; nothing secret is sent.
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(800))
-        .danger_accept_invalid_certs(true)
-        .no_proxy()
-        .build()
-        .unwrap_or_default();
+    let client = probe_client(Duration::from_millis(800));
 
     let lan = lan_res
         .unwrap_or_default()
@@ -232,6 +226,18 @@ pub async fn discover_all_peers(own_id: String) -> Vec<DiscoveredPeer> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     peers
+}
+
+/// Only asks whether a host is there; nothing secret is sent.
+fn probe_client(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .danger_accept_invalid_certs(true)
+        // An encrypted host sends plain requests on, but it has to be listed as encrypted.
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap_or_default()
 }
 
 /// Fills in the address at which `peer` answers. A computer announces all its addresses, also those of
@@ -369,19 +375,19 @@ mod tests {
         assert_eq!(base_url(true, "10.0.0.2", 8484), "https://10.0.0.2:8484");
     }
 
-    #[tokio::test]
-    async fn the_address_that_answers_is_used() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+    fn healthy() -> axum::Router {
         let health = || async { r#"{"status":"ok","version":"0.7.0"}"# };
-        let app = axum::Router::new().route("/api/health", axum::routing::get(health));
-        tokio::spawn(async move { axum::serve(listener, app).await });
+        axum::Router::new().route("/api/health", axum::routing::get(health))
+    }
+
+    /// Looks for a host on `port` that was announced with or without encryption.
+    async fn find(port: u16, tls: bool) -> DiscoveredPeer {
         let peer = DiscoveredPeer {
             name: "pc".into(),
             os: OsKind::Linux,
             address: String::new(),
             port,
-            tls: true,
+            tls,
             source: PeerSource::LanMdns,
             online_tailscale: true,
             host_running: false,
@@ -389,13 +395,36 @@ mod tests {
         };
         // Nothing listens on the first one, as with the bridge of a container.
         let addresses = vec!["127.0.0.9".to_string(), "127.0.0.1".into()];
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap();
-        let found = find_host(&client, peer, addresses).await.unwrap();
+        let client = probe_client(Duration::from_secs(3));
+        find_host(&client, peer, addresses).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_address_that_answers_is_used() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, healthy()).await });
+        let found = find(port, true).await;
         assert!(found.host_running);
         assert_eq!(found.url(), format!("http://127.0.0.1:{port}"));
         assert_eq!(found.host_version.as_deref(), Some("0.7.0"));
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_host_is_listed_as_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::tls::load_or_create_tls_config(dir.path())
+            .await
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(
+            axum_server::from_tcp(listener)
+                .acceptor(crate::tls::build_tls_acceptor(config))
+                .serve(healthy().into_make_service()),
+        );
+        let found = find(port, false).await;
+        assert!(found.host_running);
+        assert_eq!(found.url(), format!("https://127.0.0.1:{port}"));
     }
 }
