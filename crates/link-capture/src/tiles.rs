@@ -249,20 +249,31 @@ impl<'a> Pixels<'a> {
             .map(move |y| &self.data[y * self.stride + from..][..length])
     }
 
-    /// In text and windows, a pixel is mostly the same as the one beside it, or quite different. In
-    /// photos and soft gradients it is often almost the same.
-    fn is_photo(self, area: Area) -> bool {
-        let (mut same, mut almost, mut all) = (0, 0, 0);
-        for row in self.rows(area).step_by(4) {
-            let row = row.as_chunks::<4>().0;
-            for (a, b) in row.iter().zip(&row[1..]) {
-                let difference = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
-                same += u32::from(difference == 0);
-                almost += u32::from(difference <= 4);
-                all += 1;
+    /// Photos and soft gradients change little by little, or everywhere. In text and windows, a pixel
+    /// is mostly the same as the one beside or above it. Where the edges of letters are colored, some
+    /// are almost the same as the paper, but the next one is not.
+    fn is_photo(self, tile: Area) -> bool {
+        let difference = |a: &[u8; 4], b: &[u8; 4]| {
+            let colors = (0..3).map(|c| a[c].abs_diff(b[c]));
+            colors.max().unwrap_or(0)
+        };
+        let (mut soft, mut new, mut all) = (0, 0, 0);
+        for (above, row) in self.rows(tile).zip(self.rows(tile).skip(1)).step_by(4) {
+            let (above, row) = (above.as_chunks::<4>().0, row.as_chunks::<4>().0);
+            let mut steps = [0; TILE_SIZE as usize];
+            let steps = &mut steps[1..row.len()];
+            for (step, pair) in steps.iter_mut().zip(row.windows(2)) {
+                *step = difference(&pair[0], &pair[1]);
             }
+            for near in steps.windows(3) {
+                soft += u32::from(near[1] > 0 && near.iter().all(|step| *step <= 4));
+            }
+            for (step, (above, here)) in steps.iter().zip(above.iter().zip(row).skip(1)) {
+                new += u32::from(*step > 0 && difference(above, here) > 0);
+            }
+            all += steps.len() as u32;
         }
-        (almost - same) * 20 > all || same * 5 < all * 2
+        soft * 20 > all || new * 5 > all * 3
     }
 }
 
@@ -502,6 +513,7 @@ impl TileDeltaEncoder {
     }
 
     /// Sends photos again in good quality that have stopped moving, but not more than `tiles` tiles.
+    /// Text that was scrolled to where a photo was is sent as it is.
     pub fn refine(
         &mut self,
         tiles: usize,
@@ -518,8 +530,14 @@ impl TileDeltaEncoder {
             *since = None;
             *chosen = true;
         }
-        let areas = self.grid.join(|i| chosen[i]).into_iter();
-        let areas: Vec<(Area, Coding)> = areas.map(|area| (area, Coding::GoodJpeg)).collect();
+        let (grid, shown) = (self.grid, self.shown());
+        let photo: Vec<bool> = (0..chosen.len())
+            .map(|i| chosen[i] && shown.is_photo(grid.tile(i)))
+            .collect();
+        let text = grid.join(|i| chosen[i] && !photo[i]).into_iter();
+        let mut areas: Vec<_> = text.map(|area| (area, Coding::Png)).collect();
+        let photos = grid.join(|i| photo[i]).into_iter();
+        areas.extend(photos.map(|area| (area, Coding::GoodJpeg)));
         if areas.is_empty() {
             return Ok(None);
         }
@@ -716,6 +734,7 @@ mod tests {
     }
 
     /// A page of text on the left of `split`, and a photo on the right; both move up by `scrolled`.
+    /// The letters have colored edges, as on Windows.
     fn desktop(width: u32, height: u32, split: u32, scrolled: u32) -> RawFrame {
         let stride = width * 4 + 64;
         let mut data = vec![0u8; (stride * height) as usize];
@@ -723,13 +742,20 @@ mod tests {
             for x in 0..width {
                 let line = y + scrolled;
                 let color = if x < split {
-                    let in_line = line % 24 < 14 && (x / 9 * 7 + line / 24 * 5) % 11 < 8;
-                    let ink = in_line && (x % 9 / 2 + line % 24 / 3 + x / 9) % 4 < 1;
-                    match (ink, line / 24 % 3) {
-                        (false, _) => [250, 250, 250],
-                        (true, 0) => [20, 20, 20],
-                        (true, 1) => [200, 60, 30],
-                        (true, _) => [30, 40, 190],
+                    let ink = |x: u32| {
+                        let in_line = line % 24 < 14 && (x / 9 * 7 + line / 24 * 5) % 11 < 8;
+                        in_line && (x % 9 / 2 + line % 24 / 3 + x / 9) % 4 < 1
+                    };
+                    let near = |by: u32| (ink(x + by), ink(x.saturating_sub(by)));
+                    match (ink(x), near(1), near(2)) {
+                        (true, ..) => {
+                            [[20, 20, 20], [200, 60, 30], [30, 40, 190]][line as usize / 24 % 3]
+                        }
+                        (_, (true, _), _) => [120, 190, 246],
+                        (_, (_, true), _) => [247, 180, 110],
+                        (_, _, (true, _)) => [247, 249, 250],
+                        (_, _, (_, true)) => [250, 249, 247],
+                        _ => [250, 250, 250],
                     }
                 } else {
                     let wave = |a: f32, b: f32| (x as f32 * a).sin() * (line as f32 * b).cos();
@@ -893,6 +919,28 @@ mod tests {
         assert!(encoder.encode(&last).unwrap().is_none());
         assert_eq!(viewer.error(&last, 0, 640).0, 0);
         assert!(viewer.error(&last, 640, 980).0 <= 12);
+    }
+
+    #[test]
+    fn text_is_exact_where_a_photo_was() {
+        let mut encoder = TileDeltaEncoder::new(60, 1920).with_moves(true);
+        let mut viewer = Viewer::default();
+        let page = |scrolled: u32| {
+            let mut frame = desktop(1280, 720, 1280, scrolled);
+            let photo = desktop(1280, 720, 0, scrolled);
+            // The photo is at the top of the page.
+            let end = (200usize.saturating_sub(scrolled as usize)) * frame.stride as usize;
+            frame.data[..end].copy_from_slice(&photo.data[..end]);
+            frame
+        };
+        for scrolled in (0..=240).step_by(40) {
+            let packet = encoder.encode(&page(scrolled)).unwrap();
+            viewer.show(&packet.expect("another picture"));
+        }
+        assert_eq!(viewer.codecs[0], TILE_CODEC_MOVE);
+        assert!(refine_all(&mut encoder, &mut viewer) > 0);
+        assert!(viewer.codecs.iter().all(|c| *c == TILE_CODEC_PNG));
+        assert_eq!(viewer.error(&page(240), 0, 1280).0, 0);
     }
 
     #[test]
