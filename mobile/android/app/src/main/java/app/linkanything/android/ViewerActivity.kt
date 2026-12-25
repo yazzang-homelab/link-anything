@@ -93,7 +93,6 @@ class ViewerActivity : ComponentActivity() {
     private val chromeClient = ViewerChromeClient()
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
-    private var firstLoadDone = false
     private var mainFrameFailed = false
 
     /** Looks whether a PC that did not answer is back. Exists while the screen is visible. */
@@ -326,12 +325,12 @@ class ViewerActivity : ComponentActivity() {
 
         override fun onPageFinished(view: WebView, url: String?) {
             progress.visibility = View.GONE
-            if (!mainFrameFailed) {
-                firstLoadDone = true
-                loadingOverlay.visibility = View.GONE
-                errorOverlay.visibility = View.GONE
-                webView.requestFocus()
-            }
+            if (mainFrameFailed) return
+            // Until the page is drawn, WebView shows what was there before, such as its own error page.
+            view.postVisualStateCallback(0, object : WebView.VisualStateCallback() {
+                override fun onComplete(requestId: Long) = showPage()
+            })
+            root.postDelayed({ showPage() }, DRAWN_WITHIN_MS)
         }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -473,7 +472,7 @@ class ViewerActivity : ComponentActivity() {
             }
             .setNegativeButton(R.string.cancel) { _, _ ->
                 resolveSsl(hostPort, proceed = false)
-                if (!firstLoadDone) showError(getString(R.string.viewer_cert_rejected))
+                if (loadingOverlay.isVisible) showError(getString(R.string.viewer_cert_rejected))
             }
             .show()
             .also { dialog ->
@@ -494,6 +493,13 @@ class ViewerActivity : ComponentActivity() {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             hide(WindowInsetsCompat.Type.systemBars())
         }
+    }
+
+    private fun showPage() {
+        if (mainFrameFailed || !(loadingOverlay.isVisible || errorOverlay.isVisible)) return
+        loadingOverlay.visibility = View.GONE
+        errorOverlay.visibility = View.GONE
+        webView.requestFocus()
     }
 
     private fun showError(message: String) {
@@ -521,7 +527,7 @@ class ViewerActivity : ComponentActivity() {
 
     private fun retry() {
         errorOverlay.visibility = View.GONE
-        loadingOverlay.visibility = if (firstLoadDone) View.GONE else View.VISIBLE
+        loadingOverlay.visibility = View.VISIBLE
         val current = webView.url
         if (current != null && target.isSameOrigin(current)) webView.reload() else webView.loadUrl(target.url)
     }
@@ -532,7 +538,7 @@ class ViewerActivity : ComponentActivity() {
                 customViewCallback?.onCustomViewHidden()
                 chromeClient.onHideCustomView()
             }
-            errorOverlay.isVisible || !firstLoadDone -> finish()
+            errorOverlay.isVisible || loadingOverlay.isVisible -> finish()
             else -> closeOnPageOrLeave()
         }
     }
@@ -587,6 +593,9 @@ class ViewerActivity : ComponentActivity() {
         private const val EXTRA_NAME = "name"
         private const val WATCH_INTERVAL_MS = 2_000L
         private const val PAGE_ANSWER_MS = 700L
+
+        /** The page is shown after this time even if WebView does not say that it is drawn. */
+        private const val DRAWN_WITHIN_MS = 1_500L
 
         /** What follows the name of the PC in the title of the page (`web/src/main.ts`). */
         private const val TITLE_END = " – Link Anything"

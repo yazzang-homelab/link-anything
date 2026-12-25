@@ -39,7 +39,7 @@ Binary frames from the host on `/ws/remote` (numbers are big-endian):
 - Tiles apply to the picture with the number `base_seq`, one after the other. A viewer that does not have that picture sends `request_keyframe`.
 - A tile may have any size, up to the whole picture.
 - `move` is not a picture. Its data, `x: u16, y: u16`, is the corner in the current picture from where the tile is copied. Only viewers that sent `supports_tile_moves` get it.
-- If `seq` and `base_seq` are equal, the tiles only improve photos that are on the screen already. Such a packet may be left out.
+- If `seq` and `base_seq` are equal, the tiles only improve what is on the screen already: photos that have stopped moving, and what is beside them. Such a packet may be left out.
 
 ### Control messages
 
