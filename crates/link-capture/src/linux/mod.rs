@@ -7,12 +7,11 @@ pub mod wayland_portal;
 pub mod x11;
 
 use std::fs::OpenOptions;
-use std::path::Path;
 use std::sync::Arc;
 
 use link_protocol::OsKind;
 
-use crate::encoder::probe_ffmpeg_and_hw_encoders;
+use crate::encoder::{probe_ffmpeg_and_hw_encoders, probe_working_hw_encoder};
 use crate::headless::HeadlessCapturer;
 use crate::{
     command_exists, AudioCapturer, CaptureBackend, CaptureError, ClipboardProvider, DoctorReport,
@@ -64,31 +63,26 @@ pub fn create_clipboard() -> Arc<dyn ClipboardProvider> {
 }
 
 pub fn diagnose_system() -> DoctorReport {
-    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
-    let display = std::env::var("DISPLAY").ok();
-    let xdg_session = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
-    let portal_ok = wayland_portal::is_screencast_portal_available();
-    let pw_lib_ok = unsafe { libloading::Library::new("libpipewire-0.3.so.0").is_ok() };
-    let uinput_rw = OpenOptions::new()
+    let is_set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let (wayland, display) = (is_set("WAYLAND_DISPLAY"), is_set("DISPLAY"));
+    let x11_ok = display && x11::X11Capturer::connect().is_ok();
+    let portal_ok = wayland
+        && wayland_portal::is_screencast_portal_available()
+        && unsafe { libloading::Library::new("libpipewire-0.3.so.0").is_ok() };
+    let uinput_ok = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/uinput")
         .is_ok();
-    let x11_ok = display.is_some() && x11::X11Capturer::connect().is_ok();
-    let dri_ok = Path::new("/dev/dri/renderD128").exists();
-    let pw_rec = command_exists("pw-record");
-    let wl_clip = command_exists("wl-copy") && command_exists("wl-paste");
-    let (ffmpeg_available, hw_encoders) = probe_ffmpeg_and_hw_encoders();
+    let (ffmpeg_available, _) = probe_ffmpeg_and_hw_encoders();
+    let hw_encoder = probe_working_hw_encoder();
 
-    let capture_backend = if wayland.is_some() && portal_ok && pw_lib_ok {
-        "wayland-portal-pipewire"
-    } else if x11_ok {
-        "x11"
-    } else {
-        "headless"
+    let capture_backend = match (portal_ok, x11_ok) {
+        (true, _) => "wayland-portal-pipewire",
+        (_, true) => "x11",
+        _ => "headless",
     };
-
-    let input_backend = if uinput_rw {
+    let input_backend = if uinput_ok {
         "uinput"
     } else if x11_ok {
         "x11-xtest"
@@ -97,80 +91,80 @@ pub fn diagnose_system() -> DoctorReport {
     } else {
         "disabled"
     };
-
-    let audio_backend = if pw_rec {
+    let audio_backend = if command_exists("pw-record") {
         "pipewire (pw-record)"
     } else if command_exists("parec") {
         "pulseaudio (parec)"
     } else {
         "none"
     };
+    let clipboard_backend = clipboard::LinuxClipboard::detect()
+        .backend_name()
+        .to_string();
 
-    let clip = clipboard::LinuxClipboard::detect();
-    let clipboard_backend = clip.backend_name().to_string();
-
+    let mut checks = Vec::new();
     let mut hints = Vec::new();
-    if !uinput_rw {
-        hints.push(
-            "Grant uinput access for Wayland input injection: sudo usermod -aG input $USER && echo 'KERNEL==\"uinput\", MODE=\"0660\", GROUP=\"input\"' | sudo tee /etc/udev/rules.d/99-link-anything-uinput.rules"
-                .into(),
-        );
-    }
-    if wayland.is_some() && !portal_ok {
-        hints.push(
-            "Install xdg-desktop-portal and compositor portal backend for Wayland ScreenCast."
-                .into(),
-        );
-    }
-    if !ffmpeg_available {
-        hints.push("Install `ffmpeg` to enable on-the-fly MKV/AVI video transmuxing.".into());
-    }
+    let mut check = |label: &str, ok: bool, detail: &str, hint: &str| {
+        checks.push((label.to_string(), ok, detail.to_string()));
+        if !ok {
+            hints.push(hint.to_string());
+        }
+    };
+    check(
+        "Screen capture",
+        if wayland { portal_ok } else { x11_ok },
+        capture_backend,
+        if wayland {
+            "Install PipeWire and xdg-desktop-portal with the backend for your desktop."
+        } else {
+            "Start Link Anything in a desktop session."
+        },
+    );
+    check(
+        "Mouse and keyboard",
+        uinput_ok || (x11_ok && !wayland),
+        input_backend,
+        "Install the .deb package, or the rule for /dev/uinput from the README, and log in again.",
+    );
+    check(
+        "Clipboard",
+        clipboard_backend != "memory",
+        &clipboard_backend,
+        if wayland {
+            "Install wl-clipboard to share the clipboard."
+        } else {
+            "Install xclip to share the clipboard."
+        },
+    );
+    check(
+        "Sound",
+        audio_backend != "none",
+        audio_backend,
+        "Install pipewire-bin or pulseaudio-utils to send the sound.",
+    );
+    check(
+        "Video files of all kinds",
+        ffmpeg_available,
+        "ffmpeg",
+        "Install ffmpeg to play MKV and AVI files on other devices.",
+    );
+    check(
+        "Video encoding on the graphics card",
+        hw_encoder.is_some(),
+        hw_encoder.as_deref().unwrap_or("CPU (OpenH264)"),
+        "It works without, but uses more of the processor. It needs ffmpeg and a graphics driver with video support.",
+    );
 
     DoctorReport {
         os: OsKind::Linux,
-        session_type: format!(
-            "{xdg_session} (WAYLAND_DISPLAY={:?}, DISPLAY={:?})",
-            wayland, display
-        ),
+        session_type: std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into()),
         capture_backend: capture_backend.into(),
         input_backend: input_backend.into(),
         audio_backend: audio_backend.into(),
         clipboard_backend,
         ffmpeg_available,
-        hw_encoders,
-        checks: vec![
-            (
-                "Wayland ScreenCast Portal".into(),
-                portal_ok,
-                "org.freedesktop.portal.ScreenCast".into(),
-            ),
-            (
-                "PipeWire runtime library".into(),
-                pw_lib_ok,
-                "libpipewire-0.3.so.0".into(),
-            ),
-            (
-                "X11 / Xwayland screen capture".into(),
-                x11_ok,
-                format!("DISPLAY={:?}", display),
-            ),
-            (
-                "Kernel /dev/uinput writable".into(),
-                uinput_rw,
-                "/dev/uinput".into(),
-            ),
-            (
-                "GPU render node".into(),
-                dri_ok,
-                "/dev/dri/renderD128".into(),
-            ),
-            ("PipeWire audio recorder".into(), pw_rec, "pw-record".into()),
-            (
-                "Wayland clipboard tools".into(),
-                wl_clip,
-                "wl-copy / wl-paste".into(),
-            ),
-        ],
+        hw_encoders: hw_encoder.into_iter().collect(),
+        checks,
         hints,
     }
 }

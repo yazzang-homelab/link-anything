@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -457,43 +457,96 @@ pub fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
     o[0] == 100 && (64..=127).contains(&o[1])
 }
 
-pub fn collect_host_urls(port: u16, tls: bool) -> Vec<String> {
+/// The addresses at which other devices can open a host that listens on `bind`, the most useful first.
+/// The last one is for this computer itself.
+pub fn collect_host_urls(bind: SocketAddr, tls: bool) -> Vec<String> {
+    let interfaces = local_ip_address::list_afinet_netifas()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(name, ip)| match ip {
+            IpAddr::V4(ip) => Some((name, ip)),
+            IpAddr::V6(_) => None,
+        });
     let scheme = if tls { "https" } else { "http" };
-    let mut tailscale_ips = Vec::new();
-    let mut lan_ips = Vec::new();
-    let mut other_ips = Vec::new();
+    reachable_ips(bind.ip(), interfaces, main_ipv4())
+        .into_iter()
+        .map(|ip| format!("{scheme}://{}", SocketAddr::new(ip, bind.port())))
+        .collect()
+}
 
-    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
-        for (_, ip) in ifaces {
-            if let IpAddr::V4(v4) = ip {
-                if v4.is_loopback() || v4.is_link_local() {
-                    continue;
-                }
-                if is_tailscale_ipv4(v4) {
-                    if !tailscale_ips.contains(&v4) {
-                        tailscale_ips.push(v4);
-                    }
-                } else if v4.is_private() {
-                    if !lan_ips.contains(&v4) {
-                        lan_ips.push(v4);
-                    }
-                } else if !other_ips.contains(&v4) {
-                    other_ips.push(v4);
-                }
-            }
-        }
+/// The address this computer uses towards the internet. Connecting a UDP socket sends nothing.
+fn main_ipv4() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    let anywhere_outside = Ipv4Addr::new(192, 0, 2, 1);
+    socket.connect((anywhere_outside, 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
     }
+}
 
-    tailscale_ips.sort();
-    lan_ips.sort();
-    other_ips.sort();
+/// Networks that exist only inside this computer, for containers and virtual machines.
+fn is_internal_network(interface: &str) -> bool {
+    const PREFIXES: [&str; 17] = [
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "lxc",
+        "lxd",
+        "incus",
+        "podman",
+        "cni",
+        "flannel",
+        "cali",
+        "waydroid",
+        "vmnet",
+        "vboxnet",
+        "bridge1",
+        "virtualbox",
+        "vmware",
+    ];
+    let interface = interface.to_ascii_lowercase();
+    PREFIXES.iter().any(|p| interface.starts_with(p))
+}
 
-    let mut urls = Vec::new();
-    for ip in tailscale_ips.into_iter().chain(lan_ips).chain(other_ips) {
-        urls.push(format!("{scheme}://{ip}:{port}"));
+fn reachable_ips(
+    bind: IpAddr,
+    interfaces: impl IntoIterator<Item = (String, Ipv4Addr)>,
+    main: Option<Ipv4Addr>,
+) -> Vec<IpAddr> {
+    if !bind.is_unspecified() {
+        return vec![bind];
     }
-    urls.push(format!("{scheme}://127.0.0.1:{port}"));
-    urls
+    let mut ranked: Vec<(u8, Ipv4Addr)> = interfaces
+        .into_iter()
+        .filter(|(name, ip)| {
+            // An address in use towards the internet counts, whatever its network is called: with a
+            // virtual switch of Windows, or a bridge, that is how the computer is connected.
+            !ip.is_loopback()
+                && !ip.is_link_local()
+                && (Some(*ip) == main || !is_internal_network(name))
+        })
+        .map(|(_, ip)| {
+            let rank = if is_tailscale_ipv4(ip) {
+                0
+            } else if Some(ip) == main {
+                1
+            } else if ip.is_private() {
+                2
+            } else {
+                3
+            };
+            (rank, ip)
+        })
+        .collect();
+    ranked.sort();
+    ranked.dedup();
+    ranked
+        .into_iter()
+        .map(|(_, ip)| IpAddr::V4(ip))
+        .chain([IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        .collect()
 }
 
 /// Address for the QR code: scanning it opens the viewer and pairs with the one-time code.
@@ -503,8 +556,8 @@ pub fn pairing_url(base: &str, code: &str) -> String {
 }
 
 /// Prints how to connect: the pairing code, the addresses and a QR code to scan.
-pub fn print_host_banner(port: u16, tls: bool, code: &str, relay_url: Option<&str>) {
-    let urls = collect_host_urls(port, tls);
+pub fn print_host_banner(bind: SocketAddr, tls: bool, code: &str, relay_url: Option<&str>) {
+    let urls = collect_host_urls(bind, tls);
 
     println!("\n=======================================================");
     println!("  link-anything Host Active");
@@ -538,6 +591,38 @@ pub fn print_host_banner(port: u16, tls: bool, code: &str, relay_url: Option<&st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_that_other_devices_can_open_come_first() {
+        let v4 = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let interfaces = || {
+            [
+                ("lo", "127.0.0.1"),
+                ("docker0", "172.17.0.1"),
+                ("br-1f2e", "172.18.0.1"),
+                ("lxcbr0", "10.0.3.1"),
+                ("vEthernet (External)", "192.168.0.20"),
+                ("wg0", "10.8.0.2"),
+                ("tailscale0", "100.101.1.2"),
+                ("eth9", "169.254.3.4"),
+            ]
+            .map(|(name, ip)| (name.to_string(), v4(ip)))
+        };
+        let shown = |bind: &str, main: Option<&str>| -> Vec<String> {
+            reachable_ips(bind.parse().unwrap(), interfaces(), main.map(v4))
+                .iter()
+                .map(IpAddr::to_string)
+                .collect()
+        };
+        assert_eq!(
+            shown("0.0.0.0", Some("192.168.0.20")),
+            ["100.101.1.2", "192.168.0.20", "10.8.0.2", "127.0.0.1"]
+        );
+        // The bridge of a computer that is connected through it.
+        assert_eq!(shown("0.0.0.0", Some("10.0.3.1"))[1], "10.0.3.1");
+        assert_eq!(shown("127.0.0.1", None), ["127.0.0.1"]);
+        assert_eq!(shown("192.168.0.20", None), ["192.168.0.20"]);
+    }
     use axum::body::Body;
     use axum::http::Request;
     use futures_util::{SinkExt, StreamExt};

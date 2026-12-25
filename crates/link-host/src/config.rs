@@ -68,19 +68,28 @@ pub struct HostConfig {
     pub capture_backend: String,
     pub arbitration_policy: ArbitrationPolicy,
     pub ui_theme: String,
+    /// "ko", "en" or "zh"; that of the system if missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_language: Option<String>,
+}
+
+/// Saved by versions up to 0.6 on computers whose name they could not find out.
+const UNKNOWN_NAME: &str = "link-anything-host";
+
+/// What this computer is called on its network.
+fn computer_name() -> String {
+    let name = gethostname::gethostname().to_string_lossy().into_owned();
+    match name.trim().trim_end_matches(".local") {
+        "" | "localhost" => UNKNOWN_NAME.into(),
+        name => name.into(),
+    }
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
-        let host_name = std::env::var("HOSTNAME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| "link-anything-host".to_string());
-
         let home = default_home_dir();
         Self {
-            host_name,
+            host_name: computer_name(),
             bind: "0.0.0.0:8484".to_string(),
             tls: false,
             relay_url: None,
@@ -93,6 +102,7 @@ impl Default for HostConfig {
             capture_backend: "auto".to_string(),
             arbitration_policy: ArbitrationPolicy::default(),
             ui_theme: default_ui_theme(),
+            ui_language: None,
         }
     }
 }
@@ -168,12 +178,16 @@ impl HostStore {
             // Never fall back to defaults here: they share the whole home folder without TLS, which
             // may be exactly what the owner had turned off.
             let raw = fs::read_to_string(&cfg_path)?;
-            toml::from_str(&raw).with_context(|| {
+            let mut cfg: HostConfig = toml::from_str(&raw).with_context(|| {
                 format!(
                     "cannot read settings from {}; fix the line below or delete the file to reset",
                     cfg_path.display()
                 )
-            })?
+            })?;
+            if cfg.host_name.trim().is_empty() || cfg.host_name == UNKNOWN_NAME {
+                cfg.host_name = computer_name();
+            }
+            cfg
         } else {
             let cfg = HostConfig::default();
             write_atomic(&cfg_path, &toml::to_string_pretty(&cfg)?, false)?;

@@ -7,6 +7,8 @@ use egui::{
     Margin, Stroke, TextStyle, Visuals,
 };
 
+use super::i18n::{self, Language};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
     Dark,
@@ -145,146 +147,181 @@ pub fn semibold_family() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
-fn load_first_existing(paths: &[&str]) -> Option<Vec<u8>> {
-    for p in paths {
-        if let Ok(bytes) = std::fs::read(p) {
-            if !bytes.is_empty() {
-                return Some(bytes);
-            }
-        }
-    }
-    None
+/// A font file, and which font of it.
+type FontFile = (&'static str, u32);
+
+const LATIN: &[FontFile] = &[
+    ("/usr/share/fonts/truetype/inter/Inter-Regular.ttf", 0),
+    ("/usr/share/fonts/opentype/inter/Inter-Regular.otf", 0),
+    ("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", 0),
+    ("/usr/share/fonts/noto/NotoSans-Regular.ttf", 0),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+    ("C:\\Windows\\Fonts\\segoeui.ttf", 0),
+    ("/System/Library/Fonts/SFNS.ttf", 0),
+    ("/System/Library/Fonts/Supplemental/Arial.ttf", 0),
+];
+const LATIN_BOLD: &[FontFile] = &[
+    ("/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf", 0),
+    ("/usr/share/fonts/truetype/inter/Inter-Bold.ttf", 0),
+    ("/usr/share/fonts/opentype/inter/Inter-SemiBold.otf", 0),
+    ("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf", 0),
+    ("/usr/share/fonts/noto/NotoSans-Bold.ttf", 0),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+    ("C:\\Windows\\Fonts\\seguisb.ttf", 0),
+    ("C:\\Windows\\Fonts\\segoeuib.ttf", 0),
+    ("/System/Library/Fonts/SFNS.ttf", 0),
+];
+const KOREAN: &[FontFile] = &[
+    ("/usr/share/fonts/truetype/nanum/NanumBarunGothic.ttf", 0),
+    ("/usr/share/fonts/truetype/nanum/NanumSquareR.ttf", 0),
+    ("/usr/share/fonts/truetype/nanum/NanumGothic.ttf", 0),
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 1),
+    ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 1),
+    (
+        "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+        1,
+    ),
+    ("/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf", 0),
+    ("C:\\Windows\\Fonts\\malgun.ttf", 0),
+    ("/System/Library/Fonts/AppleSDGothicNeo.ttc", 0),
+];
+const KOREAN_BOLD: &[FontFile] = &[
+    (
+        "/usr/share/fonts/truetype/nanum/NanumBarunGothicBold.ttf",
+        0,
+    ),
+    ("/usr/share/fonts/truetype/nanum/NanumSquareB.ttf", 0),
+    ("/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf", 0),
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 1),
+    ("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", 1),
+    (
+        "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Bold.ttc",
+        1,
+    ),
+    ("C:\\Windows\\Fonts\\malgunbd.ttf", 0),
+    ("/System/Library/Fonts/AppleSDGothicNeo.ttc", 0),
+];
+const CHINESE: &[FontFile] = &[
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+    ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
+    (
+        "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+        2,
+    ),
+    ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+    (
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        0,
+    ),
+    ("C:\\Windows\\Fonts\\msyh.ttc", 0),
+    ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+    ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+];
+const CHINESE_BOLD: &[FontFile] = &[
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 2),
+    ("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", 2),
+    (
+        "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Bold.ttc",
+        2,
+    ),
+    ("C:\\Windows\\Fonts\\msyhbd.ttc", 0),
+    ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+];
+const MONO: &[FontFile] = &[
+    (
+        "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+        0,
+    ),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0),
+    ("C:\\Windows\\Fonts\\consola.ttf", 0),
+    ("/System/Library/Fonts/Menlo.ttc", 0),
+];
+
+fn read_font(path: &str, index: u32) -> Option<FontData> {
+    let bytes = std::fs::read(path).ok().filter(|b| !b.is_empty())?;
+    Some(FontData {
+        index,
+        ..FontData::from_owned(bytes)
+    })
 }
 
-pub fn install_fonts(ctx: &egui::Context) {
+fn first_font(files: &[FontFile]) -> Option<FontData> {
+    files
+        .iter()
+        .find_map(|(path, index)| read_font(path, *index))
+}
+
+/// Any font for a language that this system knows of, where fonts are in unusual places.
+fn font_from_system(language: &str) -> Option<FontData> {
+    if cfg!(not(target_os = "linux")) {
+        return None;
+    }
+    let list = std::process::Command::new("fc-list")
+        .args([
+            &format!(":lang={language}:weight=80"),
+            "-f",
+            "%{file}|%{index}\n",
+        ])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&list.stdout).lines().find_map(|l| {
+        let (path, index) = l.split_once('|')?;
+        // A higher index means a variant of a variable font.
+        read_font(path, index.parse().ok().filter(|i| *i < 0x10000)?)
+    })
+}
+
+/// Loads fonts of this system for the current language. `false` if there is none that can show it.
+pub fn install_fonts(ctx: &egui::Context) -> bool {
     let mut fonts = FontDefinitions::default();
+    let language = i18n::current();
+    let korean = || first_font(KOREAN).or_else(|| font_from_system("ko"));
+    let chinese = || first_font(CHINESE).or_else(|| font_from_system("zh-cn"));
+    // The order decides: both have the characters that are written the same in both languages.
+    let (first, first_bold, second) = match language {
+        Language::Chinese => (chinese(), first_font(CHINESE_BOLD), korean()),
+        Language::Korean => (korean(), first_font(KOREAN_BOLD), None),
+        Language::English => (korean(), first_font(KOREAN_BOLD), None),
+    };
+    let readable = first.is_some() || language == Language::English;
 
-    let latin_regular_candidates: &[&str] = &[
-        "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
-        "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        "/System/Library/Fonts/SFNS.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-    ];
-    let latin_semibold_candidates: &[&str] = &[
-        "/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf",
-        "/usr/share/fonts/truetype/inter/Inter-Bold.ttf",
-        "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "C:\\Windows\\Fonts\\seguisb.ttf",
-        "C:\\Windows\\Fonts\\segoeuib.ttf",
-        "/System/Library/Fonts/SFNS.ttf",
-    ];
-    let cjk_regular_candidates: &[&str] = &[
-        "/usr/share/fonts/truetype/nanum/NanumBarunGothic.ttf",
-        "/usr/share/fonts/truetype/nanum/NanumSquareR.ttf",
-        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf",
-        "C:\\Windows\\Fonts\\malgun.ttf",
-        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-    ];
-    let cjk_bold_candidates: &[&str] = &[
-        "/usr/share/fonts/truetype/nanum/NanumBarunGothicBold.ttf",
-        "/usr/share/fonts/truetype/nanum/NanumSquareB.ttf",
-        "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
-        "C:\\Windows\\Fonts\\malgunbd.ttf",
-        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-    ];
-    let mono_candidates: &[&str] = &[
-        "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "C:\\Windows\\Fonts\\consola.ttf",
-        "/System/Library/Fonts/Menlo.ttc",
-    ];
+    let mut add = |name: &str, font: Option<FontData>| -> Option<String> {
+        fonts.font_data.insert(name.to_owned(), Arc::new(font?));
+        Some(name.to_owned())
+    };
+    let latin = add("latin", first_font(LATIN));
+    let latin_bold = add("latin_bold", first_font(LATIN_BOLD));
+    let mono = add("mono", first_font(MONO));
+    let east = add("east", first);
+    let east_bold = add("east_bold", first_bold);
+    let second = add("east_second", second);
 
-    let mut prop_prefix: Vec<String> = Vec::new();
-    let mut semi_prefix: Vec<String> = Vec::new();
-    let mut mono_prefix: Vec<String> = Vec::new();
-
-    if let Some(bytes) = load_first_existing(latin_regular_candidates) {
-        fonts.font_data.insert(
-            "studio_latin_reg".to_owned(),
-            Arc::new(FontData::from_owned(bytes)),
-        );
-        prop_prefix.push("studio_latin_reg".to_owned());
-    }
-    if let Some(bytes) = load_first_existing(cjk_regular_candidates) {
-        fonts.font_data.insert(
-            "studio_cjk_reg".to_owned(),
-            Arc::new(FontData::from_owned(bytes)),
-        );
-        prop_prefix.push("studio_cjk_reg".to_owned());
-    }
-
-    if let Some(bytes) = load_first_existing(latin_semibold_candidates) {
-        fonts.font_data.insert(
-            "studio_latin_semi".to_owned(),
-            Arc::new(FontData::from_owned(bytes)),
-        );
-        semi_prefix.push("studio_latin_semi".to_owned());
-    }
-    if let Some(bytes) = load_first_existing(cjk_bold_candidates) {
-        fonts.font_data.insert(
-            "studio_cjk_bold".to_owned(),
-            Arc::new(FontData::from_owned(bytes)),
-        );
-        semi_prefix.push("studio_cjk_bold".to_owned());
-    }
-    // Fallbacks for semibold family
-    for name in &prop_prefix {
-        if !semi_prefix.contains(name) {
-            semi_prefix.push(name.clone());
-        }
-    }
-
-    if let Some(bytes) = load_first_existing(mono_candidates) {
-        fonts.font_data.insert(
-            "studio_mono".to_owned(),
-            Arc::new(FontData::from_owned(bytes)),
-        );
-        mono_prefix.push("studio_mono".to_owned());
-    }
-
-    // Prepend to Proportional while keeping egui defaults at end
-    let prop_defaults = fonts
-        .families
-        .get(&FontFamily::Proportional)
+    let regular: Vec<String> = [&latin, &east, &second]
+        .into_iter()
+        .flatten()
         .cloned()
-        .unwrap_or_default();
-    let mut new_prop = prop_prefix.clone();
-    new_prop.extend(prop_defaults.iter().cloned());
+        .collect();
+    let default_of = |family| fonts.families.get(&family).cloned().unwrap_or_default();
+    let proportional = [regular.clone(), default_of(FontFamily::Proportional)].concat();
+    let bold = [&latin_bold, &east_bold]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    let semibold = [bold, proportional.clone()].concat();
+    let monospace = [
+        mono.into_iter().collect(),
+        default_of(FontFamily::Monospace),
+        regular,
+    ]
+    .concat();
     fonts
         .families
-        .insert(FontFamily::Proportional, new_prop.clone());
-
-    // Register "semibold" family
-    let mut new_semi = semi_prefix;
-    new_semi.extend(prop_defaults);
-    fonts.families.insert(semibold_family(), new_semi);
-
-    // Prepend to Monospace + CJK fallback at end
-    let mono_defaults = fonts
-        .families
-        .get(&FontFamily::Monospace)
-        .cloned()
-        .unwrap_or_default();
-    let mut new_mono = mono_prefix;
-    new_mono.extend(mono_defaults);
-    if fonts.font_data.contains_key("studio_cjk_reg") {
-        new_mono.push("studio_cjk_reg".to_owned());
-    }
-    fonts.families.insert(FontFamily::Monospace, new_mono);
-
+        .insert(FontFamily::Proportional, proportional);
+    fonts.families.insert(semibold_family(), semibold);
+    fonts.families.insert(FontFamily::Monospace, monospace);
     ctx.set_fonts(fonts);
+    readable
 }
 
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> ThemePalette {

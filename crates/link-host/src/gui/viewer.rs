@@ -28,6 +28,7 @@ use crate::known_hosts::Unreachable;
 
 use super::gl_video::{VideoFrameData, YuvColorSpace, YuvFrame};
 use super::host_api::HostApi;
+use super::i18n::{t, tf};
 
 const MAX_VIDEO_QUEUE_LEN: usize = 3;
 
@@ -56,27 +57,31 @@ pub struct SessionStateSnapshot {
 pub fn capture_state_text(state: CaptureState) -> Option<&'static str> {
     match state {
         CaptureState::Live => None,
-        CaptureState::Locked => Some("상대 PC가 잠겨 있습니다. 잠금을 풀면 화면이 나옵니다."),
-        CaptureState::AwaitingPermission => {
-            Some("상대 PC에 화면 공유를 허용할지 묻는 창이 떠 있습니다. 허용해 주세요.")
-        }
-        CaptureState::Denied => {
-            Some("상대 PC에서 화면 공유를 거부했습니다. 다시 연결하면 한 번 더 묻습니다.")
-        }
-        CaptureState::Unavailable => {
-            Some("상대 PC의 화면을 가져오지 못하고 있습니다. 자동으로 다시 시도합니다.")
-        }
+        CaptureState::Locked => Some(t("상대 PC가 잠겨 있습니다. 잠금을 풀면 화면이 나옵니다.")),
+        CaptureState::AwaitingPermission => Some(t(
+            "상대 PC에 화면 공유를 허용할지 묻는 창이 떠 있습니다. 허용해 주세요.",
+        )),
+        CaptureState::Denied => Some(t(
+            "상대 PC에서 화면 공유를 거부했습니다. 다시 연결하면 한 번 더 묻습니다.",
+        )),
+        CaptureState::Unavailable => Some(t(
+            "상대 PC의 화면을 가져오지 못하고 있습니다. 자동으로 다시 시도합니다.",
+        )),
     }
 }
 
 fn session_end_text(reason: SessionEndReason) -> &'static str {
     match reason {
-        SessionEndReason::Kicked => "상대 PC에서 이 연결을 끊었습니다",
+        SessionEndReason::Kicked => t("상대 PC에서 이 연결을 끝냈습니다."),
         SessionEndReason::Revoked => {
-            "상대 PC에서 이 기기의 등록을 해제했습니다. 다시 연결하려면 새 코드가 필요합니다"
+            t("상대 PC에서 이 기기의 등록을 해제했습니다. 다시 연결하려면 새 코드가 필요합니다.")
         }
-        SessionEndReason::RemoteDisabled => "상대 PC에서 원격 제어를 껐습니다",
+        SessionEndReason::RemoteDisabled => t("상대 PC에서 원격 화면을 껐습니다."),
     }
+}
+
+fn connection_lost() -> String {
+    t("상대 PC와의 연결이 끊어졌습니다. 상대 PC가 꺼졌거나 네트워크가 끊겼을 수 있습니다.").into()
 }
 
 #[derive(Debug, Clone)]
@@ -531,15 +536,12 @@ pub fn is_recoverable_ws_error(err: &WsError) -> bool {
 }
 
 pub fn format_ws_stream_error(err: &WsError) -> String {
-    if is_recoverable_ws_error(err) {
-        "호스트와의 보안 스트림 연결이 예기치 않게 종료되었습니다 (호스트 종료·재시작 또는 네트워크 단절)".to_string()
+    let text = err.to_string();
+    // The text of rustls for a missing goodbye is a link to its documentation.
+    if is_recoverable_ws_error(err) || text.contains("docs.rs/rustls") {
+        connection_lost()
     } else {
-        let raw = err.to_string();
-        if raw.contains("docs.rs/rustls") {
-            "호스트와의 TLS 스트림 오류가 발생했습니다".to_string()
-        } else {
-            format!("스트림 오류: {raw}")
-        }
+        tf!("연결에 문제가 생겼습니다: {error}", error = text)
     }
 }
 
@@ -707,8 +709,7 @@ pub fn connect_remote_session(
         const MAX_WS_RECONNECTS: usize = 3;
         const RECONNECT_BACKOFF_MS: [u64; MAX_WS_RECONNECTS] = [400, 1000, 2000];
         let mut reconnect_attempts = 0usize;
-        let mut last_disconnect_msg =
-            "호스트와의 보안 스트림 연결이 예기치 않게 종료되었습니다".to_string();
+        let mut last_disconnect_msg = connection_lost();
 
         'ws_reconnect: loop {
             if shutdown.load(Ordering::Relaxed) {
@@ -795,7 +796,7 @@ pub fn connect_remote_session(
                     if reconnect_attempts == 0 {
                         set_phase(
                             &phase,
-                            ViewerPhase::Error("초기 Hello 전송 실패".into()),
+                            ViewerPhase::Error(connection_lost()),
                             &ctx,
                         );
                         break;
@@ -877,9 +878,7 @@ pub fn connect_remote_session(
                         }
                         if let Ok(txt) = serde_json::to_string(&ctrl) {
                             if video_out_tx.send(TMsg::Text(txt)).is_err() {
-                                break DisconnectReason::RecoverableDrop(
-                                    "원격 제어 채널이 끊어졌습니다".into(),
-                                );
+                                break DisconnectReason::RecoverableDrop(connection_lost());
                             }
                         }
                     }
@@ -1016,9 +1015,7 @@ pub fn connect_remote_session(
                                 break DisconnectReason::ServerClosed;
                             }
                             None => {
-                                break DisconnectReason::RecoverableDrop(
-                                    "호스트와의 보안 스트림 연결이 예기치 않게 종료되었습니다 (호스트 종료·재시작 또는 네트워크 단절)".into(),
-                                );
+                                break DisconnectReason::RecoverableDrop(connection_lost());
                             }
                             Some(Err(e)) => {
                                 let formatted = format_ws_stream_error(&e);
@@ -1047,7 +1044,7 @@ pub fn connect_remote_session(
                     if !shutdown.load(Ordering::Relaxed) {
                         set_phase(
                             &phase,
-                            ViewerPhase::Error("호스트와의 연결이 종료되었습니다".into()),
+                            ViewerPhase::Error(t("상대 PC와의 연결이 끝났습니다.").into()),
                             &ctx,
                         );
                     }
@@ -1309,7 +1306,9 @@ async fn authenticate_viewer(
     }
 
     if code.trim().is_empty() {
-        bail!("첫 연결 또는 미등록 기기입니다. 10자리 페어링 코드를 입력하세요.");
+        bail!(t(
+            "이 기기는 상대 PC에 등록되어 있지 않습니다. 상대 PC에 표시된 10자리 코드를 입력하세요."
+        ));
     }
 
     let pair = submit_pair_request(client, base_url, store, code).await?;
@@ -1328,11 +1327,11 @@ async fn authenticate_viewer(
 
     for _ in 0..90 {
         if shutdown.load(Ordering::Relaxed) {
-            bail!("연결이 취소되었습니다.");
+            bail!(t("연결을 취소했습니다."));
         }
         tokio::time::sleep(Duration::from_millis(1500)).await;
         if shutdown.load(Ordering::Relaxed) {
-            bail!("연결이 취소되었습니다.");
+            bail!(t("연결을 취소했습니다."));
         }
         let st = poll_pair_status_once(client, base_url, &req_id).await?;
         if st.status == "approved" {
@@ -1340,23 +1339,24 @@ async fn authenticate_viewer(
         }
     }
 
-    bail!("호스트 승인 대기 시간이 초과되었습니다.")
+    bail!(t(
+        "상대 PC에서 승인하지 않아 연결을 끝냈습니다. 다시 연결하면 한 번 더 묻습니다."
+    ))
 }
 
 fn unreachable_phase(e: Unreachable, url: &str) -> ViewerPhase {
     let reason = match e {
         Unreachable::OtherCertificate => {
-            "이 주소의 보안 인증서가 지난번과 다릅니다. 상대 PC에서 Link Anything을 새로 설치했다면 \
-             계속해도 됩니다. 그렇지 않다면 다른 컴퓨터가 대신 응답하는 것일 수 있습니다."
+            t("이 주소의 보안 인증서가 지난번과 다릅니다. 상대 PC에서 Link Anything을 새로 설치했다면 계속해도 됩니다. 그렇지 않다면 다른 컴퓨터가 대신 응답하는 것일 수 있습니다.")
         }
         Unreachable::NotEncrypted => {
-            "지난번에는 암호화해서 연결했는데 지금은 암호화되지 않은 연결만 됩니다. 상대 PC에서 TLS를 \
-             직접 껐다면 계속해도 됩니다. 그렇지 않다면 다른 컴퓨터가 대신 응답하는 것일 수 있습니다."
+            t("지난번에는 암호화해서 연결했는데 지금은 암호화되지 않은 연결만 됩니다. 상대 PC에서 암호화 연결을 직접 껐다면 계속해도 됩니다. 그렇지 않다면 다른 컴퓨터가 대신 응답하는 것일 수 있습니다.")
         }
         Unreachable::NoAnswer(err) => {
-            return ViewerPhase::Error(format!(
-                "호스트에 연결할 수 없습니다 ({url}) — 상대 PC에서 Link Anything 호스트가 실행 중인지, \
-                 네트워크/방화벽을 확인하세요. ({err})"
+            return ViewerPhase::Error(tf!(
+                "{url}에 연결할 수 없습니다. 상대 PC에서 공유를 시작했는지, 같은 네트워크에 있는지 확인하세요. ({error})",
+                url = url,
+                error = err
             ))
         }
     };
@@ -2106,7 +2106,7 @@ mod tests {
             !formatted.contains("docs.rs/rustls"),
             "should not leak raw rustls doc URL: {formatted}"
         );
-        assert!(formatted.contains("예기치 않게 종료"));
+        assert_eq!(formatted, connection_lost());
 
         let reset_err = WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake);
         assert!(is_recoverable_ws_error(&reset_err));
@@ -2119,6 +2119,6 @@ mod tests {
 
         let non_recov = WsError::Utf8;
         assert!(!is_recoverable_ws_error(&non_recov));
-        assert!(format_ws_stream_error(&non_recov).starts_with("스트림 오류:"));
+        assert_ne!(format_ws_stream_error(&non_recov), connection_lost());
     }
 }

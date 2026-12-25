@@ -335,7 +335,7 @@ fn main() -> Result<()> {
 
                 let remote_shutdown = Arc::clone(&state.remote);
                 let app = build_router(state);
-                print_host_banner(addr.port(), use_tls, &code, active_relay.as_deref());
+                print_host_banner(addr, use_tls, &code, active_relay.as_deref());
 
                 if use_tls {
                     let tls_cfg = load_or_create_tls_config(&store.config_dir).await?;

@@ -30,8 +30,16 @@ pub struct DiscoveredPeer {
 
 impl DiscoveredPeer {
     pub fn url(&self) -> String {
-        let scheme = if self.tls { "https" } else { "http" };
-        format!("{scheme}://{}:{}", self.address, self.port)
+        base_url(self.tls, &self.address, self.port)
+    }
+}
+
+fn base_url(tls: bool, address: &str, port: u16) -> String {
+    let scheme = if tls { "https" } else { "http" };
+    if address.contains(':') {
+        format!("{scheme}://[{address}]:{port}")
+    } else {
+        format!("{scheme}://{address}:{port}")
     }
 }
 
@@ -110,6 +118,11 @@ pub fn parse_tailscale_status_json(raw: &str) -> Vec<DiscoveredPeer> {
             "android" => OsKind::Android,
             _ => OsKind::Other,
         };
+        // Phones cannot be controlled, and the servers that Tailscale adds for its "Funnel" are not
+        // anybody's computer.
+        if matches!(os, OsKind::Ios | OsKind::Android) || name == "funnel-ingress-node" {
+            continue;
+        }
 
         peers.push(DiscoveredPeer {
             name,
@@ -166,85 +179,52 @@ pub fn discover_tailscale_peers() -> Vec<DiscoveredPeer> {
     Vec::new()
 }
 
-pub async fn discover_all_peers() -> Vec<DiscoveredPeer> {
+/// Computers on this network and in the tailnet, those that accept connections first. `own_id` is this
+/// computer, which is left out.
+pub async fn discover_all_peers(own_id: String) -> Vec<DiscoveredPeer> {
     let (lan_res, ts_res) = tokio::join!(
         tokio::task::spawn_blocking(|| discover_lan_hosts(900)),
         tokio::task::spawn_blocking(discover_tailscale_peers),
     );
-    let lan_hosts = lan_res.unwrap_or_default();
-    let ts_peers = ts_res.unwrap_or_default();
-
-    let mut merged: HashMap<(String, u16), DiscoveredPeer> = HashMap::new();
-    for h in lan_hosts {
-        if let Some(addr) = h.addresses.first() {
-            merged.insert(
-                (addr.clone(), h.port),
-                DiscoveredPeer {
-                    name: h.name,
-                    os: h.os,
-                    address: addr.clone(),
-                    port: h.port,
-                    tls: h.tls,
-                    source: PeerSource::LanMdns,
-                    online_tailscale: true,
-                    host_running: true,
-                    host_version: Some(h.version),
-                },
-            );
-        }
-    }
-
-    for p in ts_peers {
-        merged
-            .entry((p.address.clone(), p.port))
-            .and_modify(|existing| {
-                existing.online_tailscale = existing.online_tailscale || p.online_tailscale;
-            })
-            .or_insert(p);
-    }
-
-    let mut peers: Vec<DiscoveredPeer> = merged.into_values().collect();
-    if let Ok(client) = reqwest::Client::builder()
+    // Only asks whether a host is there; nothing secret is sent.
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(800))
-        // Only asks whether a host is there; nothing secret is sent.
         .danger_accept_invalid_certs(true)
+        .no_proxy()
         .build()
-    {
-        let probes = peers.iter().enumerate().filter_map(|(idx, p)| {
-            if p.source == PeerSource::LanMdns || p.online_tailscale {
-                let cli = client.clone();
-                let addr = p.address.clone();
-                let port = p.port;
-                let primary_tls = p.tls;
-                Some(async move {
-                    let primary_scheme = if primary_tls { "https" } else { "http" };
-                    if let Some(ver) = probe_peer_health(&cli, primary_scheme, &addr, port).await {
-                        return Some((idx, primary_tls, ver));
-                    }
-                    if !primary_tls {
-                        if let Some(ver) = probe_peer_health(&cli, "https", &addr, port).await {
-                            return Some((idx, true, ver));
-                        }
-                    }
-                    None
-                })
-            } else {
-                None
-            }
-        });
+        .unwrap_or_default();
 
-        for hit in join_all(probes).await.into_iter().flatten() {
-            let (idx, used_tls, ver) = hit;
-            if let Some(peer) = peers.get_mut(idx) {
-                peer.tls = used_tls;
-                peer.host_running = true;
-                if ver.is_some() {
-                    peer.host_version = ver;
-                }
-            }
+    let lan = lan_res
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|h| h.host_id != own_id)
+        .map(|h| {
+            let peer = DiscoveredPeer {
+                name: h.name,
+                os: h.os,
+                address: String::new(),
+                port: h.port,
+                tls: h.tls,
+                source: PeerSource::LanMdns,
+                online_tailscale: true,
+                host_running: false,
+                host_version: Some(h.version),
+            };
+            find_host(&client, peer, h.addresses)
+        });
+    let tailnet = ts_res.unwrap_or_default().into_iter().map(|p| {
+        let addresses = vec![p.address.clone()];
+        find_host(&client, p, addresses)
+    });
+    let (lan, tailnet) = tokio::join!(join_all(lan), join_all(tailnet));
+
+    let mut peers: Vec<DiscoveredPeer> = Vec::new();
+    for peer in lan.into_iter().chain(tailnet).flatten() {
+        let known = |p: &DiscoveredPeer| p.address == peer.address && p.port == peer.port;
+        if !peers.iter().any(known) {
+            peers.push(peer);
         }
     }
-
     peers.sort_by(|a, b| {
         b.host_running
             .cmp(&a.host_running)
@@ -254,13 +234,42 @@ pub async fn discover_all_peers() -> Vec<DiscoveredPeer> {
     peers
 }
 
+/// Fills in the address at which `peer` answers. A computer announces all its addresses, also those of
+/// networks that exist only inside it.
+async fn find_host(
+    client: &reqwest::Client,
+    mut peer: DiscoveredPeer,
+    addresses: Vec<String>,
+) -> Option<DiscoveredPeer> {
+    peer.address = addresses.first()?.clone();
+    if !peer.online_tailscale {
+        return Some(peer);
+    }
+    let attempts = addresses.iter().map(|address| async {
+        for tls in [peer.tls, !peer.tls] {
+            if let Some(version) = probe_peer_health(client, tls, address, peer.port).await {
+                return Some((address.clone(), tls, version));
+            }
+        }
+        None
+    });
+    let answer = join_all(attempts).await.into_iter().flatten().next();
+    if let Some((address, tls, version)) = answer {
+        peer.address = address;
+        peer.tls = tls;
+        peer.host_running = true;
+        peer.host_version = version.or(peer.host_version);
+    }
+    Some(peer)
+}
+
 async fn probe_peer_health(
     client: &reqwest::Client,
-    scheme: &str,
-    addr: &str,
+    tls: bool,
+    address: &str,
     port: u16,
 ) -> Option<Option<String>> {
-    let url = format!("{scheme}://{addr}:{port}/api/health");
+    let url = format!("{}/api/health", base_url(tls, address, port));
     let resp = client.get(url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
@@ -313,6 +322,20 @@ mod tests {
                     "TailscaleIPs": ["100.64.0.15"],
                     "Online": true
                 },
+                "key-phone": {
+                    "ID": "node-phone",
+                    "HostName": "somebodys-phone",
+                    "OS": "iOS",
+                    "TailscaleIPs": ["100.64.0.40"],
+                    "Online": true
+                },
+                "key-funnel": {
+                    "ID": "node-funnel",
+                    "HostName": "funnel-ingress-node",
+                    "OS": "",
+                    "TailscaleIPs": ["fd7a:115c:a1e0::c301:f2b1"],
+                    "Online": true
+                },
                 "key-no-ip": {
                     "ID": "node-empty",
                     "HostName": "no-ip-peer",
@@ -338,5 +361,38 @@ mod tests {
         assert_eq!(peers[2].name, "gamma-mac");
         assert_eq!(peers[2].os, OsKind::MacOs);
         assert!(!peers[2].online_tailscale);
+    }
+
+    #[test]
+    fn ipv6_addresses_are_bracketed() {
+        assert_eq!(base_url(false, "fd7a::1", 8484), "http://[fd7a::1]:8484");
+        assert_eq!(base_url(true, "10.0.0.2", 8484), "https://10.0.0.2:8484");
+    }
+
+    #[tokio::test]
+    async fn the_address_that_answers_is_used() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let health = || async { r#"{"status":"ok","version":"0.7.0"}"# };
+        let app = axum::Router::new().route("/api/health", axum::routing::get(health));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let peer = DiscoveredPeer {
+            name: "pc".into(),
+            os: OsKind::Linux,
+            address: String::new(),
+            port,
+            tls: true,
+            source: PeerSource::LanMdns,
+            online_tailscale: true,
+            host_running: false,
+            host_version: None,
+        };
+        // Nothing listens on the first one, as with the bridge of a container.
+        let addresses = vec!["127.0.0.9".to_string(), "127.0.0.1".into()];
+        let client = reqwest::Client::new();
+        let found = find_host(&client, peer, addresses).await.unwrap();
+        assert!(found.host_running);
+        assert_eq!(found.url(), format!("http://127.0.0.1:{port}"));
+        assert_eq!(found.host_version.as_deref(), Some("0.7.0"));
     }
 }

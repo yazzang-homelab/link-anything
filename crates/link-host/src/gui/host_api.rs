@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::file_commander::{
     TransferDirection, TransferProgress, TransferSourceItem, TransferSummary,
 };
+use super::i18n::tf;
 use crate::client_cli::parse_api_json;
 use crate::files::{OnConflict, PartialFile};
 
@@ -164,7 +165,12 @@ impl HostApi {
         let request = self
             .request(Method::GET, "/api/files/download")
             .query(&[("path", remote_path)]);
-        let stalled = || format!("{}초 동안 데이터가 오지 않았습니다", STALLED.as_secs());
+        let stalled = || {
+            tf!(
+                "{seconds}초 동안 데이터가 오지 않았습니다",
+                seconds = STALLED.as_secs()
+            )
+        };
         let mut response = tokio::time::timeout(STALLED, request.send())
             .await
             .with_context(stalled)??;
@@ -231,7 +237,7 @@ impl HostApi {
             let Some(parent) = remote_dirs.get(parent) else {
                 continue;
             };
-            progress(0, 0, format!("폴더 생성: {name}"));
+            progress(0, 0, tf!("폴더 만드는 중: {name}", name = name));
             match self.create_folder(parent, name, true).await {
                 Ok(created) => {
                     remote_dirs.insert(rel.clone(), created);
@@ -313,13 +319,20 @@ impl HostApi {
         }
         while let Some((remote_dir, local_dir, depth)) = to_list.pop() {
             if depth > MAX_DEPTH {
-                errors.push(format!("최대 폴더 깊이 초과: {remote_dir}"));
+                errors.push(tf!(
+                    "폴더가 너무 깊어 건너뛰었습니다: {path}",
+                    path = remote_dir
+                ));
                 continue;
             }
             let entries = match self.list_dir(&remote_dir, None).await {
                 Ok(list) => list.entries,
                 Err(e) => {
-                    errors.push(format!("원격 폴더 조회 실패 ({remote_dir}): {e}"));
+                    errors.push(tf!(
+                        "폴더를 열지 못했습니다 ({path}): {e}",
+                        path = remote_dir,
+                        e = e
+                    ));
                     continue;
                 }
             };
@@ -343,7 +356,11 @@ impl HostApi {
         for dir in &local_dirs {
             match tokio::fs::create_dir_all(dir).await {
                 Ok(()) => dirs_ok += 1,
-                Err(e) => errors.push(format!("로컬 폴더 생성 실패 ({}): {e}", dir.display())),
+                Err(e) => errors.push(tf!(
+                    "폴더를 만들지 못했습니다 ({path}): {e}",
+                    path = dir.display(),
+                    e = e
+                )),
             }
         }
 
@@ -412,12 +429,15 @@ struct LocalTree {
 impl LocalTree {
     fn walk(&mut self, path: &Path, rel_dir: &[String], depth: usize) {
         if depth > MAX_DEPTH {
-            self.errors
-                .push(format!("최대 폴더 깊이 초과: {}", path.display()));
+            self.errors.push(tf!(
+                "폴더가 너무 깊어 건너뛰었습니다: {path}",
+                path = path.display()
+            ));
             return;
         }
         let Ok(meta) = std::fs::symlink_metadata(path) else {
-            self.errors.push(format!("읽기 실패: {}", path.display()));
+            self.errors
+                .push(tf!("읽지 못했습니다: {path}", path = path.display()));
             return;
         };
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
@@ -433,9 +453,11 @@ impl LocalTree {
                         self.walk(&entry.path(), &dir, depth + 1);
                     }
                 }
-                Err(e) => self
-                    .errors
-                    .push(format!("폴더 열기 실패 ({}): {e}", path.display())),
+                Err(e) => self.errors.push(tf!(
+                    "폴더를 열지 못했습니다 ({path}): {e}",
+                    path = path.display(),
+                    e = e
+                )),
             }
         } else if meta.is_file() {
             self.total_bytes = self.total_bytes.saturating_add(meta.len());

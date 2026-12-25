@@ -3,6 +3,7 @@ use link_protocol::DisplayInfo;
 
 use crate::config::RecentHostEntry;
 
+use super::i18n::{t, tf};
 use super::icons::{draw_icon, os_icon, Icon};
 use super::peers::DiscoveredPeer;
 use super::theme::{self, semibold_family, ThemePalette};
@@ -80,107 +81,119 @@ pub fn build_palette_items(
     recent_hosts: &[RecentHostEntry],
     displays: &[DisplayInfo],
 ) -> Vec<PaletteItem> {
+    let item = |icon, title: &str, subtitle: &str, category, action| PaletteItem {
+        icon,
+        title: title.into(),
+        subtitle: subtitle.into(),
+        category,
+        action,
+    };
+    let go = t("이동");
+    let run = t("실행");
     let mut items = vec![
-        PaletteItem {
-            icon: Icon::Broadcast,
-            title: "호스트 미션 컨트롤".into(),
-            subtitle: "호스트 탭으로 이동".into(),
-            category: "탐색",
-            action: PaletteAction::SwitchTab(ActiveTab::Host),
-        },
-        PaletteItem {
-            icon: Icon::Plug,
-            title: "원격 접속 / 기기 허브".into(),
-            subtitle: "접속 탭으로 이동".into(),
-            category: "탐색",
-            action: PaletteAction::SwitchTab(ActiveTab::Connect),
-        },
-        PaletteItem {
-            icon: Icon::Folder,
-            title: "원격 파일 탐색기".into(),
-            subtitle: "파일 탭으로 이동".into(),
-            category: "탐색",
-            action: PaletteAction::SwitchTab(ActiveTab::Files),
-        },
-        PaletteItem {
-            icon: Icon::Activity,
-            title: "시스템 준비도 진단 (Doctor)".into(),
-            subtitle: "진단 탭으로 이동".into(),
-            category: "탐색",
-            action: PaletteAction::SwitchTab(ActiveTab::Doctor),
-        },
-        PaletteItem {
-            icon: Icon::Power,
-            title: if host_running {
-                "호스트 서버 중지".into()
+        item(
+            Icon::Broadcast,
+            t("이 PC"),
+            t("다른 기기가 이 PC에 접속하게 하기"),
+            go,
+            PaletteAction::SwitchTab(ActiveTab::Host),
+        ),
+        item(
+            Icon::Plug,
+            t("원격 접속"),
+            t("다른 PC의 화면을 보고 조작하기"),
+            go,
+            PaletteAction::SwitchTab(ActiveTab::Connect),
+        ),
+        item(
+            Icon::Folder,
+            t("파일 전송"),
+            t("접속한 PC와 파일 주고받기"),
+            go,
+            PaletteAction::SwitchTab(ActiveTab::Files),
+        ),
+        item(
+            Icon::Activity,
+            t("상태 점검"),
+            t("이 PC에서 무엇이 되는지 확인하기"),
+            go,
+            PaletteAction::SwitchTab(ActiveTab::Doctor),
+        ),
+        item(
+            Icon::Power,
+            if host_running {
+                t("공유 중지")
             } else {
-                "호스트 서버 시작".into()
+                t("공유 시작")
             },
-            subtitle: "로컬 원격 호스트 데몬 토글".into(),
-            category: "빠른 작업",
-            action: PaletteAction::ToggleHost,
-        },
-        PaletteItem {
-            icon: Icon::Sparkles,
-            title: "테마 전환 (Obsidian Dark / Studio Light)".into(),
-            subtitle: "UI 컬러 테마 변경".into(),
-            category: "빠른 작업",
-            action: PaletteAction::ToggleTheme,
-        },
-        PaletteItem {
-            icon: Icon::Refresh,
-            title: "주변 기기 다시 검색".into(),
-            subtitle: "mDNS · Tailscale 피어 스캔".into(),
-            category: "빠른 작업",
-            action: PaletteAction::RefreshPeers,
-        },
-        PaletteItem {
-            icon: Icon::Activity,
-            title: "시스템 진단 다시 실행".into(),
-            subtitle: "캡처 · 인코더 · 네트워크 재점검".into(),
-            category: "빠른 작업",
-            action: PaletteAction::RefreshDoctor,
-        },
+            if host_running {
+                t("접속을 모두 끊고 더 받지 않기")
+            } else {
+                t("다른 기기의 접속 받기")
+            },
+            run,
+            PaletteAction::ToggleHost,
+        ),
+        item(
+            Icon::Refresh,
+            t("주변 PC 다시 찾기"),
+            t("같은 네트워크와 Tailscale에서 찾기"),
+            run,
+            PaletteAction::RefreshPeers,
+        ),
+        item(
+            Icon::Activity,
+            t("다시 검사"),
+            t("화면, 소리, 입력을 다시 확인하기"),
+            run,
+            PaletteAction::RefreshDoctor,
+        ),
+        item(
+            Icon::Sun,
+            t("창 색 바꾸기"),
+            t("밝은 화면과 어두운 화면"),
+            run,
+            PaletteAction::ToggleTheme,
+        ),
     ];
 
     if is_streaming {
-        items.push(PaletteItem {
-            icon: Icon::Fullscreen,
-            title: "전체화면 토글 (F11)".into(),
-            subtitle: "원격 뷰포트 전체화면 전환".into(),
-            category: "뷰포트",
-            action: PaletteAction::ToggleFullscreen,
-        });
-
+        items.push(item(
+            Icon::Fullscreen,
+            t("전체 화면"),
+            "F11",
+            run,
+            PaletteAction::ToggleFullscreen,
+        ));
         for (i, d) in displays.iter().enumerate() {
-            items.push(PaletteItem {
-                icon: Icon::Monitor,
-                title: format!("모니터 {} · {}", i + 1, d.name),
-                subtitle: format!("{}×{} 디스플레이로 전환", d.width, d.height),
-                category: "디스플레이",
-                action: PaletteAction::SelectDisplay(d.id.clone()),
-            });
+            items.push(item(
+                Icon::Monitor,
+                &tf!("모니터 {number} · {name}", number = i + 1, name = d.name),
+                &format!("{}×{}", d.width, d.height),
+                t("모니터"),
+                PaletteAction::SelectDisplay(d.id.clone()),
+            ));
         }
     }
 
     for r in recent_hosts {
-        items.push(PaletteItem {
-            icon: if r.pinned {
+        items.push(item(
+            if r.pinned {
                 Icon::StarFilled
             } else {
                 os_icon(&r.os)
             },
-            title: r.name.clone(),
-            subtitle: format!("최근 접속 · {}", r.url),
-            category: "최근 호스트",
-            action: PaletteAction::ConnectUrl {
+            &r.name,
+            &r.url,
+            t("최근 접속한 PC"),
+            PaletteAction::ConnectUrl {
                 url: r.url.clone(),
                 name: r.name.clone(),
             },
-        });
+        ));
     }
 
-    for p in peers {
+    for p in peers.iter().filter(|p| p.host_running) {
         let src_label = match p.source {
             super::peers::PeerSource::LanMdns => "LAN",
             super::peers::PeerSource::Tailscale => "Tailscale",
@@ -190,7 +203,7 @@ pub fn build_palette_items(
             icon: os_icon(&format!("{:?}", p.os)),
             title: p.name.clone(),
             subtitle: format!("{src_label} · {url}"),
-            category: "발견된 기기",
+            category: t("주변 PC"),
             action: PaletteAction::ConnectUrl {
                 url,
                 name: p.name.clone(),
@@ -301,7 +314,7 @@ pub fn render_command_palette(
                     draw_icon(ui, Icon::Search, 18.0, pal.accent_indigo);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut state.query)
-                            .hint_text("명령, 탭, 호스트, 모니터 검색…")
+                            .hint_text(t("할 일이나 PC 이름으로 찾기"))
                             .frame(false)
                             .desired_width(f32::INFINITY),
                     );
@@ -322,9 +335,7 @@ pub fn render_command_palette(
                 ui.add_space(4.0);
 
                 if filtered.is_empty() {
-                    ui.label(
-                        RichText::new("일치하는 명령이나 기기가 없습니다.").color(pal.text_muted),
-                    );
+                    ui.label(RichText::new(t("찾는 항목이 없습니다.")).color(pal.text_muted));
                 } else {
                     for (idx, item) in filtered.iter().enumerate() {
                         let selected = idx == state.selected_idx;
@@ -419,10 +430,25 @@ mod tests {
     }
 
     #[test]
-    fn palette_filters_tabs_and_peers() {
-        let items = build_palette_items(false, false, &[], &[], &[]);
-        let hits = filter_palette_items(items, "Doctor");
-        assert!(!hits.is_empty());
-        assert!(hits[0].title.contains("Doctor"));
+    fn palette_finds_pages_and_computers_that_accept_connections() {
+        let peer = |name: &str, host_running| DiscoveredPeer {
+            name: name.into(),
+            os: link_protocol::OsKind::Linux,
+            address: "192.168.0.7".into(),
+            port: 8484,
+            tls: false,
+            source: super::super::peers::PeerSource::LanMdns,
+            online_tailscale: false,
+            host_running,
+            host_version: None,
+        };
+        let peers = [peer("office-pc", true), peer("office-tv", false)];
+        let found = |query: &str| -> Vec<String> {
+            let items = build_palette_items(false, false, &peers, &[], &[]);
+            let hits = filter_palette_items(items, query);
+            hits.into_iter().map(|i| i.title).collect()
+        };
+        assert_eq!(found("상태 점검")[0], "상태 점검");
+        assert_eq!(found("office"), ["office-pc"]);
     }
 }

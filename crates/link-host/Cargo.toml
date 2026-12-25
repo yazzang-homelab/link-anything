@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "dep:egui", "dep:openh264", "dep:winit"]
+gui = ["dep:eframe", "dep:egui", "dep:openh264", "dep:sys-locale", "dep:winit"]
 
 [dependencies]
 anyhow.workspace = true
@@ -26,6 +26,7 @@ clap.workspace = true
 eframe = { workspace = true, optional = true }
 egui = { workspace = true, optional = true }
 futures-util.workspace = true
+gethostname.workspace = true
 image.workspace = true
 chardetng.workspace = true
 encoding_rs.workspace = true
@@ -57,6 +58,9 @@ uuid.workspace = true
 webpki-roots.workspace = true
 webrtc.workspace = true
 winit = { workspace = true, optional = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sys-locale = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

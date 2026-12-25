@@ -7,6 +7,13 @@ use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 
 const SERVICE_TYPE: &str = "_link-anything._tcp.local.";
 
+/// Ends the daemon and takes its answer, without which it logs an error.
+fn shut_down(daemon: &ServiceDaemon) {
+    if let Ok(ended) = daemon.shutdown() {
+        let _ = ended.recv_timeout(Duration::from_millis(500));
+    }
+}
+
 pub struct MdnsAdvertiser {
     daemon: ServiceDaemon,
     fullname: String,
@@ -59,7 +66,7 @@ impl MdnsAdvertiser {
         let fullname = info.get_fullname().to_string();
         if let Err(e) = daemon.register(info) {
             tracing::warn!("mDNS registration failed: {e}");
-            let _ = daemon.shutdown();
+            shut_down(&daemon);
             return None;
         }
         tracing::debug!(service = %fullname, port, "mDNS advertisement started");
@@ -70,7 +77,7 @@ impl MdnsAdvertiser {
 impl Drop for MdnsAdvertiser {
     fn drop(&mut self) {
         let _ = self.daemon.unregister(&self.fullname);
-        let _ = self.daemon.shutdown();
+        shut_down(&self.daemon);
     }
 }
 
@@ -80,7 +87,7 @@ pub fn discover_lan_hosts(timeout_ms: u64) -> Vec<DiscoveredHost> {
         return Vec::new();
     };
     let Ok(rx) = daemon.browse(SERVICE_TYPE) else {
-        let _ = daemon.shutdown();
+        shut_down(&daemon);
         return Vec::new();
     };
 
@@ -139,7 +146,7 @@ pub fn discover_lan_hosts(timeout_ms: u64) -> Vec<DiscoveredHost> {
         }
     }
 
-    let _ = daemon.shutdown();
+    shut_down(&daemon);
     found.into_values().collect()
 }
 

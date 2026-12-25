@@ -3,10 +3,12 @@ pub(crate) mod file_commander;
 pub mod gl_video;
 pub mod host_api;
 pub mod hud;
+pub(crate) mod i18n;
 pub mod icon;
 pub mod icons;
 mod ime_toggle_key;
 pub mod peers;
+mod texts;
 pub mod theme;
 pub mod viewer;
 mod views_connect;
@@ -34,7 +36,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::formatted_code;
 use crate::autostart;
-use crate::config::HostStore;
+use crate::config::{now_unix_secs, HostStore};
 use crate::discovery::MdnsAdvertiser;
 use crate::local_admin::{LocalAdminClient, LocalAdminFile};
 use crate::rtc::run_relay_bridge;
@@ -48,7 +50,8 @@ use self::file_commander::{
     TransferSummary,
 };
 use self::gl_video::GlVideoRenderer;
-use self::hud::{render_fullscreen_hud, FullscreenHudState};
+use self::hud::{render_fullscreen_hud, FullscreenHudState, PictureChoices, PictureFacts};
+use self::i18n::{t, tf, Language};
 use self::icons::{draw_icon, Icon};
 use self::peers::{discover_all_peers, DiscoveredPeer};
 use self::theme::{semibold_family, ThemeMode, ThemePalette};
@@ -56,7 +59,8 @@ use self::viewer::{
     connect_remote_session, normalize_target_url, RemoteSessionHandle, ViewerPhase,
 };
 use self::widgets::{
-    icon_button, pill_badge, pulsing_dot, render_toasts, TelemetryHistory, ToastKind, ToastStack,
+    icon_button, pill_badge, pulsing_dot, render_toasts, row_from_right, TelemetryHistory,
+    ToastKind, ToastStack,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -95,7 +99,7 @@ pub(crate) enum PeerFilterMode {
     Tailscale,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum StudioPopover {
     MonitorMap,
     Telemetry,
@@ -121,11 +125,11 @@ impl FileSortMode {
 }
 
 enum AsyncEvent {
+    SystemChecked(DoctorReport),
     PeersDiscovered(Vec<DiscoveredPeer>),
     DisplaysRefreshed(Result<Vec<DisplayInfo>>),
     LocalDirLoaded(Result<FileListResponse>),
     LocalOpFinished {
-        op: &'static str,
         res: Result<String>,
         reload_dir: String,
     },
@@ -149,8 +153,19 @@ pub(crate) struct RunningHost {
     shutdown_tx: Option<oneshot::Sender<()>>,
     tls_handle: Option<axum_server::Handle>,
     relay_task: Option<tokio::task::JoinHandle<()>>,
+    started_with: ConnectionSettings,
     _mdns: Option<MdnsAdvertiser>,
     _local_admin: Option<LocalAdminFile>,
+}
+
+/// Settings that take effect when the host is started.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ConnectionSettings {
+    name: String,
+    bind: String,
+    backend: String,
+    relay: String,
+    tls: bool,
 }
 
 impl RunningHost {
@@ -283,7 +298,8 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<()> {
     let store = HostStore::load_or_init(opts.config_dir.clone())?;
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title("Link Anything · Studio Edition")
+        .with_title("Link Anything")
+        .with_app_id("link-anything")
         .with_inner_size([1240.0, 800.0])
         .with_min_inner_size([840.0, 560.0])
         .with_icon(Arc::new(icon::app_icon_data()));
@@ -300,7 +316,17 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<()> {
         "Link Anything",
         native_options,
         Box::new(move |cc| {
-            theme::install_fonts(&cc.egui_ctx);
+            i18n::choose(
+                store
+                    .config
+                    .read()
+                    .expect("config lock")
+                    .ui_language
+                    .as_deref(),
+            );
+            if !theme::install_fonts(&cc.egui_ctx) {
+                i18n::choose(Some(Language::English.code()));
+            }
             let mode = store
                 .config
                 .read()
@@ -344,6 +370,7 @@ pub(crate) struct LinkAnythingApp {
 
     // Host state
     pub(crate) running_host: Option<RunningHost>,
+    pub(crate) name_input: String,
     pub(crate) bind_input: String,
     pub(crate) backend_input: String,
     pub(crate) relay_input: String,
@@ -401,7 +428,8 @@ pub(crate) struct LinkAnythingApp {
     pub(crate) commander: CommanderState,
 
     // Doctor report cache
-    pub(crate) doctor: DoctorReport,
+    /// `None` while the check is running.
+    pub(crate) doctor: Option<DoctorReport>,
 }
 
 impl LinkAnythingApp {
@@ -419,9 +447,13 @@ impl LinkAnythingApp {
         let backend_input = opts.backend.clone().unwrap_or(cfg.capture_backend);
         let relay_input = opts.relay.clone().or(cfg.relay_url).unwrap_or_default();
         let auto_approve_input = opts.auto_approve || cfg.auto_approve;
+        store
+            .config
+            .write()
+            .expect("config lock")
+            .auto_approve_this_run = opts.auto_approve;
         let tls_input = opts.tls || cfg.tls;
         let permissions = cfg.permissions;
-        let doctor = diagnose_system();
         let (async_tx, async_rx) = mpsc::unbounded_channel();
 
         let initial_tab = if opts.connect_target.is_some() {
@@ -443,6 +475,7 @@ impl LinkAnythingApp {
             async_tx,
             async_rx,
             running_host: None,
+            name_input: cfg.host_name,
             bind_input,
             backend_input,
             relay_input,
@@ -492,7 +525,7 @@ impl LinkAnythingApp {
             frame_events: Vec::new(),
             hud: FullscreenHudState::new(Instant::now()),
             commander: CommanderState::default(),
-            doctor,
+            doctor: None,
         };
 
         app.commander.left.roots = local_roots();
@@ -509,6 +542,7 @@ impl LinkAnythingApp {
             app.start_connect();
         }
         app.trigger_peer_scan();
+        app.check_system();
         app
     }
 
@@ -537,6 +571,7 @@ impl LinkAnythingApp {
             async_tx,
             async_rx,
             running_host: None,
+            name_input: cfg.host_name,
             bind_input: cfg.bind,
             backend_input: cfg.capture_backend,
             relay_input: String::new(),
@@ -586,7 +621,7 @@ impl LinkAnythingApp {
             frame_events: Vec::new(),
             hud: FullscreenHudState::new(Instant::now()),
             commander: CommanderState::default(),
-            doctor: diagnose_system(),
+            doctor: None,
         }
     }
 
@@ -603,29 +638,112 @@ impl LinkAnythingApp {
         let _ = self.store.save_config();
     }
 
-    pub(crate) fn save_host_settings(&mut self) {
-        {
-            let mut cfg = self.store.config.write().expect("config lock");
-            cfg.bind = self.bind_input.trim().to_string();
-            cfg.capture_backend = self.backend_input.trim().to_string();
-            cfg.relay_url = if self.relay_input.trim().is_empty() {
-                None
-            } else {
-                Some(self.relay_input.trim().to_string())
-            };
-            cfg.auto_approve = self.auto_approve_input;
-            cfg.tls = self.tls_input;
-            cfg.permissions = self.permissions.clone();
+    pub(crate) fn change_language(&mut self, language: Language) {
+        i18n::choose(Some(language.code()));
+        if !theme::install_fonts(&self.ctx) {
+            i18n::choose(Some(Language::English.code()));
+            self.push_toast(
+                ToastKind::Error,
+                "This computer has no font for that language.",
+            );
+            return;
         }
-        if let Some(h) = &self.running_host {
-            if !self.permissions.allow_remote {
-                h.state.remote.kick_all_viewers();
+        if let Ok(mut cfg) = self.store.config.write() {
+            cfg.ui_language = Some(language.code().into());
+        }
+        // The new texts are the answer to the click; only a failure needs words.
+        if let Err(e) = self.store.save_config() {
+            self.report_saved(Err(e));
+        }
+    }
+
+    fn report_saved(&mut self, saved: Result<()>) {
+        match saved {
+            Ok(()) => self.push_toast(ToastKind::Success, t("저장했습니다.")),
+            Err(e) => {
+                let e = format!("{e:#}");
+                self.push_toast(ToastKind::Error, tf!("저장하지 못했습니다: {e}", e = e));
             }
         }
-        match self.store.save_config() {
-            Ok(()) => self.push_toast(ToastKind::Success, "호스트 설정을 저장했습니다."),
-            Err(e) => self.push_toast(ToastKind::Error, format!("설정 저장 실패: {e}")),
+    }
+
+    pub(crate) fn save_and_report(&mut self) {
+        let saved = self.store.save_config();
+        self.report_saved(saved);
+    }
+
+    pub(crate) fn apply_permissions(&mut self) {
+        let next = self.permissions.clone();
+        let saved = match &self.running_host {
+            Some(h) => h.state.apply_permissions(next),
+            None => {
+                self.store.config.write().expect("config lock").permissions = next;
+                self.store.save_config()
+            }
+        };
+        self.report_saved(saved);
+    }
+
+    pub(crate) fn saved_connection(&self) -> ConnectionSettings {
+        let cfg = self.store.config.read().expect("config lock");
+        ConnectionSettings {
+            name: cfg.host_name.clone(),
+            bind: cfg.bind.clone(),
+            backend: cfg.capture_backend.clone(),
+            relay: cfg.relay_url.clone().unwrap_or_default(),
+            tls: cfg.tls,
         }
+    }
+
+    /// What is in the text fields, saved or not.
+    pub(crate) fn typed_connection(&self) -> ConnectionSettings {
+        let mut typed = ConnectionSettings {
+            name: self.name_input.trim().into(),
+            bind: self.bind_input.trim().into(),
+            backend: self.backend_input.trim().into(),
+            relay: self.relay_input.trim().into(),
+            tls: self.tls_input,
+        };
+        if typed.name.is_empty() {
+            typed.name = self.saved_connection().name;
+        }
+        typed
+    }
+
+    fn remember_connection(&mut self) -> Result<()> {
+        let typed = self.typed_connection();
+        {
+            let mut cfg = self.store.config.write().expect("config lock");
+            cfg.host_name = typed.name;
+            cfg.bind = typed.bind;
+            cfg.capture_backend = typed.backend;
+            cfg.relay_url = Some(typed.relay).filter(|url| !url.is_empty());
+            cfg.tls = typed.tls;
+        }
+        self.store.save_config()
+    }
+
+    /// Saves the settings of the connection. A running host starts again with them.
+    pub(crate) fn save_connection(&mut self) {
+        if let Err(text) = self.listen_address() {
+            self.push_toast(ToastKind::Error, text);
+        } else if self.running_host.is_some() {
+            self.stop_host();
+            self.start_host();
+        } else {
+            let saved = self.remember_connection();
+            self.report_saved(saved);
+        }
+    }
+
+    fn listen_address(&self) -> Result<SocketAddr, String> {
+        let typed = self.typed_connection().bind;
+        typed.parse().map_err(|_| {
+            tf!(
+                "접속 주소가 올바르지 않습니다: {address} (예: 0.0.0.0:8484)",
+                address = typed
+            )
+        })
     }
 
     pub(crate) fn save_start_at_login(&mut self) {
@@ -633,12 +751,19 @@ impl LinkAnythingApp {
         match autostart::set_enabled(wanted) {
             Ok(()) if wanted => self.push_toast(
                 ToastKind::Success,
-                "이제 로그인하면 최소화된 창으로 시작해 바로 접속을 받습니다.",
+                t("이제 로그인하면 최소화된 창으로 시작해 바로 접속을 받습니다."),
             ),
-            Ok(()) => self.push_toast(ToastKind::Info, "로그인할 때 자동으로 시작하지 않습니다."),
+            Ok(()) => self.push_toast(
+                ToastKind::Info,
+                t("로그인할 때 자동으로 시작하지 않습니다."),
+            ),
             Err(e) => {
                 self.starts_at_login = !wanted;
-                self.push_toast(ToastKind::Error, format!("자동 시작 설정 실패: {e:#}"));
+                let e = format!("{e:#}");
+                self.push_toast(
+                    ToastKind::Error,
+                    tf!("자동 시작을 바꾸지 못했습니다: {e}", e = e),
+                );
             }
         }
     }
@@ -650,11 +775,14 @@ impl LinkAnythingApp {
                 .block_on(LocalAdminClient::connect(&self.store.config_dir))
                 .is_some();
         if running_already {
-            "이 컴퓨터에서 Link Anything이 이미 접속을 받고 있습니다. 다른 창이나 백그라운드 \
-             서비스에서 먼저 중지하세요."
+            t("이 PC에서 Link Anything이 이미 접속을 받고 있습니다. 다른 창이나 백그라운드 서비스에서 먼저 중지하세요.")
                 .into()
         } else {
-            format!("포트 바인딩 실패 ({addr}): {error}")
+            tf!(
+                "{address}에서 접속을 받을 수 없습니다: {error}",
+                address = addr,
+                error = error
+            )
         }
     }
 
@@ -663,19 +791,18 @@ impl LinkAnythingApp {
             return;
         }
         self.host_error = None;
-        self.save_host_settings();
-
-        let addr: SocketAddr = match self.bind_input.trim().parse() {
-            Ok(a) => a,
-            Err(e) => {
-                self.host_error = Some(format!("잘못된 바인드 주소: {e}"));
+        let addr = match self.listen_address() {
+            Ok(addr) => addr,
+            Err(text) => {
+                self.host_error = Some(text);
                 return;
             }
         };
+        if let Err(e) = self.remember_connection() {
+            self.report_saved(Err(e));
+        }
 
-        let listener =
-            std::net::TcpListener::bind(addr).and_then(|l| l.set_nonblocking(true).map(|()| l));
-        let listener = match listener {
+        let listener = match listen(addr) {
             Ok(l) => l,
             Err(e) => {
                 self.host_error = Some(self.why_not_listening(addr, &e));
@@ -685,7 +812,7 @@ impl LinkAnythingApp {
 
         let state = AppState::new(self.store.clone());
         let router = build_router(state.clone());
-        let urls = collect_host_urls(addr.port(), self.tls_input);
+        let urls = collect_host_urls(addr, self.tls_input);
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let mut tls_handle: Option<axum_server::Handle> = None;
@@ -697,7 +824,7 @@ impl LinkAnythingApp {
             let tls_cfg = match tls_res {
                 Ok(c) => c,
                 Err(e) => {
-                    self.host_error = Some(format!("TLS 초기화 실패: {e}"));
+                    self.host_error = Some(tf!("암호화 연결을 준비하지 못했습니다: {e}", e = e));
                     return;
                 }
             };
@@ -771,6 +898,7 @@ impl LinkAnythingApp {
         let local_admin = LocalAdminFile::publish(&state, addr, self.tls_input);
         tracing::info!(pairing_code = %code_fmt, urls = ?urls, "GUI host active");
         self.running_host = Some(RunningHost {
+            started_with: self.saved_connection(),
             state,
             urls,
             shutdown_tx: Some(shutdown_tx),
@@ -779,13 +907,13 @@ impl LinkAnythingApp {
             _mdns: mdns,
             _local_admin: local_admin,
         });
-        self.push_toast(ToastKind::Success, "호스트 서버를 시작했습니다.");
+        self.push_toast(ToastKind::Success, t("공유를 시작했습니다."));
     }
 
     pub(crate) fn stop_host(&mut self) {
         if let Some(mut h) = self.running_host.take() {
             h.stop();
-            self.push_toast(ToastKind::Info, "호스트 서버를 중지했습니다.");
+            self.push_toast(ToastKind::Info, t("공유를 중지했습니다."));
         }
     }
 
@@ -825,12 +953,24 @@ impl LinkAnythingApp {
         }
     }
 
+    /// Trying out the video encoders of the graphics card takes a few seconds.
+    pub(crate) fn check_system(&mut self) {
+        self.doctor = None;
+        let tx = self.async_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let _ = tx.send(AsyncEvent::SystemChecked(diagnose_system()));
+            ctx.request_repaint();
+        });
+    }
+
     pub(crate) fn trigger_peer_scan(&mut self) {
         self.scanning_peers = true;
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
+        let own_id = self.store.identity.device_id.clone();
         self.rt.spawn(async move {
-            let peers = discover_all_peers().await;
+            let peers = discover_all_peers(own_id).await;
             let _ = tx.send(AsyncEvent::PeersDiscovered(peers));
             ctx.request_repaint();
         });
@@ -840,7 +980,7 @@ impl LinkAnythingApp {
         let target = match normalize_target_url(&self.connect_target_input) {
             Ok(u) if !u.is_empty() => u,
             _ => {
-                self.push_toast(ToastKind::Warning, "접속할 호스트 주소를 입력하세요.");
+                self.push_toast(ToastKind::Warning, t("상대 PC의 주소를 입력하세요."));
                 return;
             }
         };
@@ -850,7 +990,7 @@ impl LinkAnythingApp {
             &self.rt,
             self.ctx.clone(),
             self.store.clone(),
-            target.clone(),
+            target,
             code,
             self.selected_transport,
         ) {
@@ -862,10 +1002,9 @@ impl LinkAnythingApp {
                 self.gl_video.reset();
                 self.viewer_focused = true;
                 self.tab = ActiveTab::Connect;
-                self.push_toast(ToastKind::Info, format!("{target} 연결 시도 중…"));
             }
             Err(e) => {
-                self.push_toast(ToastKind::Error, format!("연결 시작 실패: {e}"));
+                self.push_toast(ToastKind::Error, tf!("연결하지 못했습니다: {e}", e = e));
             }
         }
     }
@@ -892,6 +1031,60 @@ impl LinkAnythingApp {
         self.selected_display = Some(display_id.clone());
         if let Some(s) = &self.session {
             s.select_display(display_id);
+        }
+    }
+
+    pub(crate) fn picture_facts(&self) -> PictureFacts {
+        let Some(session) = &self.session else {
+            return PictureFacts::default();
+        };
+        PictureFacts {
+            stats: session.stats.lock().ok().and_then(|g| g.clone()),
+            session: session.current_session_state(),
+            input: session.control_telemetry.lock().ok().map(|g| g.clone()),
+            codec: self.last_codec,
+            hardware: self.last_hw_encoded,
+            decode_ms: self.last_decode_ms,
+        }
+    }
+
+    pub(crate) fn picture_choices(&self) -> PictureChoices {
+        PictureChoices {
+            quality: self.selected_quality,
+            scale: self.view_scale_mode,
+            transport: self.selected_transport,
+        }
+    }
+
+    pub(crate) fn apply_picture(&mut self, choices: PictureChoices) {
+        let before = self.picture_choices();
+        self.selected_quality = choices.quality;
+        self.view_scale_mode = choices.scale;
+        self.selected_transport = choices.transport;
+        if let Some(session) = &self.session {
+            if choices.quality != before.quality {
+                session.set_quality(choices.quality);
+            }
+            if choices.transport != before.transport {
+                session.switch_transport(choices.transport);
+            }
+        }
+    }
+
+    pub(crate) fn send_clipboard_draft(&mut self) {
+        if let Some(session) = &self.session {
+            session.send_clipboard_set(self.clipboard_draft.clone());
+            self.push_toast(
+                ToastKind::Success,
+                t("글을 보냈습니다. 상대 PC에서 붙여넣을 수 있습니다."),
+            );
+        }
+    }
+
+    pub(crate) fn fetch_remote_clipboard(&mut self) {
+        if let Some(session) = &self.session {
+            session.request_clipboard_readback();
+            self.push_toast(ToastKind::Info, t("상대 PC의 클립보드를 가져옵니다."));
         }
     }
 
@@ -957,12 +1150,8 @@ impl LinkAnythingApp {
         let reload_dir = dir.clone();
         self.rt.spawn_blocking(move || {
             let res = local_mkdir(PathBuf::from(&dir).as_path(), &name)
-                .map(|_| format!("새 폴더 '{name}'을(를) 생성했습니다."));
-            let _ = tx.send(AsyncEvent::LocalOpFinished {
-                op: "폴더 생성",
-                res,
-                reload_dir,
-            });
+                .map(|_| t("새 폴더를 만들었습니다.").into());
+            let _ = tx.send(AsyncEvent::LocalOpFinished { res, reload_dir });
             ctx.request_repaint();
         });
     }
@@ -977,12 +1166,8 @@ impl LinkAnythingApp {
         let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
             let res = local_rename(PathBuf::from(&path).as_path(), &new_name)
-                .map(|_| format!("이름을 '{new_name}'(으)로 변경했습니다."));
-            let _ = tx.send(AsyncEvent::LocalOpFinished {
-                op: "이름 변경",
-                res,
-                reload_dir,
-            });
+                .map(|_| t("이름을 바꿨습니다.").into());
+            let _ = tx.send(AsyncEvent::LocalOpFinished { res, reload_dir });
             ctx.request_repaint();
         });
     }
@@ -994,12 +1179,8 @@ impl LinkAnythingApp {
         let tx = self.async_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
-            let res = local_delete(&paths).map(|n| format!("로컬 항목 {n}개를 삭제했습니다."));
-            let _ = tx.send(AsyncEvent::LocalOpFinished {
-                op: "삭제",
-                res,
-                reload_dir,
-            });
+            let res = local_delete(&paths).map(|n| tf!("{count}개를 삭제했습니다.", count = n));
+            let _ = tx.send(AsyncEvent::LocalOpFinished { res, reload_dir });
             ctx.request_repaint();
         });
     }
@@ -1028,9 +1209,9 @@ impl LinkAnythingApp {
                 let dir_res = api.list_dir(&p, Some(&sort_str)).await;
                 let _ = tx.send(AsyncEvent::DirLoaded(dir_res));
             } else if roots_ok {
-                let _ = tx.send(AsyncEvent::DirLoaded(Err(anyhow::anyhow!(
-                    "원격 호스트에 공유된 폴더가 없습니다."
-                ))));
+                let _ = tx.send(AsyncEvent::DirLoaded(Err(anyhow::anyhow!(t(
+                    "상대 PC가 공유한 폴더가 없습니다."
+                )))));
             }
             ctx.request_repaint();
         });
@@ -1047,7 +1228,7 @@ impl LinkAnythingApp {
         let ctx = self.ctx.clone();
         self.push_toast(
             ToastKind::Info,
-            format!("{}개 파일 업로드 중…", files.len()),
+            tf!("파일 {count}개를 보내는 중…", count = files.len()),
         );
         self.rt.spawn(async move {
             let res = api.upload(&dir, files).await;
@@ -1065,11 +1246,14 @@ impl LinkAnythingApp {
             return;
         }
         if self.commander.transfer.is_some() {
-            self.push_toast(ToastKind::Warning, "이미 파일 전송이 진행 중입니다.");
+            self.push_toast(
+                ToastKind::Warning,
+                t("지금 하는 전송이 끝난 뒤에 다시 시도하세요."),
+            );
             return;
         }
         let Some(sess) = &self.session else {
-            self.push_toast(ToastKind::Warning, "원격 호스트에 먼저 연결하세요.");
+            self.push_toast(ToastKind::Warning, t("먼저 상대 PC에 연결하세요."));
             return;
         };
         let Some(api) = sess.api() else {
@@ -1083,7 +1267,7 @@ impl LinkAnythingApp {
             completed_files: 0,
             bytes_done: 0,
             bytes_total: 0,
-            current_item: "전송 준비 중…".to_string(),
+            current_item: t("전송 준비 중…").to_string(),
         });
 
         self.rt.spawn(async move {
@@ -1109,11 +1293,14 @@ impl LinkAnythingApp {
             return;
         }
         if self.commander.transfer.is_some() {
-            self.push_toast(ToastKind::Warning, "이미 파일 전송이 진행 중입니다.");
+            self.push_toast(
+                ToastKind::Warning,
+                t("지금 하는 전송이 끝난 뒤에 다시 시도하세요."),
+            );
             return;
         }
         let Some(sess) = &self.session else {
-            self.push_toast(ToastKind::Warning, "원격 호스트에 먼저 연결하세요.");
+            self.push_toast(ToastKind::Warning, t("먼저 상대 PC에 연결하세요."));
             return;
         };
         let Some(api) = sess.api() else {
@@ -1127,7 +1314,7 @@ impl LinkAnythingApp {
             completed_files: 0,
             bytes_done: 0,
             bytes_total: 0,
-            current_item: "전송 준비 중…".to_string(),
+            current_item: t("전송 준비 중…").to_string(),
         });
 
         self.rt.spawn(async move {
@@ -1231,6 +1418,7 @@ impl LinkAnythingApp {
     fn drain_async_events(&mut self) {
         while let Ok(ev) = self.async_rx.try_recv() {
             match ev {
+                AsyncEvent::SystemChecked(report) => self.doctor = Some(report),
                 AsyncEvent::PeersDiscovered(peers) => {
                     self.peers = peers;
                     self.scanning_peers = false;
@@ -1246,26 +1434,23 @@ impl LinkAnythingApp {
                         }
                     }
                     Err(e) => {
-                        self.push_toast(ToastKind::Error, format!("모니터 목록 갱신 실패: {e}"))
+                        let text = tf!("모니터 목록을 가져오지 못했습니다: {e}", e = e);
+                        self.push_toast(ToastKind::Error, text);
                     }
                 },
                 AsyncEvent::LocalDirLoaded(res) => match res {
                     Ok(list) => self.commander.left.apply_dir_listing(list),
                     Err(e) => {
                         self.commander.left.loading = false;
-                        self.commander.left.error = Some(e.to_string());
+                        self.commander.left.error = Some(format!("{e:#}"));
                     }
                 },
-                AsyncEvent::LocalOpFinished {
-                    op,
-                    res,
-                    reload_dir,
-                } => match res {
+                AsyncEvent::LocalOpFinished { res, reload_dir } => match res {
                     Ok(msg) => {
                         self.push_toast(ToastKind::Success, msg);
                         self.trigger_load_local_dir(Some(reload_dir));
                     }
-                    Err(e) => self.push_toast(ToastKind::Error, format!("로컬 {op} 실패: {e}")),
+                    Err(e) => self.push_toast(ToastKind::Error, format!("{e:#}")),
                 },
                 AsyncEvent::RootsLoaded(res) => match res {
                     Ok(roots) => self.commander.right.roots = roots,
@@ -1283,65 +1468,53 @@ impl LinkAnythingApp {
                 },
                 AsyncEvent::FilesUploaded(res, dir) => match res {
                     Ok(names) => {
-                        self.push_toast(
-                            ToastKind::Success,
-                            format!("{}개 파일 업로드 완료", names.len()),
-                        );
+                        let text = tf!("파일 {count}개를 보냈습니다.", count = names.len());
+                        self.push_toast(ToastKind::Success, text);
                         self.trigger_load_files(Some(dir));
                     }
-                    Err(e) => self.push_toast(
-                        ToastKind::Error,
-                        format!(
-                            "업로드 실패: {}",
-                            format_friendly_file_error(&e.to_string())
-                        ),
-                    ),
+                    Err(e) => {
+                        let why = format_friendly_file_error(&e.to_string());
+                        let text = tf!("보내지 못했습니다: {why}", why = why);
+                        self.push_toast(ToastKind::Error, text);
+                    }
                 },
                 AsyncEvent::FolderCreated(res, dir) => match res {
                     Ok(()) => {
-                        self.push_toast(ToastKind::Success, "원격 폴더를 생성했습니다.");
+                        self.push_toast(ToastKind::Success, t("새 폴더를 만들었습니다."));
                         self.trigger_load_files(Some(dir));
                     }
-                    Err(e) => self.push_toast(
-                        ToastKind::Error,
-                        format!(
-                            "폴더 생성 실패: {}",
-                            format_friendly_file_error(&e.to_string())
-                        ),
-                    ),
+                    Err(e) => {
+                        let why = format_friendly_file_error(&e.to_string());
+                        let text = tf!("폴더를 만들지 못했습니다: {why}", why = why);
+                        self.push_toast(ToastKind::Error, text);
+                    }
                 },
                 AsyncEvent::ItemRenamed(res, dir) => match res {
                     Ok(()) => {
-                        self.push_toast(ToastKind::Success, "원격 항목 이름을 변경했습니다.");
+                        self.push_toast(ToastKind::Success, t("이름을 바꿨습니다."));
                         self.trigger_load_files(Some(dir));
                     }
-                    Err(e) => self.push_toast(
-                        ToastKind::Error,
-                        format!(
-                            "이름 변경 실패: {}",
-                            format_friendly_file_error(&e.to_string())
-                        ),
-                    ),
+                    Err(e) => {
+                        let why = format_friendly_file_error(&e.to_string());
+                        let text = tf!("이름을 바꾸지 못했습니다: {why}", why = why);
+                        self.push_toast(ToastKind::Error, text);
+                    }
                 },
                 AsyncEvent::RemoteBatchDeleted {
                     ok,
                     errs,
                     reload_dir,
                 } => {
-                    if errs.is_empty() {
-                        self.push_toast(
-                            ToastKind::Info,
-                            format!("원격 항목 {ok}개를 삭제했습니다."),
+                    if let Some(first) = errs.first() {
+                        let text = tf!(
+                            "{count}개를 삭제하지 못했습니다: {why}",
+                            count = errs.len(),
+                            why = format_friendly_file_error(first)
                         );
+                        self.push_toast(ToastKind::Error, text);
                     } else {
-                        let first = format_friendly_file_error(&errs[0]);
-                        self.push_toast(
-                            ToastKind::Error,
-                            format!(
-                                "원격 삭제 오류 ({ok}개 성공 / {}개 실패): {first}",
-                                errs.len()
-                            ),
-                        );
+                        let text = tf!("{count}개를 삭제했습니다.", count = ok);
+                        self.push_toast(ToastKind::Success, text);
                     }
                     self.trigger_load_files(Some(reload_dir));
                 }
@@ -1350,32 +1523,8 @@ impl LinkAnythingApp {
                 }
                 AsyncEvent::TransferFinished(summary) => {
                     self.commander.transfer = None;
-                    let dir_label = summary.direction.label();
-                    if summary.errors.is_empty() {
-                        self.push_toast(
-                            ToastKind::Success,
-                            format!(
-                                "{dir_label} 완료: 파일 {}개{} ({})",
-                                summary.files_ok,
-                                if summary.dirs_ok > 0 {
-                                    format!(", 폴더 {}개", summary.dirs_ok)
-                                } else {
-                                    String::new()
-                                },
-                                format_bytes(summary.bytes)
-                            ),
-                        );
-                    } else {
-                        let first = format_friendly_file_error(&summary.errors[0]);
-                        self.push_toast(
-                            ToastKind::Error,
-                            format!(
-                                "{dir_label} 중 오류 ({}개 성공 / {}개 실패): {first}",
-                                summary.files_ok,
-                                summary.errors.len()
-                            ),
-                        );
-                    }
+                    let (kind, text) = transfer_result(&summary);
+                    self.push_toast(kind, text);
                     match summary.direction {
                         TransferDirection::LocalToRemote => {
                             if !summary.dest_dir.is_empty() {
@@ -1426,7 +1575,7 @@ impl LinkAnythingApp {
                                     .color(pal.text_primary),
                             );
                             ui.label(
-                                RichText::new(format!("Studio v{}", env!("CARGO_PKG_VERSION")))
+                                RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
                                     .size(10.5)
                                     .color(pal.text_muted),
                             );
@@ -1437,7 +1586,7 @@ impl LinkAnythingApp {
                                 pal,
                                 Icon::SidebarCollapse,
                                 15.0,
-                                "사이드바 접기",
+                                t("메뉴 접기"),
                                 false,
                             )
                             .clicked()
@@ -1451,7 +1600,7 @@ impl LinkAnythingApp {
                 if collapsed {
                     ui.add_space(6.0);
                     ui.vertical_centered(|ui| {
-                        if icon_button(ui, pal, Icon::SidebarExpand, 15.0, "사이드바 펼치기", false)
+                        if icon_button(ui, pal, Icon::SidebarExpand, 15.0, t("메뉴 펼치기"), false)
                             .clicked()
                         {
                             self.sidebar_manual_collapsed = Some(false);
@@ -1464,7 +1613,7 @@ impl LinkAnythingApp {
                 // Ctrl+K Command Palette trigger
                 if collapsed {
                     ui.vertical_centered(|ui| {
-                        if icon_button(ui, pal, Icon::Search, 16.0, "명령 팔레트 (Ctrl+K)", false)
+                        if icon_button(ui, pal, Icon::Search, 16.0, t("빠른 찾기 (Ctrl+K)"), false)
                             .clicked()
                         {
                             self.command_palette.open = true;
@@ -1481,7 +1630,9 @@ impl LinkAnythingApp {
                             ui.horizontal(|ui| {
                                 draw_icon(ui, Icon::Search, 14.0, pal.text_muted);
                                 ui.label(
-                                    RichText::new("빠른 검색…").size(12.0).color(pal.text_muted),
+                                    RichText::new(t("빠른 찾기"))
+                                        .size(12.0)
+                                        .color(pal.text_muted),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -1520,11 +1671,11 @@ impl LinkAnythingApp {
                     (
                         ActiveTab::Host,
                         Icon::Broadcast,
-                        "호스트",
+                        t("이 PC"),
                         if pending_cnt > 0 {
                             Some((format!("{pending_cnt}"), pal.warn_fg, pal.warn_bg))
                         } else if host_online {
-                            Some(("ON".to_string(), pal.ok_fg, pal.ok_bg))
+                            Some((t("켜짐").to_string(), pal.ok_fg, pal.ok_bg))
                         } else {
                             None
                         },
@@ -1532,17 +1683,16 @@ impl LinkAnythingApp {
                     (
                         ActiveTab::Connect,
                         Icon::Plug,
-                        "원격 접속",
+                        t("원격 접속"),
                         if is_streaming {
-                            Some(("LIVE".to_string(), pal.ok_fg, pal.ok_bg))
-                        } else if !self.peers.is_empty() {
-                            Some((format!("{}", self.peers.len()), pal.info_fg, pal.info_bg))
+                            Some((t("연결됨").to_string(), pal.ok_fg, pal.ok_bg))
                         } else {
-                            None
+                            let ready = self.peers.iter().filter(|p| p.host_running).count();
+                            (ready > 0).then(|| (ready.to_string(), pal.info_fg, pal.info_bg))
                         },
                     ),
-                    (ActiveTab::Files, Icon::Folder, "파일 전송", None),
-                    (ActiveTab::Doctor, Icon::Activity, "시스템 진단", None),
+                    (ActiveTab::Files, Icon::Folder, t("파일 전송"), None),
+                    (ActiveTab::Doctor, Icon::Activity, t("상태 점검"), None),
                 ];
 
                 for (tab, ic, label, badge) in nav_items {
@@ -1622,59 +1772,58 @@ impl LinkAnythingApp {
                     ui.add_space(4.0);
                 }
 
-                // Footer: Host mini status + Theme toggle
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(4.0);
-                    let theme_icon = match self.theme_mode {
-                        ThemeMode::Dark => Icon::Sun,
-                        ThemeMode::Light => Icon::Moon,
-                    };
-                    let theme_tip = match self.theme_mode {
-                        ThemeMode::Dark => "Studio Light 테마로 전환",
-                        ThemeMode::Light => "Obsidian Dark 테마로 전환",
-                    };
                     if collapsed {
-                        ui.vertical_centered(|ui| {
-                            if icon_button(ui, pal, theme_icon, 16.0, theme_tip, false).clicked() {
-                                self.toggle_theme();
-                            }
-                        });
-                    } else {
-                        theme::elevated_frame(pal).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                pulsing_dot(
-                                    ui,
-                                    if host_online {
-                                        pal.ok_fg
-                                    } else {
-                                        pal.text_muted
-                                    },
-                                    host_online,
-                                );
-                                ui.label(
-                                    RichText::new(if host_online {
-                                        "호스트 온라인"
-                                    } else {
-                                        "호스트 대기"
-                                    })
-                                    .size(12.0)
-                                    .color(pal.text_secondary),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if icon_button(ui, pal, theme_icon, 15.0, theme_tip, false)
-                                            .clicked()
-                                        {
-                                            self.toggle_theme();
-                                        }
-                                    },
-                                );
-                            });
-                        });
+                        ui.vertical_centered(|ui| self.render_look_buttons(ui, pal));
+                        return;
                     }
+                    theme::elevated_frame(pal).show(ui, |ui| {
+                        row_from_right(ui, 28.0, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            self.render_look_buttons(ui, pal);
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (color, text) = if host_online {
+                                        (pal.ok_fg, t("접속 받는 중"))
+                                    } else {
+                                        (pal.text_muted, t("공유 꺼짐"))
+                                    };
+                                    pulsing_dot(ui, color, host_online);
+                                    let text = RichText::new(text).size(12.0);
+                                    ui.label(text.color(pal.text_secondary));
+                                },
+                            );
+                        });
+                    });
                 });
             });
+    }
+
+    /// Colors and language of the window.
+    fn render_look_buttons(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+        let (icon, tip) = match self.theme_mode {
+            ThemeMode::Dark => (Icon::Sun, t("밝은 화면으로 바꾸기")),
+            ThemeMode::Light => (Icon::Moon, t("어두운 화면으로 바꾸기")),
+        };
+        if icon_button(ui, pal, icon, 15.0, tip, false).clicked() {
+            self.toggle_theme();
+        }
+        let globe = icon_button(ui, pal, Icon::Globe, 15.0, "Language", false);
+        let mut picked = None;
+        egui::Popup::menu(&globe).show(|ui| {
+            for language in Language::ALL {
+                let current = i18n::current() == language;
+                if ui.selectable_label(current, language.own_name()).clicked() {
+                    picked = Some(language);
+                }
+            }
+        });
+        if let Some(language) = picked {
+            self.change_language(language);
+        }
     }
 
     fn execute_palette_action(&mut self, action: PaletteAction) {
@@ -1704,15 +1853,18 @@ impl LinkAnythingApp {
             PaletteAction::SelectDisplay(id) => self.select_remote_display(id),
             PaletteAction::ToggleFullscreen => self.set_fullscreen(!self.is_fullscreen),
             PaletteAction::RefreshDoctor => {
-                self.doctor = diagnose_system();
                 self.tab = ActiveTab::Doctor;
-                self.push_toast(ToastKind::Info, "시스템 진단을 다시 실행했습니다.");
+                self.check_system();
             }
         }
     }
 }
 
 impl eframe::App for LinkAnythingApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.palette.bg_canvas.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_ui(ctx);
     }
@@ -1876,6 +2028,8 @@ impl LinkAnythingApp {
         if fullscreen_immersive {
             if let Some(sess) = &self.session {
                 let displays = sess.current_displays();
+                let facts = self.picture_facts();
+                let mut choices = self.picture_choices();
                 let acts = render_fullscreen_hud(
                     ctx,
                     &pal,
@@ -1884,44 +2038,23 @@ impl LinkAnythingApp {
                     sess,
                     &displays,
                     self.selected_display.as_deref(),
-                    self.selected_quality,
-                    self.selected_transport,
-                    self.gl_video.color_space(),
+                    &facts,
+                    &mut choices,
                     &mut self.capture_keyboard,
-                    &self.clipboard_draft,
-                    self.last_codec,
-                    self.last_hw_encoded,
-                    self.last_decode_ms,
+                    !self.clipboard_draft.is_empty(),
                 );
+                self.apply_picture(choices);
                 if acts.exit_fullscreen {
                     self.set_fullscreen(false);
                 }
                 if let Some(d) = acts.selected_display {
                     self.select_remote_display(d);
                 }
-                if let Some(q) = acts.selected_quality {
-                    self.selected_quality = q;
-                    if let Some(s) = &self.session {
-                        s.set_quality(q);
-                    }
+                if acts.send_clipboard {
+                    self.send_clipboard_draft();
                 }
-                if let Some(t) = acts.selected_transport {
-                    self.selected_transport = t;
-                    if let Some(s) = &self.session {
-                        s.switch_transport(t);
-                    }
-                }
-                if let Some(cs) = acts.selected_color_space {
-                    self.gl_video.set_color_space(cs);
-                }
-                if acts.send_clipboard_text {
-                    if let Some(s) = &self.session {
-                        s.send_clipboard_set(self.clipboard_draft.clone());
-                    }
-                    self.push_toast(ToastKind::Success, "클립보드 텍스트를 전송했습니다.");
-                }
-                if let Some(msg) = acts.toast {
-                    self.push_toast(ToastKind::Info, msg);
+                if acts.fetch_clipboard {
+                    self.fetch_remote_clipboard();
                 }
             }
         }
@@ -2170,29 +2303,86 @@ pub(crate) fn scale_scroll_delta(unit: egui::MouseWheelUnit, delta: Vec2) -> (f6
     (-(delta.x as f64) * mult, -(delta.y as f64) * mult)
 }
 
-pub(crate) fn url_network_tag(url: &str) -> &'static str {
-    let host_part = url
-        .split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("");
-    if host_part == "127.0.0.1" || host_part == "localhost" {
-        return "로컬";
+fn transfer_result(summary: &TransferSummary) -> (ToastKind, String) {
+    let count = summary.files_ok;
+    if let Some(first) = summary.errors.first() {
+        let text = tf!(
+            "파일 {count}개를 옮겼고, {failed}개는 옮기지 못했습니다: {why}",
+            count = count,
+            failed = summary.errors.len(),
+            why = format_friendly_file_error(first)
+        );
+        return (ToastKind::Error, text);
     }
-    if let Ok(ip) = host_part.parse::<Ipv4Addr>() {
-        if is_tailscale_ipv4(ip) {
-            return "Tailscale";
+    let size = format_bytes(summary.bytes);
+    let text = match summary.direction {
+        _ if count == 0 => tf!("폴더 {count}개를 만들었습니다.", count = summary.dirs_ok),
+        TransferDirection::LocalToRemote => {
+            tf!(
+                "파일 {count}개를 보냈습니다 ({size}).",
+                count = count,
+                size = size
+            )
         }
-        if ip.is_private() {
-            return "LAN";
+        TransferDirection::RemoteToLocal => {
+            tf!(
+                "파일 {count}개를 받았습니다 ({size}).",
+                count = count,
+                size = size
+            )
+        }
+    };
+    (ToastKind::Success, text)
+}
+
+fn listen(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    // A host that was stopped a moment ago may still be closing its port.
+    let mut attempts = 10;
+    loop {
+        match std::net::TcpListener::bind(addr) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempts > 0 => {
+                attempts -= 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+            Ok(listener) => {
+                listener.set_nonblocking(true)?;
+                return Ok(listener);
+            }
         }
     }
-    "네트워크"
+}
+
+/// Which devices an address is good for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Network {
+    Tailscale,
+    Lan,
+    ThisComputer,
+    Other,
+}
+
+pub(crate) fn network_of(url: &str) -> Network {
+    let address = url.split("://").nth(1).unwrap_or(url);
+    let host = address.split(['/', ':']).next().unwrap_or_default();
+    match host.parse::<Ipv4Addr>() {
+        Ok(ip) if ip.is_loopback() => Network::ThisComputer,
+        Ok(ip) if is_tailscale_ipv4(ip) => Network::Tailscale,
+        Ok(ip) if ip.is_private() => Network::Lan,
+        _ if host == "localhost" => Network::ThisComputer,
+        _ => Network::Other,
+    }
+}
+
+/// "3분 전" and the like, for a time in seconds since 1970.
+pub(crate) fn time_since(then: i64) -> String {
+    let minutes = (now_unix_secs() as i64 - then).max(0) / 60;
+    match minutes {
+        0 => t("방금").into(),
+        1..60 => tf!("{n}분 전", n = minutes),
+        60..1440 => tf!("{n}시간 전", n = minutes / 60),
+        _ => tf!("{n}일 전", n = minutes / 1440),
+    }
 }
 
 pub(crate) fn format_bytes(bytes: u64) -> String {
