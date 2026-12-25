@@ -504,6 +504,33 @@ fn percentile_ms(samples: &[f64], p: usize) -> f64 {
     sorted[idx]
 }
 
+/// Bounds a frame-collection loop as a whole. Per-message timeouts alone let a loop spin forever
+/// when frames keep arriving but never match what the stage waits for (slow debug/CI machines).
+struct StageDeadline {
+    stage: &'static str,
+    until: Instant,
+}
+
+impl StageDeadline {
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    fn new(stage: &'static str) -> Self {
+        Self {
+            stage,
+            until: Instant::now() + Self::LIMIT,
+        }
+    }
+
+    fn check(&self, progress: impl std::fmt::Debug) {
+        assert!(
+            Instant::now() < self.until,
+            "{}: no result within {:?} (progress: {progress:?})",
+            self.stage,
+            Self::LIMIT
+        );
+    }
+}
+
 async fn pair_token(
     client: &reqwest::Client,
     addr: std::net::SocketAddr,
@@ -753,7 +780,9 @@ async fn perf_benchmark_20x_latency_and_quality() {
     let mut saw_reset = false;
     // Continuously read frames without sleeping so `video_tx` never overflows or triggers resync
     // resets; drain 15 steady deltas after the single full-frame reset so startup Jpeg settles.
+    let deadline = StageDeadline::new("ws-tile warmup");
     while !saw_reset || warmup_deltas < 15 {
+        deadline.check((saw_reset, warmup_deltas));
         let msg = tokio::time::timeout(Duration::from_secs(5), ws_tile.next())
             .await
             .expect("ws-tile warmup timeout")
@@ -775,7 +804,9 @@ async fn perf_benchmark_20x_latency_and_quality() {
     let mut tile_e2e_latencies = Vec::new();
     let mut tile_e2e_bytes = Vec::new();
     let tile_e2e_wall_start = Instant::now();
+    let deadline = StageDeadline::new("ws-tile e2e");
     while tile_e2e_latencies.len() < ws_tile_iters {
+        deadline.check(tile_e2e_latencies.len());
         let msg = tokio::time::timeout(Duration::from_secs(5), ws_tile.next())
             .await
             .expect("ws-tile timeout")
@@ -825,7 +856,9 @@ async fn perf_benchmark_20x_latency_and_quality() {
     let mut h264_e2e_bytes = Vec::new();
     let mut got_idr_sps_pps = false;
     let h264_wall_start = Instant::now();
+    let deadline = StageDeadline::new("ws-h264 e2e");
     while h264_e2e_latencies.len() < ws_h264_iters {
+        deadline.check(h264_e2e_latencies.len());
         let msg = tokio::time::timeout(Duration::from_secs(5), ws_h264.next())
             .await
             .expect("ws-h264 timeout")
@@ -885,7 +918,10 @@ async fn perf_benchmark_20x_latency_and_quality() {
     let mut legacy_e2e_psnr = 0.0;
     let mut legacy_e2e_ssim = 0.0;
     let legacy_wall_start = Instant::now();
+    let mut legacy_last_dims = (0u32, 0u32);
+    let deadline = StageDeadline::new("ws-mjpeg e2e");
     while legacy_e2e_latencies.len() < ws_mjpeg_iters {
+        deadline.check((legacy_e2e_latencies.len(), legacy_last_dims));
         let msg = tokio::time::timeout(Duration::from_secs(5), ws_legacy.next())
             .await
             .expect("legacy ws timeout")
@@ -900,6 +936,7 @@ async fn perf_benchmark_20x_latency_and_quality() {
                     .expect("decode ws 0x01");
                 let rgba = img.to_rgba8();
                 let ready_us = bench_origin.elapsed().as_micros() as u64;
+                legacy_last_dims = (w, h);
                 if w == 1600 && h == 900 {
                     legacy_e2e_latencies.push(ready_us.saturating_sub(cap_us) as f64 / 1000.0);
                     legacy_e2e_bytes.push(bin.len());

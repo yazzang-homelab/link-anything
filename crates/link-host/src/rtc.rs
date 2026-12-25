@@ -57,10 +57,15 @@ use crate::config::HostStore;
 use crate::files::{err, ApiErr};
 use crate::input_executor::{ClipboardReplyFn, ExecutorPayload, InputExecutor};
 use crate::server::AppState;
+use crate::video_backlog::{Pushed, VideoBacklog};
 use crate::video_budget::{BudgetAction, VideoBudgetGovernor};
 
 const WORKER_IDLE_TEARDOWN: Duration = Duration::from_secs(2);
-const VIEWER_BROADCAST_CAP: usize = 2;
+/// Encoded packets a viewer task may fall behind before it loses some and needs a keyframe.
+/// Roughly one second at 60 fps. A short ring turned every brief stall into "lost packets, send a
+/// full keyframe", and the time spent on that keyframe caused the next loss. What to do about a slow
+/// link is decided by [`VideoBacklog`], not here.
+const VIEWER_BROADCAST_CAP: usize = 64;
 const WS_VIDEO_QUEUE_CAP: usize = 1;
 const HOST_PRIORITY_WINDOW: Duration = Duration::from_secs(5);
 
@@ -3313,6 +3318,15 @@ pub async fn ws_remote_handler(
         .into_response()
 }
 
+/// An encoded packet waiting for room in the viewer's WebSocket writer.
+struct QueuedVideo {
+    payload: Vec<u8>,
+    width: u32,
+    height: u32,
+    encode_ms: f32,
+    backend: String,
+}
+
 async fn recv_optional_pkt(
     sub: &mut Option<EncoderSubscription>,
 ) -> Option<Result<Arc<EncodedPacket>, broadcast::error::RecvError>> {
@@ -3445,6 +3459,7 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
     let mut first_frame_sent = false;
     let mut resync_keyframe = false;
     let mut last_tile_seq: Option<u32> = None;
+    let mut backlog: VideoBacklog<QueuedVideo> = VideoBacklog::default();
 
     let mut video_sub: Option<EncoderSubscription> = None;
     let mut legacy_armed = true;
@@ -3744,6 +3759,23 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                     }
                 }
             }
+            permit = video_tx.reserve(), if !backlog.is_empty() => {
+                let Ok(permit) = permit else { break };
+                if !video_enabled {
+                    backlog.discard();
+                    continue;
+                }
+                if let Some(v) = backlog.pop() {
+                    first_frame_sent = true;
+                    bytes_sent += v.payload.len() as u64;
+                    frames += 1;
+                    last_w = v.width;
+                    last_h = v.height;
+                    last_encode_ms = v.encode_ms;
+                    last_backend = v.backend;
+                    permit.send(Message::Binary(v.payload));
+                }
+            }
             maybe_pkt = recv_optional_pkt(&mut video_sub) => {
                 match maybe_pkt {
                     Some(Ok(pkt)) => {
@@ -3795,69 +3827,51 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                             .unwrap_or(false);
 
                         if let Some((payload, next_tile_seq)) = binary_msg {
-                            let len = payload.len() as u64;
-                            match video_tx.try_send(Message::Binary(payload)) {
-                                Ok(()) => {
-                                    first_frame_sent = true;
-                                    bytes_sent += len;
-                                    frames += 1;
-                                    last_w = pkt.width;
-                                    last_h = pkt.height;
-                                    last_encode_ms = pkt.encode_ms;
-                                    last_backend = pkt.backend.clone();
-                                    if let Some(tsq) = next_tile_seq {
-                                        last_tile_seq = Some(tsq);
+                            let len = payload.len();
+                            let queued = QueuedVideo {
+                                payload,
+                                width: pkt.width,
+                                height: pkt.height,
+                                encode_ms: pkt.encode_ms,
+                                backend: pkt.backend.clone(),
+                            };
+                            let pushed = backlog.push(queued, len, pkt.is_keyframe);
+                            dropped_frames = dropped_frames.saturating_add(backlog.take_dropped());
+                            if pushed == Pushed::Overflow {
+                                resync_keyframe = true;
+                            } else if next_tile_seq.is_some() {
+                                last_tile_seq = next_tile_seq;
+                            }
+                            // One waiting packet is normal hand-over; more means the link is behind.
+                            let congested = pushed == Pushed::Overflow || backlog.len() >= 2;
+                            if congested && is_auto_preset {
+                                match budget_gov.on_video_drop(Instant::now()) {
+                                    BudgetAction::BucketChanged => {
+                                        let d = selected_display.lock().expect("disp lock").clone();
+                                        let base_b = quality
+                                            .lock()
+                                            .expect("qual lock")
+                                            .bucket_for(active_codec);
+                                        let eff_b = budget_gov.effective_bucket(base_b);
+                                        let sub = hub.coord.subscribe(d, active_codec, eff_b);
+                                        sub.set_pacing_fps(budget_gov.target_fps());
+                                        video_sub = Some(sub);
+                                        resync_keyframe = true;
+                                        last_tile_seq = None;
                                     }
-                                }
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    dropped_frames = dropped_frames.saturating_add(1);
-                                    resync_keyframe = true;
-                                    if is_auto_preset {
-                                        match budget_gov.on_video_drop(Instant::now()) {
-                                            BudgetAction::BucketChanged => {
-                                                let d = selected_display
-                                                    .lock()
-                                                    .expect("disp lock")
-                                                    .clone();
-                                                let base_b = quality
-                                                    .lock()
-                                                    .expect("qual lock")
-                                                    .bucket_for(active_codec);
-                                                let eff_b = budget_gov.effective_bucket(base_b);
-                                                let sub =
-                                                    hub.coord.subscribe(d, active_codec, eff_b);
-                                                sub.set_pacing_fps(budget_gov.target_fps());
-                                                video_sub = Some(sub);
-                                                last_tile_seq = None;
-                                            }
-                                            BudgetAction::PacingAdjusted => {
-                                                if let Some(sub) = &video_sub {
-                                                    sub.set_pacing_fps(budget_gov.target_fps());
-                                                }
-                                                if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
-                                                    if let Some(sub) = &video_sub {
-                                                        sub.request_keyframe();
-                                                    }
-                                                    last_kf_req = Instant::now();
-                                                }
-                                            }
-                                            BudgetAction::None => {
-                                                if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
-                                                    if let Some(sub) = &video_sub {
-                                                        sub.request_keyframe();
-                                                    }
-                                                    last_kf_req = Instant::now();
-                                                }
-                                            }
-                                        }
-                                    } else if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
+                                    BudgetAction::PacingAdjusted => {
                                         if let Some(sub) = &video_sub {
-                                            sub.request_keyframe();
+                                            sub.set_pacing_fps(budget_gov.target_fps());
                                         }
-                                        last_kf_req = Instant::now();
                                     }
+                                    BudgetAction::None => {}
                                 }
-                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
+                            if pushed == Pushed::Overflow && last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
+                                if let Some(sub) = &video_sub {
+                                    sub.request_keyframe();
+                                }
+                                last_kf_req = Instant::now();
                             }
                         }
                     }

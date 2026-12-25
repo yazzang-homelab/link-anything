@@ -10,4 +10,5 @@ pub mod rtc;
 pub mod server;
 pub mod tls;
 pub mod video;
+pub mod video_backlog;
 pub mod video_budget;
