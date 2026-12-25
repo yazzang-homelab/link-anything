@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{ConnectInfo, Extension, State, WebSocketUpgrade};
-use axum::http::HeaderMap;
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
@@ -58,10 +58,16 @@ async fn ws_relay_handler(
     State(state): State<Arc<RelayState>>,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-) -> impl IntoResponse {
+) -> Response {
     let client_ip = extract_client_ip(&headers, connect_info.map(|c| c.0 .0));
+    let Some(connection) = state.admit(client_ip) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "too many connections").into_response();
+    };
     ws.max_message_size(MAX_SIGNALING_MESSAGE)
-        .on_upgrade(move |socket| handle_relay_socket(socket, state, client_ip))
+        .on_upgrade(move |socket| async move {
+            handle_relay_socket(socket, state, client_ip).await;
+            drop(connection);
+        })
 }
 
 /// Session descriptions are a few kilobytes; the default limit is 64 MiB.
@@ -95,7 +101,7 @@ enum Role {
 
 async fn handle_relay_socket(socket: WebSocket, state: Arc<RelayState>, client_ip: IpAddr) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(state::OUTBOX_LENGTH);
 
     let writer_task = tokio::spawn(async move {
         while let Some(txt) = out_rx.recv().await {
@@ -105,6 +111,9 @@ async fn handle_relay_socket(socket: WebSocket, state: Arc<RelayState>, client_i
         }
     });
 
+    let reply = |msg: &SignalingMessage| {
+        let _ = out_tx.try_send(serde_json::to_string(msg).unwrap_or_default());
+    };
     let mut role = Role::Unbound;
 
     while let Some(Ok(frame)) = ws_rx.next().await {
@@ -119,7 +128,7 @@ async fn handle_relay_socket(socket: WebSocket, state: Arc<RelayState>, client_i
                 code: "bad_json".into(),
                 message: "Invalid signaling JSON".into(),
             };
-            let _ = out_tx.send(serde_json::to_string(&err).unwrap_or_default());
+            reply(&err);
             continue;
         };
 
@@ -129,7 +138,7 @@ async fn handle_relay_socket(socket: WebSocket, state: Arc<RelayState>, client_i
                     state.touch(code);
                 }
                 let pong = SignalingMessage::Pong { ts };
-                let _ = out_tx.send(serde_json::to_string(&pong).unwrap_or_default());
+                reply(&pong);
             }
             SignalingMessage::RegisterHost {
                 code,
@@ -153,10 +162,10 @@ async fn handle_relay_socket(socket: WebSocket, state: Arc<RelayState>, client_i
                             code: norm_code,
                             session_id: Uuid::new_v4().to_string(),
                         };
-                        let _ = out_tx.send(serde_json::to_string(&ack).unwrap_or_default());
+                        reply(&ack);
                     }
                     Err(err_msg) => {
-                        let _ = out_tx.send(serde_json::to_string(&err_msg).unwrap_or_default());
+                        reply(&err_msg);
                     }
                 }
             }
@@ -181,7 +190,7 @@ async fn handle_relay_socket(socket: WebSocket, state: Arc<RelayState>, client_i
                         };
                     }
                     Err(err_msg) => {
-                        let _ = out_tx.send(serde_json::to_string(&err_msg).unwrap_or_default());
+                        reply(&err_msg);
                     }
                 }
             }
