@@ -34,6 +34,10 @@ on:
         type: choice
         options: [draft, completed]
         default: draft
+      play_dry_run:
+        description: Only show what is on Google Play and what would be uploaded
+        type: boolean
+        default: false
       notes_en:
         description: Release notes (en-US, max 500 chars)
         required: false
@@ -167,6 +171,7 @@ jobs:
           APP_ID: ${{ steps.app.outputs.id }}
           TRACK: ${{ inputs.play_track }}
           STATUS: ${{ inputs.play_status }}
+          SUBMIT: ${{ inputs.play_dry_run && ' ' || '--submit' }}
           NOTES_EN: ${{ inputs.notes_en }}
           NOTES_KO: ${{ inputs.notes_ko }}
           NOTES_ZH: ${{ inputs.notes_zh }}
@@ -184,4 +189,4 @@ jobs:
           python3 tools/play_upload.py --key-file "$RUNNER_TEMP/play.json" --package "$APP_ID" \
             --aab app/build/outputs/bundle/release/app-release.aab --version-code "$VERSION_CODE" \
             --track "$TRACK" --status "$STATUS" --release-name "$VERSION_CODE ($version_name)" \
-            "${notes[@]}" --submit
+            "${notes[@]}" $SUBMIT

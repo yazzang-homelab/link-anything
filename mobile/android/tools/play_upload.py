@@ -4,8 +4,8 @@
 Everything happens inside a single Play "edit", so nothing becomes visible until the final commit:
 
   1. authenticate with a service-account key (JWT bearer grant, RS256)
-  2. open an edit, print every track, and refuse to continue unless --version-code is higher than
-     every version code already uploaded
+  2. open an edit, print every track, the countries of --track and the store listing, and refuse to
+     continue unless --version-code is higher than every version code already uploaded
   3. (with --submit) upload the bundle and confirm Play read the same version code and SHA-256
   4. assign it to --track with --status and localized release notes
   5. validate + commit the edit
@@ -143,6 +143,25 @@ def describe_tracks(tracks: list[dict]) -> int:
     return highest
 
 
+def describe_store_entry(play: PlayClient, edit: str, track: str) -> None:
+    """Print where the track is available and what the store shows. Only for information."""
+    try:
+        where = play.request("GET", f"{edit}/countryAvailability/{track}")
+        countries = [c.get("countryCode", "?") for c in where.get("countries", [])]
+        rest = ", and the rest of the world" if where.get("restOfWorld") else ""
+        print(f"countries of {track}: {len(countries)}{rest} {' '.join(sorted(countries))}")
+        for listing in play.request("GET", f"{edit}/listings").get("listings", []):
+            language = listing["language"]
+            print(f"listing {language}: {listing.get('title')!r}, {listing.get('shortDescription')!r}, "
+                  f"description of {len(listing.get('fullDescription', ''))} characters")
+            for kind in ("icon", "featureGraphic", "phoneScreenshots", "sevenInchScreenshots",
+                         "tenInchScreenshots"):
+                images = play.request("GET", f"{edit}/listings/{language}/{kind}").get("images", [])
+                print(f"  {kind}: {len(images)}")
+    except PlayApiError as exc:
+        print(f"note: {exc}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--key-file", required=True, help="Google Play service-account JSON (never commit it)")
@@ -175,6 +194,7 @@ def main() -> None:
         highest = describe_tracks(play.request("GET", f"/edits/{edit_id}/tracks").get("tracks", []))
         bundles = play.request("GET", f"/edits/{edit_id}/bundles").get("bundles", [])
         highest = max([highest, *(int(b["versionCode"]) for b in bundles)])
+        describe_store_entry(play, f"/edits/{edit_id}", args.track)
         if args.version_code <= highest:
             raise PlayApiError(f"versionCode {args.version_code} must be greater than {highest}")
 
