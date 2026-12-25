@@ -8,6 +8,7 @@ use egui::{
 };
 use link_protocol::DisplayInfo;
 
+use super::i18n::t;
 use super::icons::{draw_icon, paint_icon, Icon};
 use super::theme::{semibold_family, ThemePalette};
 
@@ -132,7 +133,7 @@ pub fn render_toasts(ctx: &egui::Context, pal: &ThemePalette, stack: &mut ToastS
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if icon_button(ui, pal, Icon::X, 13.0, "닫기", false)
+                                        if icon_button(ui, pal, Icon::X, 13.0, t("닫기"), false)
                                             .clicked()
                                         {
                                             dismissed.push(item.id);
@@ -249,81 +250,106 @@ pub fn sparkline_chart(
         .corner_radius(8)
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_width(width);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(11.0).color(pal.text_muted));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(value_text)
-                            .font(FontId::new(12.0, semibold_family()))
-                            .color(color),
-                    );
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).size(11.0).color(pal.text_muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(value_text)
+                                .font(FontId::new(12.0, semibold_family()))
+                                .color(color),
+                        );
+                    });
                 });
-            });
-            ui.add_space(4.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(rect, CornerRadius::same(4), pal.bg_input);
+                ui.add_space(4.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(rect, CornerRadius::same(4), pal.bg_input);
 
-            if samples.len() >= 2 {
-                let max_val = samples.iter().copied().fold(floor_max.max(1.0), f32::max);
-                let n = samples.len();
-                let mut pts = Vec::with_capacity(n);
-                for (i, &val) in samples.iter().enumerate() {
-                    let tx = i as f32 / (n - 1) as f32;
-                    let ty = (val / max_val).clamp(0.0, 1.0);
-                    let x = rect.left() + 2.0 + tx * (rect.width() - 4.0);
-                    let y = rect.bottom() - 2.0 - ty * (rect.height() - 4.0);
-                    pts.push(Pos2::new(x, y));
+                if samples.len() >= 2 {
+                    let max_val = samples.iter().copied().fold(floor_max.max(1.0), f32::max);
+                    let n = samples.len();
+                    let mut pts = Vec::with_capacity(n);
+                    for (i, &val) in samples.iter().enumerate() {
+                        let tx = i as f32 / (n - 1) as f32;
+                        let ty = (val / max_val).clamp(0.0, 1.0);
+                        let x = rect.left() + 2.0 + tx * (rect.width() - 4.0);
+                        let y = rect.bottom() - 2.0 - ty * (rect.height() - 4.0);
+                        pts.push(Pos2::new(x, y));
+                    }
+                    // Subtle translucent fill under curve
+                    let fill_color =
+                        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
+                    for w in pts.windows(2) {
+                        let quad = vec![
+                            w[0],
+                            w[1],
+                            Pos2::new(w[1].x, rect.bottom() - 1.0),
+                            Pos2::new(w[0].x, rect.bottom() - 1.0),
+                        ];
+                        painter.add(egui::Shape::convex_polygon(quad, fill_color, Stroke::NONE));
+                    }
+                    painter.add(egui::Shape::line(pts, Stroke::new(1.6_f32, color)));
                 }
-                // Subtle translucent fill under curve
-                let fill_color =
-                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
-                for w in pts.windows(2) {
-                    let quad = vec![
-                        w[0],
-                        w[1],
-                        Pos2::new(w[1].x, rect.bottom() - 1.0),
-                        Pos2::new(w[0].x, rect.bottom() - 1.0),
-                    ];
-                    painter.add(egui::Shape::convex_polygon(quad, fill_color, Stroke::NONE));
-                }
-                painter.add(egui::Shape::line(pts, Stroke::new(1.6_f32, color)));
-            }
+            })
         });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Toggle Switch & Setting Row
+// Pages, Rows & Text Fields
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn toggle_switch(ui: &mut Ui, pal: &ThemePalette, on: &mut bool) -> Response {
-    let desired_size = Vec2::new(38.0, 20.0);
-    let (rect, mut resp) = ui.allocate_exact_size(desired_size, Sense::click());
-    if resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
-    if ui.is_rect_visible(rect) {
-        let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
-        let bg = if *on {
-            pal.accent_indigo
-        } else if resp.hovered() {
-            pal.bg_hover
-        } else {
-            pal.border_strong
-        };
-        let radius = rect.height() * 0.5;
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(radius.round() as u8), bg);
-        let knob_r = radius - 2.5;
-        let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
-        ui.painter()
-            .circle_filled(Pos2::new(knob_x, rect.center().y), knob_r, Color32::WHITE);
-    }
-    resp
+/// A page that scrolls down. It is as wide as the window allows, up to `max_width`.
+pub fn page(ui: &mut Ui, id: &str, max_width: f32, content: impl FnOnce(&mut Ui)) {
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width().min(max_width));
+            content(ui);
+            ui.add_space(16.0);
+        });
 }
 
+/// A row that is filled from its right end: first the buttons, then the rest in the space they leave.
+pub fn row_from_right(ui: &mut Ui, height: f32, content: impl FnOnce(&mut Ui)) {
+    let size = Vec2::new(ui.available_width(), height);
+    let from_right = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, from_right, content);
+}
+
+/// An icon with a title and a line below it, in what is left of a row. Long texts are cut off.
+pub fn two_lines(ui: &mut Ui, pal: &ThemePalette, icon: Icon, title: &str, about: &str) {
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        draw_icon(ui, icon, 17.0, pal.accent_cyan);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let title = RichText::new(title)
+                .font(FontId::new(13.0, semibold_family()))
+                .color(pal.text_primary);
+            ui.add(egui::Label::new(title).truncate());
+            let about = RichText::new(about).size(11.5).color(pal.text_muted);
+            ui.add(egui::Label::new(about).truncate());
+        });
+    });
+}
+
+pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Response {
+    let margin = Margin::symmetric(10, 7);
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .hint_text(hint)
+            .margin(margin)
+            .desired_width(width - margin.sum().x),
+    )
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Setting with a Switch
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A click anywhere in the row turns the setting on or off.
 pub fn toggle_setting_row(
     ui: &mut Ui,
     pal: &ThemePalette,
@@ -332,42 +358,59 @@ pub fn toggle_setting_row(
     subtitle: &str,
     value: &mut bool,
 ) -> Response {
-    let mut changed = false;
-    let frame_resp = Frame::new()
+    let id = ui.id().with(("setting", title));
+    let frame = Frame::new()
         .fill(pal.bg_elevated)
         .stroke(Stroke::new(1.0_f32, pal.border_subtle))
         .corner_radius(10)
-        .inner_margin(Margin::symmetric(12, 9))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let icon_col = if *value {
-                    pal.accent_indigo
-                } else {
-                    pal.text_muted
-                };
-                draw_icon(ui, icon, 17.0, icon_col);
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(
-                        RichText::new(title)
+            row_from_right(ui, 34.0, |ui| {
+                let (switch, _) = ui.allocate_exact_size(Vec2::new(38.0, 20.0), Sense::hover());
+                paint_switch(ui, pal, switch, id, *value);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let color = if *value {
+                        pal.accent_indigo
+                    } else {
+                        pal.text_muted
+                    };
+                    draw_icon(ui, icon, 17.0, color);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        let title = RichText::new(title)
                             .font(FontId::new(13.0, semibold_family()))
-                            .color(pal.text_primary),
-                    );
-                    ui.label(RichText::new(subtitle).size(11.5).color(pal.text_muted));
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if toggle_switch(ui, pal, value).changed() {
-                        changed = true;
-                    }
+                            .color(pal.text_primary);
+                        ui.add(egui::Label::new(title).selectable(false));
+                        let subtitle = RichText::new(subtitle).size(11.5).color(pal.text_muted);
+                        ui.add(egui::Label::new(subtitle).selectable(false));
+                    });
                 });
             });
         });
-    let mut resp = frame_resp.response;
-    if changed {
-        resp.mark_changed();
+    let mut row = ui
+        .interact(frame.response.rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if row.clicked() {
+        *value = !*value;
+        row.mark_changed();
     }
-    resp
+    row
+}
+
+fn paint_switch(ui: &Ui, pal: &ThemePalette, rect: Rect, id: Id, on: bool) {
+    let how_on = ui.ctx().animate_bool_responsive(id, on);
+    let color = if on {
+        pal.accent_indigo
+    } else {
+        pal.border_strong
+    };
+    let radius = rect.height() * 0.5;
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(radius.round() as u8), color);
+    let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+    let knob = Pos2::new(knob_x, rect.center().y);
+    painter.circle_filled(knob, radius - 2.5, Color32::WHITE);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -604,11 +647,17 @@ pub fn pill_badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
         });
 }
 
+/// Shows that something is going on. While `active` it also keeps the window up to date: often in the
+/// window that is being used, now and then in others, which may stay open for days.
 pub fn pulsing_dot(ui: &mut Ui, color: Color32, active: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+    let in_use = ui.input(|i| i.focused);
+    if active && !in_use {
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
     if ui.is_rect_visible(rect) {
         let c = rect.center();
-        if active {
+        if active && in_use {
             let t = ui.input(|i| i.time) as f32;
             let pulse = (t * 2.6).sin() * 0.5 + 0.5;
             let ring_r = 3.5 + pulse * 3.0;
@@ -624,31 +673,34 @@ pub fn pulsing_dot(ui: &mut Ui, color: Color32, active: bool) {
     }
 }
 
-pub fn otp_code_tiles(ui: &mut Ui, pal: &ThemePalette, code: &str) {
-    let digits: Vec<char> = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for (idx, ch) in digits.iter().enumerate() {
-            if idx == 3 && digits.len() == 6 {
-                ui.label(RichText::new("–").size(20.0).color(pal.text_muted));
-            }
-            Frame::new()
-                .fill(pal.bg_input)
-                .stroke(Stroke::new(1.2_f32, pal.border_strong))
-                .corner_radius(8)
-                .inner_margin(Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(ch.to_string())
-                            .font(FontId::new(22.0, egui::FontFamily::Monospace))
-                            .color(pal.accent_cyan),
-                    );
-                });
+/// The digits of a pairing code, in two groups.
+pub fn code_tiles(ui: &mut Ui, pal: &ThemePalette, code: &str) {
+    let digits: Vec<char> = code.chars().filter(char::is_ascii_digit).collect();
+    ui.spacing_mut().item_spacing.x = 4.0;
+    for (i, digit) in digits.iter().enumerate() {
+        if i == digits.len() / 2 {
+            ui.add_space(8.0);
         }
-    });
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(30.0, 40.0), Sense::hover());
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(8),
+            pal.bg_input,
+            Stroke::new(1.2_f32, pal.border_strong),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            digit,
+            FontId::new(20.0, egui::FontFamily::Monospace),
+            pal.accent_cyan,
+        );
+    }
 }
 
-pub fn readiness_ring(ui: &mut Ui, pal: &ThemePalette, score: u8, label: &str) {
+pub fn readiness_ring(ui: &mut Ui, pal: &ThemePalette, score: u8) {
     let size = 96.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -678,18 +730,11 @@ pub fn readiness_ring(ui: &mut Ui, pal: &ThemePalette, score: u8, label: &str) {
         painter.add(egui::Shape::line(pts, Stroke::new(sw, color)));
 
         painter.text(
-            Pos2::new(c.x, c.y - 6.0),
+            c,
             Align2::CENTER_CENTER,
             format!("{score}%"),
             FontId::new(20.0, semibold_family()),
             pal.text_primary,
-        );
-        painter.text(
-            Pos2::new(c.x, c.y + 14.0),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::new(10.5, egui::FontFamily::Proportional),
-            pal.text_muted,
         );
     }
 }

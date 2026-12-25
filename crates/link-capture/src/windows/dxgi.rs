@@ -1,8 +1,7 @@
 //! DXGI Desktop Duplication (`IDXGIOutputDuplication`) capture backend using `windows` 0.58.
 
-use std::mem::size_of;
-use std::ptr::copy_nonoverlapping;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::mem::{size_of, size_of_val};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use link_protocol::DisplayInfo;
 use windows::core::Interface;
@@ -15,10 +14,14 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
+    DXGI_MODE_ROTATION_ROTATE90, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     DXGI_OUTDUPL_MOVE_RECT,
 };
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
@@ -27,16 +30,49 @@ use super::{
     canonical_win_display_id, disambiguate_display_ids, enable_per_monitor_dpi_awareness,
     query_monitor_scale,
 };
+use crate::rotation::Rotation;
 use crate::{CaptureError, CaptureStatus, DirtyRect, PixelFormat, RawFrame};
 
-struct FrameReleaseGuard<'a>(&'a IDXGIOutputDuplication);
+/// How long to wait before asking again for an output that Windows refused to duplicate.
+const FIRST_PAUSE: Duration = Duration::from_millis(100);
+const LONGEST_PAUSE: Duration = Duration::from_secs(5);
 
-impl Drop for FrameReleaseGuard<'_> {
+/// A new picture of an output. It has to be given back before the next one can come.
+struct Picture<'a> {
+    duplication: &'a IDXGIOutputDuplication,
+    info: DXGI_OUTDUPL_FRAME_INFO,
+    resource: Option<IDXGIResource>,
+}
+
+impl Drop for Picture<'_> {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.0.ReleaseFrame();
+            let _ = self.duplication.ReleaseFrame();
         }
     }
+}
+
+/// Waits until something is drawn. `None` if that did not happen, or if only the pointer moved.
+fn next_picture(
+    duplication: &IDXGIOutputDuplication,
+    timeout: Duration,
+    first: bool,
+) -> windows::core::Result<Option<Picture<'_>>> {
+    let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+    let mut resource = None;
+    let timeout_ms = timeout.as_millis() as u32;
+    match unsafe { duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) } {
+        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+        result => result?,
+    }
+    let picture = Picture {
+        duplication,
+        info,
+        resource,
+    };
+    // Until something was drawn, the texture of a new duplication is black.
+    let drawn = info.LastPresentTime != 0 || (info.AccumulatedFrames != 0 && !first);
+    Ok(drawn.then_some(picture))
 }
 
 struct DxgiOutput {
@@ -45,35 +81,98 @@ struct DxgiOutput {
     context: ID3D11DeviceContext,
     output1: IDXGIOutput1,
     duplication: Option<IDXGIOutputDuplication>,
+    rotation: Rotation,
+    /// When to ask for a duplication again, and how long to wait after the next failure.
+    retry: (Instant, Duration),
     staging: Option<ID3D11Texture2D>,
     staging_desc: (u32, u32, DXGI_FORMAT),
-    meta_buf: Vec<u8>,
+    move_rects: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+    dirty_rects: Vec<RECT>,
     frame_seq: u64,
+    /// Whether the caller has the picture, so that changes to it are enough.
     has_captured_once: bool,
+    /// Whether the caller was sent to GDI for the first picture.
+    gdi_helped: bool,
 }
 
 unsafe impl Send for DxgiOutput {}
 
+impl DxgiOutput {
+    /// Starts to receive the pictures of this output. They end when the desktop or its mode changes.
+    fn duplicate(&mut self) -> Result<(), CaptureError> {
+        // A process can have only one duplication per output, so the old one has to go first.
+        self.duplication = None;
+        let (not_before, pause) = self.retry;
+        if Instant::now() < not_before {
+            return Err(CaptureError::Unavailable(
+                "DXGI duplication was refused a moment ago".into(),
+            ));
+        }
+        match unsafe { self.output1.DuplicateOutput(&self.device) } {
+            Ok(duplication) => {
+                self.rotation = match unsafe { duplication.GetDesc() }.Rotation {
+                    DXGI_MODE_ROTATION_ROTATE90 => Rotation::By90,
+                    DXGI_MODE_ROTATION_ROTATE180 => Rotation::By180,
+                    DXGI_MODE_ROTATION_ROTATE270 => Rotation::By270,
+                    _ => Rotation::None,
+                };
+                self.duplication = Some(duplication);
+                self.has_captured_once = false;
+                self.gdi_helped = false;
+                self.retry.1 = FIRST_PAUSE;
+                Ok(())
+            }
+            Err(e) => {
+                self.retry = (Instant::now() + pause, (pause * 2).min(LONGEST_PAUSE));
+                Err(dxgi_error("DuplicateOutput", &e))
+            }
+        }
+    }
+}
+
+/// `Lost` if the graphics device is gone. Everything has to be set up again then.
+fn dxgi_error(what: &str, e: &windows::core::Error) -> CaptureError {
+    let message = format!("DXGI {what} failed: {e}");
+    match e.code() {
+        DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DEVICE_HUNG => {
+            CaptureError::Lost(message)
+        }
+        _ => CaptureError::Unavailable(message),
+    }
+}
+
+/// `Lost` from [`Self::capture_into`] means that monitors or graphics devices changed, and that a new
+/// one of these is needed. After `Unavailable`, the next attempt may succeed.
 pub struct DxgiCapturer {
+    factory: IDXGIFactory1,
     outputs: Vec<DxgiOutput>,
 }
 
 impl DxgiCapturer {
     pub fn connect() -> Result<Self, CaptureError> {
         enable_per_monitor_dpi_awareness();
-        let outputs = Self::enumerate_outputs()?;
-        if outputs.is_empty() {
-            return Err(CaptureError::Unavailable(
-                "no attached DXGI desktop outputs found".into(),
-            ));
-        }
-        Ok(Self { outputs })
-    }
-
-    fn enumerate_outputs() -> Result<Vec<DxgiOutput>, CaptureError> {
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
             .map_err(|e| CaptureError::Unavailable(format!("CreateDXGIFactory1 failed: {e}")))?;
+        let outputs = Self::enumerate_outputs(&factory);
+        if outputs.iter().all(|output| output.duplication.is_none()) {
+            return Err(CaptureError::Unavailable(
+                "no DXGI desktop output can be duplicated".into(),
+            ));
+        }
+        Ok(Self { factory, outputs })
+    }
 
+    /// Whether the outputs are still those that were found when connecting.
+    pub fn matches(&self, monitors: &[DisplayInfo]) -> bool {
+        let place = |d: &DisplayInfo| (d.id.clone(), d.x, d.y, d.width, d.height);
+        unsafe { self.factory.IsCurrent() }.as_bool()
+            && monitors.len() == self.outputs.len()
+            && monitors
+                .iter()
+                .all(|m| self.outputs.iter().any(|o| place(&o.display) == place(m)))
+    }
+
+    fn enumerate_outputs(factory: &IDXGIFactory1) -> Vec<DxgiOutput> {
         let mut outputs = Vec::new();
         let feature_levels = [
             D3D_FEATURE_LEVEL_11_0,
@@ -143,18 +242,6 @@ impl DxgiCapturer {
                     Err(_) => continue,
                 };
 
-                let duplication = match unsafe { output1.DuplicateOutput(&device) } {
-                    Ok(dup) => dup,
-                    Err(e) => {
-                        tracing::debug!(
-                            adapter_idx = adapter_idx - 1,
-                            output_idx = output_idx - 1,
-                            "DXGI DuplicateOutput failed: {e}"
-                        );
-                        continue;
-                    }
-                };
-
                 let rc = desc.DesktopCoordinates;
                 let width = (rc.right - rc.left).max(1) as u32;
                 let height = (rc.bottom - rc.top).max(1) as u32;
@@ -178,7 +265,7 @@ impl DxgiCapturer {
                 let id = canonical_win_display_id(&device_name, idx);
                 let scale = query_monitor_scale(desc.Monitor);
 
-                outputs.push(DxgiOutput {
+                let mut output = DxgiOutput {
                     display: DisplayInfo {
                         id,
                         name: if device_name.is_empty() {
@@ -196,13 +283,26 @@ impl DxgiCapturer {
                     device,
                     context,
                     output1,
-                    duplication: Some(duplication),
+                    duplication: None,
+                    rotation: Rotation::None,
+                    retry: (Instant::now(), FIRST_PAUSE),
                     staging: None,
                     staging_desc: (0, 0, DXGI_FORMAT(0)),
-                    meta_buf: Vec::new(),
+                    move_rects: Vec::new(),
+                    dirty_rects: Vec::new(),
                     frame_seq: 0,
                     has_captured_once: false,
-                });
+                    gdi_helped: false,
+                };
+                // If this one fails for now, it stays in the list and is tried again later.
+                if let Err(e) = output.duplicate() {
+                    tracing::debug!(
+                        adapter_idx = adapter_idx - 1,
+                        output_idx = output_idx - 1,
+                        "{e}"
+                    );
+                }
+                outputs.push(output);
             }
         }
 
@@ -212,23 +312,28 @@ impl DxgiCapturer {
             o.display = info;
         }
 
-        Ok(outputs)
+        outputs
     }
 
     pub fn displays(&self) -> Vec<DisplayInfo> {
         self.outputs.iter().map(|o| o.display.clone()).collect()
     }
 
-    pub fn refresh_displays(&mut self) -> Vec<DisplayInfo> {
-        if let Ok(new_outputs) = Self::enumerate_outputs() {
-            if !new_outputs.is_empty() {
-                self.outputs = new_outputs;
+    pub fn capture_into(
+        &mut self,
+        display_id: Option<&str>,
+        out: &mut RawFrame,
+    ) -> Result<CaptureStatus, CaptureError> {
+        self.capture_output(display_id, out).map_err(|e| match e {
+            // The outputs are from before a monitor or its mode changed.
+            CaptureError::Unavailable(why) if !unsafe { self.factory.IsCurrent() }.as_bool() => {
+                CaptureError::Lost(why)
             }
-        }
-        self.displays()
+            e => e,
+        })
     }
 
-    pub fn capture_into(
+    fn capture_output(
         &mut self,
         display_id: Option<&str>,
         out: &mut RawFrame,
@@ -248,98 +353,64 @@ impl DxgiCapturer {
         };
 
         let slot = &mut self.outputs[target_idx];
-        let needs_initial = !slot.has_captured_once
-            || out.data.is_empty()
-            || out.width != slot.display.width
-            || out.height != slot.display.height;
+        let has_size = !out.data.is_empty()
+            && out.width == slot.display.width
+            && out.height == slot.display.height;
+        let mut needs_initial = !slot.has_captured_once || slot.duplication.is_none() || !has_size;
 
-        // When >1 display is active, use non-blocking AcquireNextFrame(0) so one idle display
-        // never starves another active display.
-        let timeout_ms = if multi_display && !needs_initial {
-            0
-        } else {
-            16
-        };
-
-        if slot.duplication.is_none() {
-            let dup = unsafe { slot.output1.DuplicateOutput(&slot.device) }.map_err(|e| {
-                CaptureError::Unavailable(format!("DXGI DuplicateOutput recreate failed: {e}"))
-            })?;
-            slot.duplication = Some(dup);
-        }
-
-        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource = None;
-
-        let acquire_res = {
-            let dup = slot.duplication.as_ref().expect("duplication present");
-            unsafe { dup.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) }
-        };
-
-        if let Err(err) = acquire_res {
-            if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
-                if !needs_initial {
-                    return Ok(CaptureStatus::Unchanged);
-                }
-                // Static screen with a valid cached frame of matching dimensions: stay on DXGI
-                // instead of falling back to slow GDI.
-                if !out.data.is_empty()
-                    && out.width == slot.display.width
-                    && out.height == slot.display.height
-                {
-                    slot.has_captured_once = true;
-                    return Ok(CaptureStatus::Unchanged);
-                }
-                // Truly empty initial buffer: give DXGI one slightly longer 50ms chance before
-                // letting GDI seed the very first frame.
-                let dup_ref = slot.duplication.as_ref().expect("duplication present");
-                if unsafe { dup_ref.AcquireNextFrame(50, &mut frame_info, &mut resource) }.is_err()
-                {
-                    return Err(CaptureError::Unavailable(
-                        "DXGI initial frame wait timeout".into(),
-                    ));
-                }
-            } else if err.code() == DXGI_ERROR_ACCESS_LOST {
-                slot.duplication = None;
-                let dup = unsafe { slot.output1.DuplicateOutput(&slot.device) }.map_err(|e| {
-                    CaptureError::Unavailable(format!("DXGI access lost recreate failed: {e}"))
-                })?;
-                slot.duplication = Some(dup);
-                let dup_ref = slot.duplication.as_ref().expect("duplication present");
-                unsafe { dup_ref.AcquireNextFrame(16, &mut frame_info, &mut resource) }.map_err(
-                    |e| {
-                        CaptureError::Unavailable(format!(
-                            "DXGI AcquireNextFrame retry failed: {e}"
-                        ))
-                    },
-                )?;
+        // When >1 display is active, do not wait, so that one idle display never starves another.
+        // The very first picture gets a little more time before GDI has to help out.
+        let mut deadline = Instant::now()
+            + Duration::from_millis(if multi_display && !needs_initial {
+                0
+            } else if out.data.is_empty() {
+                66
             } else {
-                return Err(CaptureError::Unavailable(format!(
-                    "DXGI AcquireNextFrame failed: {err}"
-                )));
+                16
+            });
+        let mut access_lost = false;
+        let picture = loop {
+            if slot.duplication.is_none() {
+                slot.duplicate()?;
+                needs_initial = true;
             }
-        }
-
-        let dup_ref = slot.duplication.as_ref().expect("duplication present");
-        let _release_guard = FrameReleaseGuard(dup_ref);
-
-        let w = slot.display.width;
-        let h = slot.display.height;
-        let dirty_rects = Self::collect_dirty_rects(dup_ref, &frame_info, &mut slot.meta_buf, w, h);
-
-        if frame_info.LastPresentTime == 0 && dirty_rects.is_empty() && !needs_initial {
-            return Ok(CaptureStatus::Unchanged);
-        }
-
-        let Some(res) = resource else {
+            let duplication = slot.duplication.as_ref().expect("just created");
+            let left = deadline.saturating_duration_since(Instant::now());
+            let err = match next_picture(duplication, left, needs_initial) {
+                Ok(None) if needs_initial && Instant::now() < deadline => continue,
+                Ok(picture) => break picture,
+                Err(err) => err,
+            };
+            slot.duplication = None;
+            if err.code() != DXGI_ERROR_ACCESS_LOST || access_lost {
+                return Err(dxgi_error("AcquireNextFrame", &err));
+            }
+            if !unsafe { self.factory.IsCurrent() }.as_bool() {
+                return Err(CaptureError::Lost("a monitor or its mode changed".into()));
+            }
+            access_lost = true;
+            deadline = Instant::now() + Duration::from_millis(16);
+        };
+        let Some(picture) = picture else {
             if !needs_initial {
                 return Ok(CaptureStatus::Unchanged);
             }
-            return Err(CaptureError::Unavailable(
-                "DXGI AcquireNextFrame returned null resource".into(),
-            ));
+            if slot.gdi_helped && has_size {
+                // GDI delivered the picture that was missing here, and nothing was drawn since.
+                slot.has_captured_once = true;
+                return Ok(CaptureStatus::Unchanged);
+            }
+            slot.gdi_helped = true;
+            return Err(CaptureError::Unavailable("DXGI has no picture yet".into()));
         };
 
+        if !read_changes(&picture, &mut slot.move_rects, &mut slot.dirty_rects) {
+            needs_initial = true;
+        }
+
+        let res = picture.resource.as_ref().ok_or_else(|| {
+            CaptureError::Unavailable("DXGI AcquireNextFrame returned no texture".into())
+        })?;
         let tex: ID3D11Texture2D = res.cast().map_err(|e| {
             CaptureError::Unavailable(format!("DXGI resource cast to Texture2D failed: {e}"))
         })?;
@@ -371,7 +442,7 @@ impl DxgiCapturer {
                 slot.device
                     .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
             }
-            .map_err(|e| CaptureError::Unavailable(format!("CreateTexture2D staging: {e}")))?;
+            .map_err(|e| dxgi_error("CreateTexture2D", &e))?;
             slot.staging = staging_tex;
             slot.staging_desc = (tex_desc.Width, tex_desc.Height, tex_desc.Format);
         }
@@ -393,30 +464,28 @@ impl DxgiCapturer {
             slot.context
                 .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
         }
-        .map_err(|e| CaptureError::Unavailable(format!("D3D11 Map staging failed: {e}")))?;
+        .map_err(|e| dxgi_error("Map", &e))?;
 
-        let frame_w = tex_desc.Width.max(1);
-        let frame_h = tex_desc.Height.max(1);
-        let row_bytes = (frame_w * 4) as usize;
-        let total_bytes = row_bytes * (frame_h as usize);
-        out.data.resize(total_bytes, 0);
-
-        let src_pitch = mapped.RowPitch as usize;
-        let src_base = mapped.pData.cast::<u8>();
-        if !src_base.is_null() && src_pitch >= row_bytes {
-            unsafe {
-                if src_pitch == row_bytes {
-                    copy_nonoverlapping(src_base, out.data.as_mut_ptr(), total_bytes);
-                } else {
-                    for y in 0..frame_h as usize {
-                        copy_nonoverlapping(
-                            src_base.add(y * src_pitch),
-                            out.data.as_mut_ptr().add(y * row_bytes),
-                            row_bytes,
-                        );
-                    }
-                }
-            }
+        // The picture comes as the panel is wired. `frame_w` x `frame_h` is its size after turning it.
+        let (tex_w, tex_h) = (tex_desc.Width.max(1), tex_desc.Height.max(1));
+        let (frame_w, frame_h) = slot.rotation.size(tex_w, tex_h);
+        out.data.resize(frame_w as usize * frame_h as usize * 4, 0);
+        let stride = mapped.RowPitch as usize;
+        if !mapped.pData.is_null() {
+            // SAFETY: the texture has `tex_h` rows and stays mapped until `Unmap`.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(
+                    mapped.pData.cast::<u8>(),
+                    stride * (tex_h as usize - 1) + tex_w as usize * 4,
+                )
+            };
+            slot.rotation.copy(
+                pixels,
+                stride,
+                tex_w as usize,
+                tex_h as usize,
+                &mut out.data,
+            );
         }
         unsafe {
             slot.context.Unmap(&dst_res, 0);
@@ -433,26 +502,21 @@ impl DxgiCapturer {
         out.format = PixelFormat::Bgra;
         out.timestamp_ms = timestamp_ms;
 
-        if slot.display.width != frame_w || slot.display.height != frame_h {
-            slot.display.width = frame_w;
-            slot.display.height = frame_h;
-        }
-        if let Ok(desc) = unsafe { slot.output1.GetDesc() } {
-            let rc = desc.DesktopCoordinates;
-            slot.display.x = rc.left;
-            slot.display.y = rc.top;
-            let dw = (rc.right - rc.left).max(1) as u32;
-            let dh = (rc.bottom - rc.top).max(1) as u32;
-            if dw == frame_w && dh == frame_h {
-                slot.display.width = dw;
-                slot.display.height = dh;
-            }
-        }
+        slot.display.width = frame_w;
+        slot.display.height = frame_h;
 
         slot.frame_seq = slot.frame_seq.wrapping_add(1).max(1);
         slot.has_captured_once = true;
 
-        let reported_dirty = if dirty_rects.is_empty() || needs_initial {
+        let changed: Vec<DirtyRect> = slot
+            .move_rects
+            .iter()
+            .flat_map(moved_parts)
+            .chain(slot.dirty_rects.iter().copied())
+            .filter_map(|rect| clamped_rect(rect, tex_w, tex_h))
+            .map(|rect| slot.rotation.rect(rect, tex_w, tex_h))
+            .collect();
+        let reported_dirty = if changed.is_empty() || needs_initial {
             vec![DirtyRect {
                 x: 0,
                 y: 0,
@@ -460,7 +524,7 @@ impl DxgiCapturer {
                 height: frame_h,
             }]
         } else {
-            dirty_rects
+            changed
         };
 
         Ok(CaptureStatus::Captured {
@@ -468,90 +532,99 @@ impl DxgiCapturer {
             frame_seq: slot.frame_seq,
         })
     }
-
-    fn collect_dirty_rects(
-        dup: &IDXGIOutputDuplication,
-        frame_info: &DXGI_OUTDUPL_FRAME_INFO,
-        meta_buf: &mut Vec<u8>,
-        fb_w: u32,
-        fb_h: u32,
-    ) -> Vec<DirtyRect> {
-        let mut rects = Vec::new();
-        let meta_size = frame_info.TotalMetadataBufferSize as usize;
-        if meta_size == 0 {
-            return rects;
-        }
-        if meta_buf.len() < meta_size {
-            meta_buf.resize(meta_size, 0);
-        }
-
-        let mut move_bytes = 0u32;
-        let move_cap = meta_size as u32;
-        if unsafe {
-            dup.GetFrameMoveRects(
-                move_cap,
-                meta_buf.as_mut_ptr().cast::<DXGI_OUTDUPL_MOVE_RECT>(),
-                &mut move_bytes,
-            )
-        }
-        .is_ok()
-        {
-            let count = (move_bytes as usize) / size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-            let moves = unsafe {
-                std::slice::from_raw_parts(
-                    meta_buf.as_ptr().cast::<DXGI_OUTDUPL_MOVE_RECT>(),
-                    count,
-                )
-            };
-            for mv in moves {
-                let dst = mv.DestinationRect;
-                let mw = (dst.right - dst.left).max(0) as u32;
-                let mh = (dst.bottom - dst.top).max(0) as u32;
-                if mw > 0 && mh > 0 {
-                    // Mark both source and destination regions dirty so moving windows stay intact.
-                    let src_rect = RECT {
-                        left: mv.SourcePoint.x,
-                        top: mv.SourcePoint.y,
-                        right: mv.SourcePoint.x.saturating_add(mw as i32),
-                        bottom: mv.SourcePoint.y.saturating_add(mh as i32),
-                    };
-                    push_clamped_rect(&mut rects, src_rect, fb_w, fb_h);
-                    push_clamped_rect(&mut rects, dst, fb_w, fb_h);
-                }
-            }
-        }
-
-        let offset = (move_bytes as usize).min(meta_size);
-        let rem_bytes = meta_size - offset;
-        if rem_bytes >= size_of::<RECT>() {
-            let mut dirty_bytes = 0u32;
-            let dirty_ptr = unsafe { meta_buf.as_mut_ptr().add(offset).cast::<RECT>() };
-            if unsafe { dup.GetFrameDirtyRects(rem_bytes as u32, dirty_ptr, &mut dirty_bytes) }
-                .is_ok()
-            {
-                let count = (dirty_bytes as usize) / size_of::<RECT>();
-                let raw_rects = unsafe { std::slice::from_raw_parts(dirty_ptr, count) };
-                for &rc in raw_rects {
-                    push_clamped_rect(&mut rects, rc, fb_w, fb_h);
-                }
-            }
-        }
-
-        rects
-    }
 }
 
-fn push_clamped_rect(out: &mut Vec<DirtyRect>, rc: RECT, fb_w: u32, fb_h: u32) {
-    let x0 = rc.left.clamp(0, fb_w as i32) as u32;
-    let y0 = rc.top.clamp(0, fb_h as i32) as u32;
-    let x1 = rc.right.clamp(0, fb_w as i32) as u32;
-    let y1 = rc.bottom.clamp(0, fb_h as i32) as u32;
-    if x1 > x0 && y1 > y0 {
-        out.push(DirtyRect {
-            x: x0,
-            y: y0,
-            width: x1 - x0,
-            height: y1 - y0,
-        });
+/// Reads which parts of the picture moved or changed. `false` if that is not known.
+fn read_changes(
+    picture: &Picture,
+    moves: &mut Vec<DXGI_OUTDUPL_MOVE_RECT>,
+    dirty: &mut Vec<RECT>,
+) -> bool {
+    let dup = picture.duplication;
+    // The size is the sum of both lists.
+    let bytes = picture.info.TotalMetadataBufferSize as usize;
+    moves.clear();
+    dirty.clear();
+    if bytes == 0 {
+        return true;
+    }
+    moves.resize(
+        bytes.div_ceil(size_of::<DXGI_OUTDUPL_MOVE_RECT>()),
+        DXGI_OUTDUPL_MOVE_RECT::default(),
+    );
+    dirty.resize(bytes.div_ceil(size_of::<RECT>()), RECT::default());
+    let (mut move_bytes, mut dirty_bytes) = (0u32, 0u32);
+    let read = unsafe {
+        dup.GetFrameMoveRects(
+            size_of_val(&moves[..]) as u32,
+            moves.as_mut_ptr(),
+            &mut move_bytes,
+        )
+        .and_then(|()| {
+            dup.GetFrameDirtyRects(
+                size_of_val(&dirty[..]) as u32,
+                dirty.as_mut_ptr(),
+                &mut dirty_bytes,
+            )
+        })
+    };
+    if read.is_err() {
+        (move_bytes, dirty_bytes) = (0, 0);
+    }
+    moves.truncate(move_bytes as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>());
+    dirty.truncate(dirty_bytes as usize / size_of::<RECT>());
+    read.is_ok()
+}
+
+/// Where the moved part was, and where it is now.
+fn moved_parts(moved: &DXGI_OUTDUPL_MOVE_RECT) -> [RECT; 2] {
+    let to = moved.DestinationRect;
+    let from = moved.SourcePoint;
+    [
+        RECT {
+            left: from.x,
+            top: from.y,
+            right: from.x.saturating_add(to.right.saturating_sub(to.left)),
+            bottom: from.y.saturating_add(to.bottom.saturating_sub(to.top)),
+        },
+        to,
+    ]
+}
+
+fn clamped_rect(rc: RECT, width: u32, height: u32) -> Option<DirtyRect> {
+    let x0 = rc.left.clamp(0, width as i32) as u32;
+    let y0 = rc.top.clamp(0, height as i32) as u32;
+    let x1 = rc.right.clamp(0, width as i32) as u32;
+    let y1 = rc.bottom.clamp(0, height as i32) as u32;
+    (x1 > x0 && y1 > y0).then(|| DirtyRect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moved_windows_are_dirty_in_both_places() {
+        let moved = DXGI_OUTDUPL_MOVE_RECT {
+            SourcePoint: windows::Win32::Foundation::POINT { x: 10, y: 20 },
+            DestinationRect: RECT {
+                left: 1900,
+                top: 50,
+                right: 2000,
+                bottom: 90,
+            },
+        };
+        let parts: Vec<_> = moved_parts(&moved)
+            .into_iter()
+            .filter_map(|rect| clamped_rect(rect, 1920, 1080))
+            .map(|r| (r.x, r.y, r.width, r.height))
+            .collect();
+        assert_eq!(parts, [(10, 20, 100, 40), (1900, 50, 20, 40)]);
+        assert!(clamped_rect(RECT::default(), 1920, 1080).is_none());
     }
 }

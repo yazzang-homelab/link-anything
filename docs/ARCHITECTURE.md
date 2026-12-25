@@ -6,9 +6,9 @@
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/link-protocol` | Shared wire messages (`SignalingMessage`, `ControlMessage`, `InputEvent`, binary `/ws/control` wire codecs `0x05`/`0x06`, file/video DTOs), Ed25519 identity/challenge-response helpers, 10-digit pairing code normalization, and SRT/ASS → WebVTT subtitle converters. |
+| `crates/link-protocol` | Shared wire messages (`SignalingMessage`, `ControlMessage`, `InputEvent`, binary `/ws/control` wire codecs `0x05`/`0x06`, file/video DTOs), Ed25519 identity/challenge-response helpers, 10-digit pairing code normalization, and SRT/ASS/SMI → WebVTT subtitle converters. |
 | `crates/link-capture` | Cross-platform screen capture (Windows DXGI Desktop Duplication + GDI, Linux Wayland Portal/PipeWire + X11 RandR, macOS CoreGraphics, Headless), audio loopback, dedicated OS input injection, hardware H.264 encoders (`h264_amf`, `h264_nvenc`, `h264_qsv`, `h264_videotoolbox`, `h264_vaapi`, `OpenH264`) with automatic HW self-recovery, adaptive Tile/JPEG encoders, and `doctor` diagnostics. |
-| `crates/link-relay` | Self-hostable Axum WebSocket rendezvous & WebRTC signaling relay with 10-digit room routing, per-IP rate limiting, and `/ice-config`. |
+| `crates/link-relay` | Self-hostable Axum WebSocket rendezvous & WebRTC signaling relay with 10-digit room routing, per-IP rate limiting, and `/ice-config`. Experimental: no viewer in this repository connects through it yet. |
 | `crates/link-host` | Main Native GUI (`egui`/`eframe`), headless host daemon, HTTP/HTTPS + WebSocket server, embedded trilingual PWA (`rust-embed`), Control Island `InputExecutor`, WebRTC session manager, mDNS LAN + Tailscale discovery, streaming sandboxed file server, video Range/transmux server, and CLI client. |
 | `web/` | Trilingual (`en` / `ko` / `zh`) TypeScript + Vite PWA embedded directly into `link-anything`. |
 
@@ -27,10 +27,17 @@ To eliminate input freezes under video congestion or WAN jitter, `link-anything`
 - **Right Pane**: Connected remote device browsing via `/api/files/*` with server-enforced `allow_file_write` guard.
 - **Streaming Transfers**: Multi-GB uploads and downloads stream directly to/from disk (`DefaultBodyLimit::disable()` on authenticated `/api/files/upload`, `ReaderStream` multipart upload, chunked download) with recursive directory support and cross-OS canonical path handling.
 
+## Streaming (`v0.7.0+`)
+
+```
+capture thread → encoder worker → broadcast ring → one task per viewer → video backlog → socket
+```
+
+- There is one encoder worker for every combination of display, format and quality that viewers use, and the fastest viewer sets its pace. Each viewer's own backlog drops what a slow link cannot take, so one viewer never slows down another.
+- The backlog holds only pictures that the viewer can still decode. If something it needs was dropped, it asks for a full picture instead of sending a broken one.
+- When the screen stops changing, the last change is encoded again until it has really left the encoder.
+- Losing the capture (locked screen, unplugged display, restarted compositor) does not end the session. The host starts capturing again by itself and tells viewers in the meantime why there is no picture (`capture_state`).
+
 ## Security & Trust Model
 
-1. **Pairing**: Random 10-digit pairing code (`XXXXX-XXXXX`) with constant-time validation and per-IP rate limiting (5 failures → 60s lockout).
-2. **Host Approval**: New pairing requests queue for host approval unless `--auto-approve` is enabled.
-3. **Trusted Device Auth**: Ed25519 keypairs (`0600` on Unix) for passwordless challenge-response re-authentication; 256-bit bearer tokens for browser sessions.
-4. **TLS**: `--tls` auto-generates a self-signed certificate via `rcgen` with SANs for `localhost`, `127.0.0.1`, and detected LAN/Tailscale IPs.
-5. **File Sandboxing**: Every file/video endpoint canonicalizes requested paths and rejects `..`, NUL bytes, and symlinks escaping `shared_roots`.
+See [SECURITY.md](../SECURITY.md).

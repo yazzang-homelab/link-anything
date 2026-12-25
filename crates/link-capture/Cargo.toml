@@ -2,6 +2,7 @@
 name = "link-capture"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -9,6 +10,7 @@ description = "Cross-platform screen capture, video encoding, audio capture, inp
 
 [dependencies]
 image.workspace = true
+jpeg-encoder.workspace = true
 link-protocol = { path = "../link-protocol" }
 openh264.workspace = true
 thiserror.workspace = true
@@ -20,6 +22,8 @@ futures-util.workspace = true
 libc = "0.2"
 libloading.workspace = true
 serde.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
 x11rb.workspace = true
 zbus.workspace = true
 
@@ -33,6 +37,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }

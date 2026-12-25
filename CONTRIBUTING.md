@@ -4,7 +4,8 @@ Thank you for your interest in contributing to **Link Anything**!
 
 ## Development Setup
 
-- **Rust**: `1.83+` (stable toolchain)
+- **Rust**: `1.89+` (stable toolchain)
+- **NASM** *(x86 only)*: without it the software video encoder is about three times slower
 - **Bun / Node** *(only needed if modifying `web/`)*: `bun 1.1+`
 
 ### 1. Build & Test Rust Workspace

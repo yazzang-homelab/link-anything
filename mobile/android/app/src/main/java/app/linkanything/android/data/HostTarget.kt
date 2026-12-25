@@ -55,6 +55,16 @@ data class HostTarget(
         return o.scheme == scheme && o.host.equals(host, ignoreCase = true) && o.port == port
     }
 
+    /**
+     * Where to go on when [url], to which the PC sent an unencrypted request on, is its encrypted address.
+     * Null for any other address. What only the app knows, such as the code after `#`, is kept.
+     */
+    fun encryptedAt(url: String?): HostTarget? {
+        val next = parseAbsolute(url) ?: return null
+        if (secure || !next.secure || next.host != host) return null
+        return next.copy(pathAndMore = pathAndMore)
+    }
+
     companion object {
         const val DEFAULT_PORT = 8484
         private const val DEEP_LINK_PREFIX = "linkanything://"

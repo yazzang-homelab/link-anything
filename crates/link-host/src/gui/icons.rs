@@ -50,6 +50,7 @@ pub enum Icon {
     OsWindows,
     OsLinux,
     OsMac,
+    Phone,
     Sun,
     Moon,
     Star,
@@ -111,6 +112,7 @@ impl Icon {
         Icon::OsWindows,
         Icon::OsLinux,
         Icon::OsMac,
+        Icon::Phone,
         Icon::Sun,
         Icon::Moon,
         Icon::Star,
@@ -734,6 +736,11 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_stroke(pt(rect, 0.50, 0.58), s * 0.26, stroke);
             painter.line_segment([pt(rect, 0.50, 0.30), pt(rect, 0.58, 0.16)], stroke);
         }
+        Icon::Phone => {
+            let body = sub_rect(rect, 0.25, 0.08, 0.75, 0.92);
+            painter.rect_stroke(body, r2, stroke, StrokeKind::Inside);
+            painter.line_segment([pt(rect, 0.43, 0.77), pt(rect, 0.57, 0.77)], thin);
+        }
         Icon::Sun => {
             let c = pt(rect, 0.50, 0.50);
             painter.circle_stroke(c, s * 0.18, stroke);
@@ -867,14 +874,15 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     }
 }
 
+/// `os` is the name of an `OsKind`, in any case.
 pub fn os_icon(os: &str) -> Icon {
-    let lower = os.to_ascii_lowercase();
-    if lower.contains("win") {
-        Icon::OsWindows
-    } else if lower.contains("mac") || lower.contains("darwin") || lower.contains("osx") {
-        Icon::OsMac
-    } else {
-        Icon::OsLinux
+    match os.to_ascii_lowercase().as_str() {
+        "windows" => Icon::OsWindows,
+        "macos" => Icon::OsMac,
+        "ios" | "android" => Icon::Phone,
+        "web" => Icon::Globe,
+        "linux" => Icon::OsLinux,
+        _ => Icon::Monitor,
     }
 }
 
@@ -893,5 +901,21 @@ mod tests {
             });
         });
         assert!(Icon::ALL.len() >= 40);
+    }
+
+    #[test]
+    fn every_kind_of_device_has_its_icon() {
+        use link_protocol::OsKind;
+        for (os, icon) in [
+            (OsKind::Linux, Icon::OsLinux),
+            (OsKind::MacOs, Icon::OsMac),
+            (OsKind::Windows, Icon::OsWindows),
+            (OsKind::Ios, Icon::Phone),
+            (OsKind::Android, Icon::Phone),
+            (OsKind::Web, Icon::Globe),
+            (OsKind::Other, Icon::Monitor),
+        ] {
+            assert_eq!(os_icon(&format!("{os:?}")), icon);
+        }
     }
 }

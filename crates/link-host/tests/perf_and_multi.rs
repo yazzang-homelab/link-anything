@@ -494,6 +494,43 @@ fn compute_psnr_and_ssim(
     (psnr, ssim)
 }
 
+fn percentile_ms(samples: &[f64], p: usize) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((sorted.len() - 1) * p) / 100;
+    sorted[idx]
+}
+
+/// Bounds a frame-collection loop as a whole. Per-message timeouts alone let a loop spin forever
+/// when frames keep arriving but never match what the stage waits for (slow debug/CI machines).
+struct StageDeadline {
+    stage: &'static str,
+    until: Instant,
+}
+
+impl StageDeadline {
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    fn new(stage: &'static str) -> Self {
+        Self {
+            stage,
+            until: Instant::now() + Self::LIMIT,
+        }
+    }
+
+    fn check(&self, progress: impl std::fmt::Debug) {
+        assert!(
+            Instant::now() < self.until,
+            "{}: no result within {:?} (progress: {progress:?})",
+            self.stage,
+            Self::LIMIT
+        );
+    }
+}
+
 async fn pair_token(
     client: &reqwest::Client,
     addr: std::net::SocketAddr,
@@ -730,6 +767,7 @@ async fn perf_benchmark_20x_latency_and_quality() {
                 os: Some(OsKind::Linux),
                 supports_h264: false,
                 supports_tile: true,
+                supports_tile_moves: true,
                 preferred_transport: Some(TransportMode::WsTile),
                 audio_only: false,
             })
@@ -743,7 +781,9 @@ async fn perf_benchmark_20x_latency_and_quality() {
     let mut saw_reset = false;
     // Continuously read frames without sleeping so `video_tx` never overflows or triggers resync
     // resets; drain 15 steady deltas after the single full-frame reset so startup Jpeg settles.
+    let deadline = StageDeadline::new("ws-tile warmup");
     while !saw_reset || warmup_deltas < 15 {
+        deadline.check((saw_reset, warmup_deltas));
         let msg = tokio::time::timeout(Duration::from_secs(5), ws_tile.next())
             .await
             .expect("ws-tile warmup timeout")
@@ -765,7 +805,9 @@ async fn perf_benchmark_20x_latency_and_quality() {
     let mut tile_e2e_latencies = Vec::new();
     let mut tile_e2e_bytes = Vec::new();
     let tile_e2e_wall_start = Instant::now();
+    let deadline = StageDeadline::new("ws-tile e2e");
     while tile_e2e_latencies.len() < ws_tile_iters {
+        deadline.check(tile_e2e_latencies.len());
         let msg = tokio::time::timeout(Duration::from_secs(5), ws_tile.next())
             .await
             .expect("ws-tile timeout")
@@ -803,6 +845,7 @@ async fn perf_benchmark_20x_latency_and_quality() {
                 os: Some(OsKind::Linux),
                 supports_h264: true,
                 supports_tile: true,
+                supports_tile_moves: true,
                 preferred_transport: Some(TransportMode::WsH264),
                 audio_only: false,
             })
@@ -815,7 +858,9 @@ async fn perf_benchmark_20x_latency_and_quality() {
     let mut h264_e2e_bytes = Vec::new();
     let mut got_idr_sps_pps = false;
     let h264_wall_start = Instant::now();
+    let deadline = StageDeadline::new("ws-h264 e2e");
     while h264_e2e_latencies.len() < ws_h264_iters {
+        deadline.check(h264_e2e_latencies.len());
         let msg = tokio::time::timeout(Duration::from_secs(5), ws_h264.next())
             .await
             .expect("ws-h264 timeout")
@@ -875,7 +920,10 @@ async fn perf_benchmark_20x_latency_and_quality() {
     let mut legacy_e2e_psnr = 0.0;
     let mut legacy_e2e_ssim = 0.0;
     let legacy_wall_start = Instant::now();
+    let mut legacy_last_dims = (0u32, 0u32);
+    let deadline = StageDeadline::new("ws-mjpeg e2e");
     while legacy_e2e_latencies.len() < ws_mjpeg_iters {
+        deadline.check((legacy_e2e_latencies.len(), legacy_last_dims));
         let msg = tokio::time::timeout(Duration::from_secs(5), ws_legacy.next())
             .await
             .expect("legacy ws timeout")
@@ -890,6 +938,7 @@ async fn perf_benchmark_20x_latency_and_quality() {
                     .expect("decode ws 0x01");
                 let rgba = img.to_rgba8();
                 let ready_us = bench_origin.elapsed().as_micros() as u64;
+                legacy_last_dims = (w, h);
                 if w == 1600 && h == 900 {
                     legacy_e2e_latencies.push(ready_us.saturating_sub(cap_us) as f64 / 1000.0);
                     legacy_e2e_bytes.push(bin.len());
@@ -944,8 +993,53 @@ async fn perf_benchmark_20x_latency_and_quality() {
     println!(
         "Loopback WS E2E 0x03 (ws-h264):  avg_e2e={h264_e2e_avg_ms:.2} ms, fps={h264_e2e_fps:.2}, bitrate={h264_e2e_kbps:.0} kbps"
     );
+    let tile_enc_p50 = percentile_ms(&tile_enc_ms, 50);
+    let tile_enc_p95 = percentile_ms(&tile_enc_ms, 95);
+    let tile_enc_p99 = percentile_ms(&tile_enc_ms, 99);
+    let tile_e2e_p50 = percentile_ms(&tile_e2e_latencies, 50);
+    let tile_e2e_p95 = percentile_ms(&tile_e2e_latencies, 95);
+    let tile_e2e_p99 = percentile_ms(&tile_e2e_latencies, 99);
+    let h264_enc_p50 = percentile_ms(&h264_enc_ms, 50);
+    let h264_enc_p95 = percentile_ms(&h264_enc_ms, 95);
+    let h264_enc_p99 = percentile_ms(&h264_enc_ms, 99);
+    let h264_e2e_p50 = percentile_ms(&h264_e2e_latencies, 50);
+    let h264_e2e_p95 = percentile_ms(&h264_e2e_latencies, 95);
+    let h264_e2e_p99 = percentile_ms(&h264_e2e_latencies, 99);
+
+    // Measure photographic 1080p full-frame reset encode time (non-uniform gradient + texture).
+    let mut photo_buf = vec![0u8; 1920 * 1080 * 4];
+    for y in 0..1080usize {
+        for x in 0..1920usize {
+            let off = (y * 1920 + x) * 4;
+            let wave = (((x * 13 + y * 7) ^ (x * y / 31)) & 0xFF) as u8;
+            photo_buf[off] = ((x * 255) / 1920) as u8 ^ (wave >> 2);
+            photo_buf[off + 1] = ((y * 255) / 1080) as u8 ^ (wave >> 1);
+            photo_buf[off + 2] = wave;
+            photo_buf[off + 3] = 255;
+        }
+    }
+    let photo_frame = RawFrame {
+        width: 1920,
+        height: 1080,
+        stride: 1920 * 4,
+        format: PixelFormat::Bgra,
+        data: photo_buf,
+        timestamp_ms: 1,
+    };
+    let mut photo_enc = TileDeltaEncoder::new(88, 1920);
+    let t_photo = Instant::now();
+    let photo_pkt = photo_enc
+        .encode(&photo_frame)
+        .expect("photo full-frame reset")
+        .expect("photo packet");
+    let photo_reset_ms = t_photo.elapsed().as_secs_f64() * 1000.0;
+    assert!(photo_pkt.full_frame_reset);
+
     println!(
         "Speedup (TileDelta vs BASELINE.md): codec={speedup_vs_baseline_codec:.1}x, loopback_e2e={speedup_vs_baseline_e2e:.1}x (vs local v0.1.1 codec={speedup_vs_measured_codec:.1}x)"
+    );
+    println!(
+        "Percentiles (ms): tile_enc p50={tile_enc_p50:.3} p95={tile_enc_p95:.3} p99={tile_enc_p99:.3} | tile_e2e p50={tile_e2e_p50:.2} p95={tile_e2e_p95:.2} p99={tile_e2e_p99:.2} | h264_enc p50={h264_enc_p50:.2} p95={h264_enc_p95:.2} p99={h264_enc_p99:.2} | h264_e2e p50={h264_e2e_p50:.2} p95={h264_e2e_p95:.2} p99={h264_e2e_p99:.2} | photo_full_frame_reset={photo_reset_ms:.2} ms"
     );
 
     // Functional & visual quality assertions in both debug and release
@@ -1005,7 +1099,7 @@ async fn multi_controller_shared_fanout_and_arbitration() {
         Box::new(mock_inj),
     ));
     let state = AppState::with_remote(Arc::clone(&store), Arc::clone(&remote));
-    let code = state.auth.current_code();
+    let auth = Arc::clone(&state.auth);
     let app = build_router(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1015,8 +1109,8 @@ async fn multi_controller_shared_fanout_and_arbitration() {
     });
 
     let client = reqwest::Client::new();
-    let tok1 = pair_token(&client, addr, &code, "ctrl-1").await;
-    let tok2 = pair_token(&client, addr, &code, "ctrl-2").await;
+    let tok1 = pair_token(&client, addr, &auth.current_code(), "ctrl-1").await;
+    let tok2 = pair_token(&client, addr, &auth.current_code(), "ctrl-2").await;
 
     // Start in SingleLock policy
     let pol_resp = client
@@ -1039,6 +1133,7 @@ async fn multi_controller_shared_fanout_and_arbitration() {
             os: Some(OsKind::Linux),
             supports_h264: true,
             supports_tile: true,
+            supports_tile_moves: true,
             preferred_transport: Some(TransportMode::WsH264),
             audio_only: false,
         })
@@ -1079,6 +1174,7 @@ async fn multi_controller_shared_fanout_and_arbitration() {
             os: Some(OsKind::Web),
             supports_h264: true,
             supports_tile: true,
+            supports_tile_moves: true,
             preferred_transport: Some(TransportMode::WsH264),
             audio_only: false,
         })
@@ -1698,6 +1794,7 @@ async fn multi_display_switching_and_input_coords() {
             os: Some(OsKind::Linux),
             supports_h264: true,
             supports_tile: true,
+            supports_tile_moves: true,
             preferred_transport: Some(TransportMode::WsTile),
             audio_only: false,
         })

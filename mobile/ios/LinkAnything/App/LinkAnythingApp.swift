@@ -9,7 +9,7 @@ struct LinkAnythingApp: App {
 
     @AppStorage("link_anything.device_name") private var deviceName: String = UIDevice.current.name
     @AppStorage("link_anything.keep_screen_awake") private var keepScreenAwake: Bool = true
-    @AppStorage("link_anything.start_immersive") private var startImmersive: Bool = false
+    @AppStorage("link_anything.start_immersive") private var startImmersive: Bool = UIDevice.current.userInterfaceIdiom == .phone
 
     @State private var activeSession: HostEndpoint?
 

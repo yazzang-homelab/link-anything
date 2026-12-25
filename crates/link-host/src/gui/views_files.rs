@@ -9,8 +9,9 @@ use egui::{
 
 use super::file_commander::{
     CommanderItem, CrossPaneDrag, MarqueeDrag, PaneSide, PendingDelete, TransferDirection,
-    TransferSourceItem,
+    TransferSourceItem, REMOTE_READ_ONLY,
 };
+use super::i18n::{key, t, tf};
 use super::icons::{draw_icon, os_icon, paint_icon, Icon};
 use super::theme::{semibold_family, ThemeMode, ThemePalette};
 use super::viewer::ViewerPhase;
@@ -28,14 +29,14 @@ const SIZE_COL_WIDTH: f32 = 68.0;
 const SCROLLBAR_CLEARANCE: f32 = 14.0;
 
 const FKEY_SPECS: &[(&str, &str, bool)] = &[
-    ("Tab", "패널전환", false),
-    ("Space", "선택", false),
-    ("F2", "이름변경", false),
-    ("F5", "복사/전송", true),
-    ("F7", "새폴더", false),
-    ("F8", "삭제", false),
-    ("Ctrl+A", "전체선택", false),
-    ("Ctrl+R", "새로고침", false),
+    ("Tab", key("반대쪽으로"), false),
+    ("Space", key("선택"), false),
+    ("F2", key("이름 바꾸기"), false),
+    ("F5", key("복사"), true),
+    ("F7", key("새 폴더"), false),
+    ("F8", key("삭제"), false),
+    ("Ctrl+A", key("모두 선택"), false),
+    ("Ctrl+R", key("새로고침"), false),
 ];
 
 fn commander_text_id(side: PaneSide, kind: &str) -> Id {
@@ -141,6 +142,7 @@ fn layout_fkey_rows(ui: &Ui, inner_w: f32) -> Vec<Vec<usize>> {
     let mut cur_x = 0.0_f32;
 
     for (idx, &(key, label, _)) in FKEY_SPECS.iter().enumerate() {
+        let label = t(label);
         let w = measure_fkey_button_size(ui, key, label).x;
         if !current.is_empty() && cur_x + h_gap + w > max_w {
             rows.push(std::mem::take(&mut current));
@@ -368,9 +370,9 @@ fn compact_icon_button(
 }
 
 const SORT_OPTIONS: &[(FileSortMode, &str)] = &[
-    (FileSortMode::Name, "이름"),
-    (FileSortMode::Size, "크기"),
-    (FileSortMode::Modified, "날짜"),
+    (FileSortMode::Name, key("이름")),
+    (FileSortMode::Size, key("크기")),
+    (FileSortMode::Modified, key("날짜")),
 ];
 
 fn measure_sort_control_width(ui: &Ui) -> f32 {
@@ -382,7 +384,7 @@ fn measure_sort_control_width(ui: &Ui) -> f32 {
         }
         let tw = ui
             .painter()
-            .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
+            .layout_no_wrap(t(label).to_string(), font.clone(), Color32::WHITE)
             .size()
             .x;
         total += (tw + 14.0).ceil();
@@ -426,7 +428,7 @@ fn render_commander_sort_control(
         };
         let galley = child
             .painter()
-            .layout_no_wrap(label.to_string(), font.clone(), text_col);
+            .layout_no_wrap(t(label).to_string(), font.clone(), text_col);
         let btn_w = (galley.size().x + 14.0).ceil();
         let (btn_rect, resp) = child.allocate_exact_size(Vec2::new(btn_w, btn_h), Sense::click());
         if child.is_rect_visible(btn_rect) {
@@ -515,7 +517,7 @@ impl LinkAnythingApp {
             Vec2::new(full_w, 32.0),
             Layout::right_to_left(Align::Center),
             |ui| {
-                if secondary_button(ui, pal, Some(Icon::Refresh), "양쪽 새로고침").clicked() {
+                if secondary_button(ui, pal, Some(Icon::Refresh), t("양쪽 새로고침")).clicked() {
                     refresh_both_clicked = true;
                 }
                 let rem_w = ui.available_width().max(0.0);
@@ -527,7 +529,7 @@ impl LinkAnythingApp {
                             draw_icon(ui, Icon::Folder, 18.0, pal.accent_indigo);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("파일 커맨더")
+                                    RichText::new(t("파일 전송"))
                                         .font(FontId::new(15.5, semibold_family()))
                                         .color(pal.text_primary),
                                 )
@@ -536,9 +538,9 @@ impl LinkAnythingApp {
                             if ui.available_width() > 90.0 {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(
-                                            "왼쪽: 내 호스트 · 오른쪽: 접속 기기 · 드래그 / 단축키 양방향 전송",
-                                        )
+                                        RichText::new(t(
+                                            "왼쪽은 이 PC, 오른쪽은 상대 PC입니다. 반대쪽으로 끌어 놓으면 복사됩니다.",
+                                        ))
                                         .size(12.0)
                                         .color(pal.text_muted),
                                     )
@@ -581,9 +583,11 @@ impl LinkAnythingApp {
                             };
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "{}/{} 파일 · {bytes_str}",
-                                        prog.completed_files, prog.total_files
+                                    RichText::new(tf!(
+                                        "파일 {done}/{total} · {size}",
+                                        done = prog.completed_files,
+                                        total = prog.total_files,
+                                        size = bytes_str
                                     ))
                                     .monospace()
                                     .size(11.5)
@@ -655,10 +659,10 @@ impl LinkAnythingApp {
                         Vec2::new(banner_w, 32.0),
                         Layout::right_to_left(Align::Center),
                         |ui| {
-                            if secondary_button(ui, pal, None, "취소 (Esc)").clicked() {
+                            if secondary_button(ui, pal, None, t("취소 (Esc)")).clicked() {
                                 cancel_del = true;
                             }
-                            if soft_danger_button(ui, pal, Some(Icon::Trash), "삭제 확인 (Enter)")
+                            if soft_danger_button(ui, pal, Some(Icon::Trash), t("삭제 (Enter)"))
                                 .clicked()
                             {
                                 confirm_del = true;
@@ -672,11 +676,16 @@ impl LinkAnythingApp {
                                         draw_icon(ui, Icon::AlertTriangle, 16.0, pal.warn_fg);
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(format!(
-                                                    "[{}] {} 항목을 삭제하시겠습니까?",
-                                                    del.side.label(),
-                                                    del.summary_label
-                                                ))
+                                                RichText::new(match del.side {
+                                                    PaneSide::Left => tf!(
+                                                        "이 PC에서 삭제할까요? {what}",
+                                                        what = del.summary_label
+                                                    ),
+                                                    PaneSide::Right => tf!(
+                                                        "상대 PC에서 삭제할까요? {what}",
+                                                        what = del.summary_label
+                                                    ),
+                                                })
                                                 .size(12.5)
                                                 .color(pal.text_primary),
                                             )
@@ -748,8 +757,7 @@ impl LinkAnythingApp {
                 &mut pane_ui,
                 pal,
                 PaneSide::Left,
-                "내 호스트 (로컬)",
-                "내 호스트",
+                t("이 PC"),
                 link_protocol::OsKind::current_host(),
                 true,
                 &left_visible,
@@ -774,6 +782,7 @@ impl LinkAnythingApp {
             gutter_ui.add_space(top_pad);
 
             let can_l2r = connected
+                && self.commander.right.writable
                 && !self.commander.right.current_dir.is_empty()
                 && self.commander.transfer.is_none();
             let l2r_fill = if self.commander.active_pane == PaneSide::Left && can_l2r {
@@ -782,9 +791,11 @@ impl LinkAnythingApp {
                 None
             };
             let l2r_tip = if !connected {
-                "원격 기기에 연결되면 원격으로 전송할 수 있습니다"
+                t("상대 PC에 연결하면 보낼 수 있습니다")
+            } else if !self.commander.right.writable {
+                t(REMOTE_READ_ONLY)
             } else {
-                "선택 항목을 원격 기기로 전송 (F5)"
+                t("선택한 항목을 상대 PC로 복사 (F5)")
             };
             if gutter_action_button(
                 &mut gutter_ui,
@@ -812,9 +823,9 @@ impl LinkAnythingApp {
                 None
             };
             let r2l_tip = if !connected {
-                "원격 기기에 연결되면 내 호스트로 내려받을 수 있습니다"
+                t("상대 PC에 연결하면 받을 수 있습니다")
             } else {
-                "선택 항목을 내 호스트로 내려받기 (F5)"
+                t("선택한 항목을 이 PC로 복사 (F5)")
             };
             if gutter_action_button(
                 &mut gutter_ui,
@@ -841,7 +852,7 @@ impl LinkAnythingApp {
                 Vec2::new(btn_w, swap_btn_h),
                 None,
                 true,
-                "활성 패널 전환 (Tab)",
+                t("반대쪽 목록으로 이동 (Tab)"),
             )
             .clicked()
             {
@@ -850,16 +861,13 @@ impl LinkAnythingApp {
         }
 
         // RIGHT PANE: Connected Remote Device (isolated child UI)
-        let (r_title, r_compact_title, r_os) = remote_info
-            .clone()
-            .map(|(n, o)| (format!("접속 기기 · {n}"), format!("원격 · {n}"), o))
-            .unwrap_or_else(|| {
-                (
-                    "접속 기기 (미연결)".to_string(),
-                    "원격 (미연결)".to_string(),
-                    link_protocol::OsKind::Other,
-                )
-            });
+        let (r_title, r_os) = match remote_info {
+            Some((name, os)) => (tf!("상대 PC · {name}", name = name), os),
+            None => (
+                t("상대 PC (연결 안 됨)").to_string(),
+                link_protocol::OsKind::Other,
+            ),
+        };
         let right_actions = {
             let mut pane_ui = ui.new_child(
                 UiBuilder::new()
@@ -873,7 +881,6 @@ impl LinkAnythingApp {
                 pal,
                 PaneSide::Right,
                 &r_title,
-                &r_compact_title,
                 r_os,
                 connected,
                 &right_visible,
@@ -989,7 +996,7 @@ impl LinkAnythingApp {
                 paint_centered_overlay_pill(
                     &painter,
                     r_rect.center(),
-                    "여기에 놓아 원격 폴더로 업로드",
+                    t("여기에 놓으면 상대 PC로 보냅니다"),
                     FontId::new(14.5, semibold_family()),
                     pal,
                 );
@@ -1027,7 +1034,6 @@ impl LinkAnythingApp {
         pal: &ThemePalette,
         side: PaneSide,
         title: &str,
-        compact_title: &str,
         os: link_protocol::OsKind,
         is_ready: bool,
         visible: &[CommanderItem],
@@ -1108,8 +1114,15 @@ impl LinkAnythingApp {
                 hdr_ui.spacing_mut().item_spacing.x = 4.0;
 
                 if is_ready {
-                    if compact_icon_button(&mut hdr_ui, pal, Icon::Refresh, 14.0, 24.0, "새로고침")
-                        .clicked()
+                    if compact_icon_button(
+                        &mut hdr_ui,
+                        pal,
+                        Icon::Refresh,
+                        14.0,
+                        24.0,
+                        t("새로고침"),
+                    )
+                    .clicked()
                     {
                         actions.activate = true;
                         actions.refresh = true;
@@ -1121,7 +1134,7 @@ impl LinkAnythingApp {
                             Icon::ArrowUp,
                             14.0,
                             24.0,
-                            "상위 폴더 (Backspace)",
+                            t("상위 폴더 (Backspace)"),
                         )
                         .clicked()
                         {
@@ -1131,50 +1144,13 @@ impl LinkAnythingApp {
                     }
                 }
 
-                if side == PaneSide::Right && is_ready {
-                    let writable = self.commander.right.writable;
-                    let wide = inner_w >= 340.0;
-                    if writable {
-                        compact_pill_badge(
-                            &mut hdr_ui,
-                            if wide { "쓰기 허용" } else { "쓰기" },
-                            pal.ok_fg,
-                            pal.ok_bg,
-                        );
-                    } else {
-                        compact_pill_badge(
-                            &mut hdr_ui,
-                            if wide { "읽기 전용" } else { "읽기" },
-                            pal.warn_fg,
-                            pal.warn_bg,
-                        )
-                        .on_hover_text(
-                            "원격 호스트 [호스트] 탭에서 '파일 쓰기/업로드 허용'을 켜면 업로드·이름변경·삭제가 가능합니다.",
-                        );
-                    }
-                }
-
-                if is_active {
-                    compact_pill_badge(
-                        &mut hdr_ui,
-                        if inner_w >= 320.0 { "ACTIVE" } else { "활성" },
-                        pal.accent_cyan,
-                        Color32::from_rgba_unmultiplied(
-                            pal.accent_cyan.r(),
-                            pal.accent_cyan.g(),
-                            pal.accent_cyan.b(),
-                            32,
-                        ),
-                    );
+                if side == PaneSide::Right && is_ready && !self.commander.right.writable {
+                    compact_pill_badge(&mut hdr_ui, t("읽기 전용"), pal.warn_fg, pal.warn_bg)
+                        .on_hover_text(t(REMOTE_READ_ONLY));
                 }
 
                 let title_w = hdr_ui.available_width().max(0.0);
                 if title_w > 4.0 {
-                    let display_title = if inner_w < 320.0 {
-                        compact_title
-                    } else {
-                        title
-                    };
                     hdr_ui.allocate_ui_with_layout(
                         Vec2::new(title_w, 26.0),
                         Layout::left_to_right(Align::Center),
@@ -1192,7 +1168,7 @@ impl LinkAnythingApp {
                             );
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(display_title)
+                                    RichText::new(title)
                                         .font(FontId::new(13.0, semibold_family()))
                                         .color(pal.text_primary),
                                 )
@@ -1214,7 +1190,7 @@ impl LinkAnythingApp {
                     ui.add_space(8.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new("원격 기기에 연결되지 않았습니다")
+                            RichText::new(t("상대 PC에 연결되어 있지 않습니다"))
                                 .font(FontId::new(14.0, semibold_family()))
                                 .color(pal.text_primary),
                         )
@@ -1224,9 +1200,9 @@ impl LinkAnythingApp {
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(
-                                "접속 탭에서 원격 PC에 연결하면 양방향 파일·폴더 전송이 활성화됩니다.",
-                            )
+                            RichText::new(t(
+                                "원격 접속에서 상대 PC에 연결하면 파일과 폴더를 주고받을 수 있습니다.",
+                            ))
                             .size(12.0)
                             .color(pal.text_secondary),
                         )
@@ -1234,7 +1210,7 @@ impl LinkAnythingApp {
                         .selectable(false),
                     );
                     ui.add_space(12.0);
-                    if primary_cta_button(ui, pal, Some(Icon::Plug), "접속 탭으로 이동").clicked()
+                    if primary_cta_button(ui, pal, Some(Icon::Plug), t("원격 접속으로 이동")).clicked()
                     {
                         self.tab = ActiveTab::Connect;
                     }
@@ -1445,8 +1421,9 @@ impl LinkAnythingApp {
                     let search_resp = search_ui.add(
                         egui::TextEdit::singleline(&mut pane.search)
                             .id(commander_text_id(side, "search"))
-                            .hint_text("필터 검색…")
-                            .desired_width(search_rect.width()),
+                            .hint_text(t("이름으로 찾기"))
+                            .margin(egui::Margin::symmetric(8, 2))
+                            .desired_width(search_rect.width() - 16.0),
                     );
                     if search_resp.gained_focus() {
                         actions.activate = true;
@@ -1467,7 +1444,7 @@ impl LinkAnythingApp {
                         Icon::X,
                         11.0,
                         clear_size,
-                        "검색 지우기",
+                        t("검색 지우기"),
                     )
                     .clicked()
                     {
@@ -1508,13 +1485,13 @@ impl LinkAnythingApp {
 
                 let pane = self.commander.pane_mut(side);
                 let cancel_clicked =
-                    compact_icon_button(&mut bar_ui, pal, Icon::X, 12.0, 22.0, "취소").clicked();
+                    compact_icon_button(&mut bar_ui, pal, Icon::X, 12.0, 22.0, t("취소")).clicked();
                 let create_clicked = bar_ui
                     .scope(|ui| {
                         ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
                         ui.add(
                             egui::Button::new(
-                                RichText::new("생성")
+                                RichText::new(t("만들기"))
                                     .font(FontId::new(11.5, semibold_family()))
                                     .color(Color32::WHITE),
                             )
@@ -1537,7 +1514,7 @@ impl LinkAnythingApp {
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut pane.mkdir_draft)
                                         .id(commander_text_id(side, "mkdir"))
-                                        .hint_text("새 폴더 이름 (Enter)")
+                                        .hint_text(t("새 폴더 이름"))
                                         .desired_width(input_w),
                                 );
                                 if pane.mkdir_focus_requested {
@@ -1585,8 +1562,7 @@ impl LinkAnythingApp {
                 err_ui.set_clip_rect(err_ui.clip_rect().intersect(err_inner));
                 err_ui.spacing_mut().item_spacing.x = 4.0;
                 let dismiss =
-                    compact_icon_button(&mut err_ui, pal, Icon::X, 11.0, 20.0, "오류 닫기")
-                        .clicked();
+                    compact_icon_button(&mut err_ui, pal, Icon::X, 11.0, 20.0, t("닫기")).clicked();
                 let rem_w = err_ui.available_width().max(0.0);
                 if rem_w > 16.0 {
                     err_ui.allocate_ui_with_layout(
@@ -1618,7 +1594,7 @@ impl LinkAnythingApp {
                 painter.text(
                     Pos2::new(col_hdr_rect.left() + 8.0, col_hdr_rect.center().y),
                     Align2::LEFT_CENTER,
-                    "이름",
+                    t("이름"),
                     hdr_font.clone(),
                     pal.text_muted,
                 );
@@ -1628,7 +1604,7 @@ impl LinkAnythingApp {
                         col_hdr_rect.center().y,
                     ),
                     Align2::RIGHT_CENTER,
-                    "크기",
+                    t("크기"),
                     hdr_font,
                     pal.text_muted,
                 );
@@ -1677,7 +1653,7 @@ impl LinkAnythingApp {
                                 ui.spinner();
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new("목록 불러오는 중…")
+                                        RichText::new(t("불러오는 중…"))
                                             .size(12.0)
                                             .color(pal.text_secondary),
                                     )
@@ -1691,7 +1667,7 @@ impl LinkAnythingApp {
                             ui.add_space(12.0);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("표시할 항목이 없습니다.")
+                                    RichText::new(t("표시할 항목이 없습니다."))
                                         .size(12.0)
                                         .color(pal.text_muted),
                                 )
@@ -1761,7 +1737,7 @@ impl LinkAnythingApp {
                                     Icon::X,
                                     12.0,
                                     22.0,
-                                    "취소",
+                                    t("취소"),
                                 )
                                 .clicked();
                                 let save = compact_icon_button(
@@ -1770,7 +1746,7 @@ impl LinkAnythingApp {
                                     Icon::Check,
                                     12.0,
                                     22.0,
-                                    "저장",
+                                    t("저장"),
                                 )
                                 .clicked();
                                 let rem_w = ren_ui.available_width().max(0.0);
@@ -1907,7 +1883,7 @@ impl LinkAnythingApp {
 
                                 let avail_name_w = (name_area.right() - cur_x).max(16.0);
                                 let name_text = if item.is_parent {
-                                    ".. (상위 폴더)".to_string()
+                                    t(".. (상위 폴더)").to_string()
                                 } else {
                                     item.name.clone()
                                 };
@@ -2027,16 +2003,6 @@ impl LinkAnythingApp {
                     .layout(Layout::right_to_left(Align::Center)),
             );
             footer_ui.set_clip_rect(footer_ui.clip_rect().intersect(footer_inner));
-            if is_active && inner_w >= 320.0 {
-                footer_ui.add(
-                    egui::Label::new(
-                        RichText::new("Space 선택 · F5 전송")
-                            .size(10.5)
-                            .color(pal.text_muted),
-                    )
-                    .selectable(false),
-                );
-            }
             let stats_w = footer_ui.available_width().max(0.0);
             if stats_w > 4.0 {
                 footer_ui.allocate_ui_with_layout(
@@ -2046,12 +2012,14 @@ impl LinkAnythingApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(if sel_cnt > 0 {
-                                    format!(
-                                        "총 {total_non_parent}개 · 선택 {sel_cnt}개 ({})",
-                                        format_bytes(sel_bytes)
+                                    tf!(
+                                        "총 {total}개 · 선택 {count}개 ({size})",
+                                        total = total_non_parent,
+                                        count = sel_cnt,
+                                        size = format_bytes(sel_bytes)
                                     )
                                 } else {
-                                    format!("총 {total_non_parent}개")
+                                    tf!("총 {total}개", total = total_non_parent)
                                 })
                                 .monospace()
                                 .size(11.0)
@@ -2286,10 +2254,16 @@ impl LinkAnythingApp {
                             );
                             let label = match cd.source {
                                 PaneSide::Left => {
-                                    format!("여기에 놓아 원격으로 전송 ({}개)", cd.items.len())
+                                    tf!(
+                                        "여기에 놓으면 {count}개를 상대 PC로 복사합니다",
+                                        count = cd.items.len()
+                                    )
                                 }
                                 PaneSide::Right => {
-                                    format!("여기에 놓아 로컬로 내려받기 ({}개)", cd.items.len())
+                                    tf!(
+                                        "여기에 놓으면 {count}개를 이 PC로 복사합니다",
+                                        count = cd.items.len()
+                                    )
                                 }
                             };
                             paint_centered_overlay_pill(
@@ -2302,7 +2276,7 @@ impl LinkAnythingApp {
                         }
 
                         // Floating drag badge near cursor (auto-sized & clamped inside screen)
-                        let badge_text = format!("{}개 항목 전송", cd.items.len());
+                        let badge_text = tf!("{count}개 복사", count = cd.items.len());
                         let badge_galley = painter.layout_no_wrap(
                             badge_text,
                             FontId::new(12.0, semibold_family()),
@@ -2540,7 +2514,7 @@ impl LinkAnythingApp {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for idx in row {
                     let (key, label, accent) = FKEY_SPECS[idx];
-                    if fkey_button(ui, pal, key, label, accent).clicked() {
+                    if fkey_button(ui, pal, key, t(label), accent).clicked() {
                         match key {
                             "Tab" => {
                                 self.commander.active_pane = self.commander.active_pane.opposite();
@@ -2550,7 +2524,7 @@ impl LinkAnythingApp {
                                 if side == PaneSide::Right && !connected {
                                     self.push_toast(
                                         ToastKind::Warning,
-                                        "원격 호스트에 먼저 연결하세요.",
+                                        t("먼저 상대 PC에 연결하세요."),
                                     );
                                 } else {
                                     let vis = self.commander.pane(side).visible_items();
@@ -2571,7 +2545,7 @@ impl LinkAnythingApp {
                                 if side == PaneSide::Right && !connected {
                                     self.push_toast(
                                         ToastKind::Warning,
-                                        "원격 호스트에 먼저 연결하세요.",
+                                        t("먼저 상대 PC에 연결하세요."),
                                     );
                                 } else {
                                     let vis = self.commander.pane(side).visible_items();
@@ -2599,14 +2573,11 @@ impl LinkAnythingApp {
         let side = self.commander.active_pane;
         if side == PaneSide::Right {
             if !connected {
-                self.push_toast(ToastKind::Warning, "원격 호스트에 먼저 연결하세요.");
+                self.push_toast(ToastKind::Warning, t("먼저 상대 PC에 연결하세요."));
                 return None;
             }
             if !self.commander.right.writable {
-                self.push_toast(
-                    ToastKind::Warning,
-                    "원격 호스트가 읽기 전용입니다. 원격 호스트 [호스트] 탭에서 '파일 쓰기/업로드 허용'을 켠 뒤 새로고침(Ctrl+R)하세요.",
-                );
+                self.push_toast(ToastKind::Warning, t(REMOTE_READ_ONLY));
                 return None;
             }
         }
@@ -2641,7 +2612,7 @@ impl LinkAnythingApp {
         } else {
             self.push_toast(
                 ToastKind::Warning,
-                "이름을 변경할 파일이나 폴더를 선택하세요.",
+                t("이름을 바꿀 파일이나 폴더를 선택하세요."),
             );
         }
     }
@@ -2664,13 +2635,17 @@ impl LinkAnythingApp {
         let vis = self.commander.pane(side).visible_items();
         let targets = self.commander.pane(side).action_targets(&vis);
         if targets.is_empty() {
-            self.push_toast(ToastKind::Warning, "삭제할 항목을 선택하세요.");
+            self.push_toast(ToastKind::Warning, t("삭제할 항목을 선택하세요."));
             return;
         }
         let summary_label = if targets.len() == 1 {
             format!("'{}'", targets[0].name)
         } else {
-            format!("'{}' 외 {}개", targets[0].name, targets.len() - 1)
+            tf!(
+                "'{name}' 외 {count}개",
+                name = targets[0].name,
+                count = targets.len() - 1
+            )
         };
         let paths = targets.into_iter().map(|t| t.path).collect();
         self.commander.pending_delete = Some(PendingDelete {
@@ -2703,7 +2678,7 @@ impl LinkAnythingApp {
         connected: bool,
     ) {
         if !connected {
-            self.push_toast(ToastKind::Warning, "원격 호스트에 먼저 연결하세요.");
+            self.push_toast(ToastKind::Warning, t("먼저 상대 PC에 연결하세요."));
             return;
         }
         let items = match explicit_items {
@@ -2714,7 +2689,7 @@ impl LinkAnythingApp {
             }
         };
         if items.is_empty() {
-            self.push_toast(ToastKind::Warning, "전송할 파일이나 폴더를 선택하세요.");
+            self.push_toast(ToastKind::Warning, t("복사할 파일이나 폴더를 선택하세요."));
             return;
         }
 
@@ -2722,7 +2697,7 @@ impl LinkAnythingApp {
             PaneSide::Left => {
                 let dest = self.commander.right.current_dir.clone();
                 if dest.is_empty() {
-                    self.push_toast(ToastKind::Warning, "원격 폴더가 아직 열리지 않았습니다.");
+                    self.push_toast(ToastKind::Warning, t("받을 폴더가 아직 열리지 않았습니다."));
                     return;
                 }
                 self.trigger_transfer_local_to_remote(items, dest);
@@ -2730,7 +2705,7 @@ impl LinkAnythingApp {
             PaneSide::Right => {
                 let dest = self.commander.left.current_dir.clone();
                 if dest.is_empty() {
-                    self.push_toast(ToastKind::Warning, "로컬 폴더가 아직 열리지 않았습니다.");
+                    self.push_toast(ToastKind::Warning, t("받을 폴더가 아직 열리지 않았습니다."));
                     return;
                 }
                 self.trigger_transfer_remote_to_local(items, PathBuf::from(dest));
@@ -2788,6 +2763,7 @@ mod tests {
                     allow_clipboard: true,
                     allow_audio: true,
                 },
+                view_only: false,
             }),
         );
         app.commander.left.roots = vec!["/home/demo".into(), "/".into(), "/mnt".into()];
@@ -3056,7 +3032,7 @@ mod tests {
                 if let egui::Shape::Text(ts) = &cs.shape {
                     let t = ts.galley.text();
                     let b = cs.shape.visual_bounding_rect();
-                    if t == "파일 커맨더" {
+                    if t == "파일 전송" {
                         title_rect = Some(b);
                     } else if t == "양쪽 새로고침" {
                         refresh_rect = Some(b);
@@ -3434,7 +3410,7 @@ mod tests {
                 let mut sort_date = None;
                 let mut search_rect = None;
                 let expected_search_txt = if search_text.is_empty() {
-                    "필터 검색…"
+                    "이름으로 찾기"
                 } else {
                     search_text
                 };
@@ -3569,7 +3545,7 @@ mod tests {
                 make_entry(verbatim_dir, "WindowsBackupFolder", true, 0, "\\"),
                 make_entry(verbatim_dir, "release_pkg.zip", false, 95_000_000, "\\"),
             ],
-            writable: true,
+            writable: false,
         });
         app.commander.transfer = Some(TransferProgress {
             direction: TransferDirection::LocalToRemote,
@@ -3659,30 +3635,22 @@ mod tests {
             "verbatim \\\\?\\ prefix should be stripped from displayed root/breadcrumb labels"
         );
 
-        // 5. Right pane compact active header ("활성" + "쓰기" + "원격 · ...") must not overlap
-        let mut active_badge = None;
-        let mut write_badge = None;
-        let mut remote_title = None;
-        for cs in &out.shapes {
-            if let egui::Shape::Text(ts) = &cs.shape {
-                let b = cs.shape.visual_bounding_rect();
-                if b.left() < r_rect.left() || b.top() > r_rect.top() + 40.0 {
-                    continue;
+        // 5. The title and the read-only badge of the narrow right pane must not overlap
+        let text_in_header = |wanted: &str| {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Text(ts) if ts.galley.text().starts_with(wanted) => {
+                    let b = cs.shape.visual_bounding_rect();
+                    let inside = b.left() >= r_rect.left() && b.top() <= r_rect.top() + 40.0;
+                    inside.then_some(b)
                 }
-                match ts.galley.text() {
-                    "활성" => active_badge = Some(b),
-                    "쓰기" => write_badge = Some(b),
-                    t if t.starts_with("원격 · ") => remote_title = Some(b),
-                    _ => {}
-                }
-            }
-        }
-        let ab = active_badge.expect("compact active badge '활성' in narrow right pane");
-        let wb = write_badge.expect("compact write badge '쓰기' in narrow right pane");
-        let rt = remote_title.expect("compact remote title '원격 · ...' in narrow right pane");
+                _ => None,
+            })
+        };
+        let title = text_in_header("상대 PC").expect("title of the narrow right pane");
+        let badge = text_in_header("읽기 전용").expect("badge of the narrow right pane");
         assert!(
-            rt.right() < ab.left() && ab.right() < wb.left(),
-            "narrow right pane header overlap: title={rt:?}, active={ab:?}, write={wb:?}"
+            title.right() < badge.left(),
+            "narrow right pane header overlap: title={title:?}, badge={badge:?}"
         );
     }
 
@@ -3809,7 +3777,7 @@ mod tests {
             .shapes
             .iter()
             .find_map(|cs| match &cs.shape {
-                egui::Shape::Text(ts) if ts.galley.text() == "필터 검색…" => {
+                egui::Shape::Text(ts) if ts.galley.text() == "이름으로 찾기" => {
                     let b = cs.shape.visual_bounding_rect();
                     (b.left() < r_rect.left()).then_some(b)
                 }
@@ -4034,7 +4002,7 @@ mod tests {
             .shapes
             .iter()
             .find_map(|cs| match &cs.shape {
-                egui::Shape::Text(ts) if ts.galley.text() == "새폴더" => {
+                egui::Shape::Text(ts) if ts.galley.text() == "새 폴더" => {
                     Some(cs.shape.visual_bounding_rect().center())
                 }
                 _ => None,
@@ -4225,11 +4193,11 @@ mod tests {
         );
         let drag_out = run_with_events(&mut app, vec![egui::Event::PointerMoved(drop_pt)]);
         let has_transfer_badge = drag_out.shapes.iter().any(|cs| {
-            matches!(&cs.shape, egui::Shape::Text(ts) if ts.galley.text().ends_with("개 항목 전송"))
+            matches!(&cs.shape, egui::Shape::Text(ts) if ts.galley.text().ends_with("개 복사"))
         });
         assert!(
             has_transfer_badge,
-            "cross-pane drag should render accurate 'N개 항목 전송' badge"
+            "cross-pane drag should render accurate 'N개 복사' badge"
         );
         run_with_events(
             &mut app,

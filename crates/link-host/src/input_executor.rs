@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use link_capture::InputInjector;
+use link_capture::{CaptureError, ClipboardProvider, InputInjector};
 use link_protocol::{
     BinaryInputAck, DisplayInfo, InputEvent, KeyModifiers, MouseBtn, INPUT_ACK_DENIED,
     INPUT_ACK_FAILED, INPUT_ACK_INJECTED,
@@ -23,8 +23,16 @@ use link_protocol::{
 use tokio::sync::mpsc;
 
 pub const RELIABLE_QUEUE_CAP: usize = 256;
+/// Releases are accepted beyond [`RELIABLE_QUEUE_CAP`], up to this many events in total.
+const RELEASE_QUEUE_CAP: usize = 4096;
 
-#[derive(Debug, Clone)]
+/// Time for the focused host app to publish its selection after a forwarded copy/cut shortcut
+/// before the clipboard is read back.
+const CLIPBOARD_READBACK_SETTLE: Duration = Duration::from_millis(120);
+
+/// Receives host clipboard text produced by an ordered [`ExecutorPayload::ClipboardReadback`].
+pub type ClipboardReplyFn = Box<dyn FnOnce(String) + Send>;
+
 pub enum ExecutorPayload {
     MouseButtonWithPos {
         button: MouseBtn,
@@ -52,6 +60,109 @@ pub enum ExecutorPayload {
     ImeToggle,
     RawEvent(InputEvent),
     UpdateDisplays(Vec<DisplayInfo>),
+    /// Ordered clipboard write: completes before any later queued input is injected, so a
+    /// following paste shortcut reads `text`.
+    ClipboardSet {
+        text: String,
+    },
+    /// Ordered clipboard read: runs after every earlier queued input (e.g. a forwarded copy
+    /// shortcut) and hands the host clipboard text to `reply`.
+    ClipboardReadback {
+        reply: ClipboardReplyFn,
+    },
+}
+
+impl ExecutorPayload {
+    /// Letting go of a key or button. Never dropped: a lost press costs one letter, a lost release
+    /// leaves the key held down on the host.
+    fn is_release(&self) -> bool {
+        matches!(
+            self,
+            Self::MouseButtonWithPos { down: false, .. }
+                | Self::Key { down: false, .. }
+                | Self::RawEvent(
+                    InputEvent::MouseButton { down: false, .. }
+                        | InputEvent::Key { down: false, .. }
+                )
+        )
+    }
+}
+
+/// How an event relates to a pointer move that is still waiting.
+enum PointerUse {
+    /// It happens wherever the pointer is, so the move has to come first.
+    Current,
+    /// It says itself where it happens. The older move would only pull the pointer back.
+    Own,
+    None,
+}
+
+impl ExecutorPayload {
+    fn pointer_use(&self) -> PointerUse {
+        match self {
+            Self::MouseButtonWithPos { pos: Some(_), .. }
+            | Self::RawEvent(InputEvent::MouseMoveAbs { .. }) => PointerUse::Own,
+            Self::MouseButtonWithPos { pos: None, .. }
+            | Self::MouseMoveRel { .. }
+            | Self::MouseScroll { .. }
+            | Self::RawEvent(
+                InputEvent::MouseButton { .. }
+                | InputEvent::MouseMoveRel { .. }
+                | InputEvent::MouseScroll { .. },
+            ) => PointerUse::Current,
+            _ => PointerUse::None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ExecutorPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MouseButtonWithPos {
+                button,
+                down,
+                pos,
+                display_id,
+            } => f
+                .debug_struct("MouseButtonWithPos")
+                .field("button", button)
+                .field("down", down)
+                .field("pos", pos)
+                .field("display_id", display_id)
+                .finish(),
+            Self::MouseMoveRel { dx, dy } => f
+                .debug_struct("MouseMoveRel")
+                .field("dx", dx)
+                .field("dy", dy)
+                .finish(),
+            Self::MouseScroll { dx, dy } => f
+                .debug_struct("MouseScroll")
+                .field("dx", dx)
+                .field("dy", dy)
+                .finish(),
+            Self::Key {
+                code,
+                key,
+                down,
+                modifiers,
+            } => f
+                .debug_struct("Key")
+                .field("code", code)
+                .field("key", key)
+                .field("down", down)
+                .field("modifiers", modifiers)
+                .finish(),
+            Self::Text { text } => f.debug_struct("Text").field("len", &text.len()).finish(),
+            Self::ImeToggle => f.write_str("ImeToggle"),
+            Self::RawEvent(ev) => f.debug_tuple("RawEvent").field(ev).finish(),
+            Self::UpdateDisplays(d) => f.debug_tuple("UpdateDisplays").field(&d.len()).finish(),
+            Self::ClipboardSet { text } => f
+                .debug_struct("ClipboardSet")
+                .field("len", &text.len())
+                .finish(),
+            Self::ClipboardReadback { .. } => f.write_str("ClipboardReadback"),
+        }
+    }
 }
 
 struct QueuedReliable {
@@ -81,18 +192,76 @@ struct ExecutorQueueState {
     shutdown: bool,
 }
 
+impl ExecutorQueueState {
+    /// Queues an event. Moves wait in a mailbox that events overtake, so the waiting one is settled
+    /// here; otherwise a tap would land where the pointer was before. Returns whether it was dropped.
+    fn push(&mut self, item: QueuedReliable) -> bool {
+        let mut superseded = false;
+        match item.payload.pointer_use() {
+            PointerUse::Current => {
+                if let Some(mv) = self.latest_move.take() {
+                    self.reliable.push_back(QueuedReliable {
+                        epoch: Some(mv.epoch),
+                        seq: mv.seq,
+                        client_ts_ms: mv.client_ts_ms,
+                        enqueued_at: mv.enqueued_at,
+                        payload: ExecutorPayload::RawEvent(InputEvent::MouseMoveAbs {
+                            x: mv.x,
+                            y: mv.y,
+                            display_id: mv.display_id,
+                        }),
+                        ack_tx: mv.ack_tx,
+                        done_tx: None,
+                    });
+                }
+            }
+            PointerUse::Own => superseded = self.latest_move.take().is_some(),
+            PointerUse::None => {}
+        }
+        self.reliable.push_back(item);
+        superseded
+    }
+}
+
 pub struct InputExecutor {
     shared: Arc<(Mutex<ExecutorQueueState>, Condvar)>,
     control_epoch: Arc<AtomicU64>,
     coalesced_moves: Arc<AtomicU64>,
     dropped_reliable: Arc<AtomicU64>,
     injected_count: Arc<AtomicU64>,
+    last_injection: Arc<Mutex<Option<Instant>>>,
     shutdown_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
+/// Notes when input was last passed to the system.
+struct TimedInjector {
+    inner: Box<dyn InputInjector>,
+    last_injection: Arc<Mutex<Option<Instant>>>,
+}
+
+impl InputInjector for TimedInjector {
+    fn inject(&mut self, event: &InputEvent) -> Result<(), CaptureError> {
+        let result = self.inner.inject(event);
+        *self.last_injection.lock().expect("injection time lock") = Some(Instant::now());
+        result
+    }
+
+    fn update_displays(&mut self, displays: &[DisplayInfo]) {
+        self.inner.update_displays(displays);
+    }
+
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+}
+
 impl InputExecutor {
-    pub fn new(injector: Box<dyn InputInjector>, control_epoch: Arc<AtomicU64>) -> Self {
+    pub fn new(
+        injector: Box<dyn InputInjector>,
+        clipboard: Arc<dyn ClipboardProvider>,
+        control_epoch: Arc<AtomicU64>,
+    ) -> Self {
         let shared = Arc::new((
             Mutex::new(ExecutorQueueState {
                 reliable: VecDeque::with_capacity(64),
@@ -109,10 +278,15 @@ impl InputExecutor {
         let shared_bg = Arc::clone(&shared);
         let epoch_bg = Arc::clone(&control_epoch);
         let injected_bg = Arc::clone(&injected_count);
+        let last_injection = Arc::default();
+        let injector = Box::new(TimedInjector {
+            inner: injector,
+            last_injection: Arc::clone(&last_injection),
+        });
         let worker = std::thread::Builder::new()
             .name("link-input-island".into())
             .spawn(move || {
-                executor_thread_loop(injector, shared_bg, epoch_bg, injected_bg);
+                executor_thread_loop(injector, clipboard, shared_bg, epoch_bg, injected_bg);
             })
             .ok();
 
@@ -122,9 +296,14 @@ impl InputExecutor {
             coalesced_moves,
             dropped_reliable,
             injected_count,
+            last_injection,
             shutdown_flag,
             worker,
         }
+    }
+
+    pub fn last_injection(&self) -> Option<Instant> {
+        *self.last_injection.lock().expect("injection time lock")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -173,11 +352,16 @@ impl InputExecutor {
             if st.shutdown {
                 return false;
             }
-            if st.reliable.len() >= RELIABLE_QUEUE_CAP {
+            let cap = if payload.is_release() {
+                RELEASE_QUEUE_CAP
+            } else {
+                RELIABLE_QUEUE_CAP
+            };
+            if st.reliable.len() >= cap {
                 self.dropped_reliable.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            st.reliable.push_back(QueuedReliable {
+            let superseded = st.push(QueuedReliable {
                 epoch: Some(epoch),
                 seq,
                 client_ts_ms,
@@ -186,6 +370,9 @@ impl InputExecutor {
                 ack_tx,
                 done_tx: None,
             });
+            if superseded {
+                self.coalesced_moves.fetch_add(1, Ordering::Relaxed);
+            }
             cv.notify_one();
             return true;
         }
@@ -202,7 +389,7 @@ impl InputExecutor {
             if st.shutdown {
                 return;
             }
-            st.reliable.push_back(QueuedReliable {
+            st.push(QueuedReliable {
                 epoch: None,
                 seq: 0,
                 client_ts_ms: 0,
@@ -270,6 +457,7 @@ impl Drop for InputExecutor {
 
 fn executor_thread_loop(
     mut injector: Box<dyn InputInjector>,
+    clipboard: Arc<dyn ClipboardProvider>,
     shared: Arc<(Mutex<ExecutorQueueState>, Condvar)>,
     control_epoch: Arc<AtomicU64>,
     injected_count: Arc<AtomicU64>,
@@ -306,13 +494,24 @@ fn executor_thread_loop(
 
         for item in reliable_batch {
             let status = if let Some(req_epoch) = item.epoch {
-                if req_epoch != control_epoch.load(Ordering::Acquire) {
+                if req_epoch != control_epoch.load(Ordering::Acquire) && !item.payload.is_release()
+                {
                     INPUT_ACK_DENIED
                 } else {
-                    execute_reliable_payload(&mut *injector, &item.payload, &injected_count)
+                    execute_reliable_payload(
+                        &mut *injector,
+                        clipboard.as_ref(),
+                        item.payload,
+                        &injected_count,
+                    )
                 }
             } else {
-                execute_reliable_payload(&mut *injector, &item.payload, &injected_count)
+                execute_reliable_payload(
+                    &mut *injector,
+                    clipboard.as_ref(),
+                    item.payload,
+                    &injected_count,
+                )
             };
 
             if let Some(ack_tx) = item.ack_tx {
@@ -363,13 +562,34 @@ fn executor_thread_loop(
 
 fn execute_reliable_payload(
     injector: &mut dyn InputInjector,
-    payload: &ExecutorPayload,
+    clipboard: &dyn ClipboardProvider,
+    payload: ExecutorPayload,
     injected_count: &AtomicU64,
 ) -> u8 {
     match payload {
         ExecutorPayload::UpdateDisplays(displays) => {
-            injector.update_displays(displays);
+            injector.update_displays(&displays);
             INPUT_ACK_INJECTED
+        }
+        ExecutorPayload::ClipboardSet { text } => match clipboard.set_text(&text) {
+            Ok(()) => INPUT_ACK_INJECTED,
+            Err(e) => {
+                tracing::warn!(error = %e, "ordered clipboard set failed");
+                INPUT_ACK_FAILED
+            }
+        },
+        ExecutorPayload::ClipboardReadback { reply } => {
+            std::thread::sleep(CLIPBOARD_READBACK_SETTLE);
+            match clipboard.get_text() {
+                Ok(text) => {
+                    reply(text);
+                    INPUT_ACK_INJECTED
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "ordered clipboard readback failed");
+                    INPUT_ACK_FAILED
+                }
+            }
         }
         ExecutorPayload::MouseButtonWithPos {
             button,
@@ -378,16 +598,9 @@ fn execute_reliable_payload(
             display_id,
         } => {
             if let Some((x, y)) = pos {
-                let _ = injector.inject(&InputEvent::MouseMoveAbs {
-                    x: *x,
-                    y: *y,
-                    display_id: display_id.clone(),
-                });
+                let _ = injector.inject(&InputEvent::MouseMoveAbs { x, y, display_id });
             }
-            match injector.inject(&InputEvent::MouseButton {
-                button: *button,
-                down: *down,
-            }) {
+            match injector.inject(&InputEvent::MouseButton { button, down }) {
                 Ok(()) => {
                     injected_count.fetch_add(1, Ordering::Relaxed);
                     INPUT_ACK_INJECTED
@@ -396,7 +609,7 @@ fn execute_reliable_payload(
             }
         }
         ExecutorPayload::MouseMoveRel { dx, dy } => {
-            match injector.inject(&InputEvent::MouseMoveRel { dx: *dx, dy: *dy }) {
+            match injector.inject(&InputEvent::MouseMoveRel { dx, dy }) {
                 Ok(()) => {
                     injected_count.fetch_add(1, Ordering::Relaxed);
                     INPUT_ACK_INJECTED
@@ -405,7 +618,7 @@ fn execute_reliable_payload(
             }
         }
         ExecutorPayload::MouseScroll { dx, dy } => {
-            match injector.inject(&InputEvent::MouseScroll { dx: *dx, dy: *dy }) {
+            match injector.inject(&InputEvent::MouseScroll { dx, dy }) {
                 Ok(()) => {
                     injected_count.fetch_add(1, Ordering::Relaxed);
                     INPUT_ACK_INJECTED
@@ -420,10 +633,10 @@ fn execute_reliable_payload(
             modifiers,
         } => {
             match injector.inject(&InputEvent::Key {
-                code: code.clone(),
-                key: key.clone(),
-                down: *down,
-                modifiers: *modifiers,
+                code,
+                key,
+                down,
+                modifiers,
             }) {
                 Ok(()) => {
                     injected_count.fetch_add(1, Ordering::Relaxed);
@@ -432,15 +645,13 @@ fn execute_reliable_payload(
                 Err(_) => INPUT_ACK_FAILED,
             }
         }
-        ExecutorPayload::Text { text } => {
-            match injector.inject(&InputEvent::Text { text: text.clone() }) {
-                Ok(()) => {
-                    injected_count.fetch_add(1, Ordering::Relaxed);
-                    INPUT_ACK_INJECTED
-                }
-                Err(_) => INPUT_ACK_FAILED,
+        ExecutorPayload::Text { text } => match injector.inject(&InputEvent::Text { text }) {
+            Ok(()) => {
+                injected_count.fetch_add(1, Ordering::Relaxed);
+                INPUT_ACK_INJECTED
             }
-        }
+            Err(_) => INPUT_ACK_FAILED,
+        },
         ExecutorPayload::ImeToggle => match injector.inject(&InputEvent::ImeToggle) {
             Ok(()) => {
                 injected_count.fetch_add(1, Ordering::Relaxed);
@@ -448,12 +659,132 @@ fn execute_reliable_payload(
             }
             Err(_) => INPUT_ACK_FAILED,
         },
-        ExecutorPayload::RawEvent(ev) => match injector.inject(ev) {
+        ExecutorPayload::RawEvent(ev) => match injector.inject(&ev) {
             Ok(()) => {
                 injected_count.fetch_add(1, Ordering::Relaxed);
                 INPUT_ACK_INJECTED
             }
             Err(_) => INPUT_ACK_FAILED,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use link_capture::headless::MemoryClipboard;
+
+    /// Blocks on the first event until told to go on, so that a test can fill the queue behind it.
+    struct GatedInjector {
+        gate: std::sync::mpsc::Receiver<()>,
+        waited: bool,
+        seen: Arc<Mutex<Vec<InputEvent>>>,
+    }
+
+    impl InputInjector for GatedInjector {
+        fn inject(&mut self, event: &InputEvent) -> Result<(), CaptureError> {
+            if !std::mem::replace(&mut self.waited, true) {
+                let _ = self.gate.recv();
+            }
+            self.seen.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+        fn backend_name(&self) -> &'static str {
+            "gated"
+        }
+    }
+
+    fn key(code: &str, down: bool) -> ExecutorPayload {
+        ExecutorPayload::Key {
+            code: code.into(),
+            key: String::new(),
+            down,
+            modifiers: KeyModifiers::default(),
+        }
+    }
+
+    type Seen = Arc<Mutex<Vec<InputEvent>>>;
+
+    fn gated_executor(
+        epoch: &Arc<AtomicU64>,
+    ) -> (InputExecutor, std::sync::mpsc::Sender<()>, Seen) {
+        let (open_gate, gate) = std::sync::mpsc::channel();
+        let seen = Seen::default();
+        let exec = InputExecutor::new(
+            Box::new(GatedInjector {
+                gate,
+                waited: false,
+                seen: Arc::clone(&seen),
+            }),
+            Arc::new(MemoryClipboard::default()),
+            Arc::clone(epoch),
+        );
+        (exec, open_gate, seen)
+    }
+
+    #[test]
+    fn a_click_lands_where_the_pointer_was_sent_before() {
+        let button = |down: bool, pos: Option<(f64, f64)>| ExecutorPayload::MouseButtonWithPos {
+            button: MouseBtn::Left,
+            down,
+            pos,
+            display_id: None,
+        };
+        let epoch = Arc::new(AtomicU64::new(1));
+        let (exec, open_gate, seen) = gated_executor(&epoch);
+        assert!(exec.submit_reliable(1, 0, 0, key("ShiftLeft", true), None));
+
+        // A tap: the pointer goes there, then the button without a position.
+        exec.submit_move(1, 0, 0, 0.1, 0.1, None, None);
+        exec.submit_move(1, 0, 0, 0.2, 0.2, None, None);
+        assert!(exec.submit_reliable(1, 0, 0, button(true, None), None));
+        assert!(exec.submit_reliable(1, 0, 0, button(false, None), None));
+        // A click that says where it happens must not be followed by the older move.
+        exec.submit_move(1, 0, 0, 0.3, 0.3, None, None);
+        assert!(exec.submit_reliable(1, 0, 0, button(true, Some((0.4, 0.4))), None));
+        assert!(exec.submit_reliable(1, 0, 0, button(false, Some((0.4, 0.4))), None));
+        open_gate.send(()).unwrap();
+        exec.submit_sync_event(&InputEvent::ImeToggle);
+
+        let seen: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                InputEvent::MouseMoveAbs { x, .. } => Some(format!("move {x}")),
+                InputEvent::MouseButton { down: true, .. } => Some("down".into()),
+                InputEvent::MouseButton { down: false, .. } => Some("up".into()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            ["move 0.2", "down", "up", "move 0.4", "down", "move 0.4", "up"]
+        );
+    }
+
+    #[test]
+    fn releases_survive_a_full_queue_and_a_leaving_viewer() {
+        let epoch = Arc::new(AtomicU64::new(1));
+        let (exec, open_gate, seen) = gated_executor(&epoch);
+        assert!(exec.submit_reliable(1, 0, 0, key("ShiftLeft", true), None));
+        // The worker takes a few events with it before it blocks; fill whatever is left.
+        while exec.submit_reliable(1, 0, 0, key("KeyA", true), None) {}
+        assert!(exec.submit_reliable(1, 0, 0, key("ShiftLeft", false), None));
+        epoch.store(2, Ordering::Release);
+        open_gate.send(()).unwrap();
+        exec.submit_sync_event(&InputEvent::ImeToggle);
+
+        let seen = seen.lock().unwrap();
+        let released = |code: &str| {
+            seen.iter()
+                .any(|e| matches!(e, InputEvent::Key { code: c, down: false, .. } if c == code))
+        };
+        assert!(released("ShiftLeft"), "{} events", seen.len());
+        let presses = seen
+            .iter()
+            .filter(|e| matches!(e, InputEvent::Key { down: true, .. }))
+            .count();
+        assert!(presses < RELIABLE_QUEUE_CAP, "old presses must be dropped");
     }
 }

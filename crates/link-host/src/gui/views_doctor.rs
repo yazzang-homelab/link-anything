@@ -1,190 +1,124 @@
-use egui::{FontId, RichText};
-use link_capture::diagnose_system;
+//! The page that shows what works on this computer.
 
+use egui::{FontId, RichText};
+use link_capture::DoctorReport;
+
+use super::i18n::{from_english, t, tf};
 use super::icons::{draw_icon, Icon};
 use super::theme::{self, semibold_family, ThemePalette};
 use super::widgets::{
-    pill_badge, primary_cta_button, readiness_ring, secondary_button, section_header, ToastKind,
+    page, pill_badge, primary_cta_button, readiness_ring, row_from_right, secondary_button,
+    section_header, ToastKind,
 };
 use super::LinkAnythingApp;
 
 impl LinkAnythingApp {
     pub(super) fn render_doctor_tab(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        let total = self.doctor.checks.len().max(1);
-        let passed = self.doctor.checks.iter().filter(|(_, ok, _)| *ok).count();
-        let score = ((passed * 100) / total) as u8;
+        page(ui, "doctor_page", 1160.0, |ui| {
+            let Some(report) = self.doctor.clone() else {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(t("검사하는 중…")).color(pal.text_secondary));
+                });
+                return;
+            };
+            let total = report.checks.len().max(1);
+            let passed = report.checks.iter().filter(|(_, ok, _)| *ok).count();
 
-        egui::ScrollArea::vertical()
-            .id_salt("doctor_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_max_width(1160.0);
-
-                // Hero Scorecard
-                theme::card_frame(pal).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        readiness_ring(ui, pal, score, "준비도");
+            theme::card_frame(pal).show(ui, |ui| {
+                row_from_right(ui, 96.0, |ui| {
+                    if primary_cta_button(ui, pal, Some(Icon::Refresh), t("다시 검사")).clicked()
+                    {
+                        self.check_system();
+                    }
+                    if secondary_button(ui, pal, Some(Icon::Copy), t("결과 복사")).clicked() {
+                        ui.ctx().copy_text(summary(&report));
+                        self.push_toast(ToastKind::Success, t("검사 결과를 복사했습니다."));
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        readiness_ring(ui, pal, ((passed * 100) / total) as u8);
                         ui.add_space(12.0);
                         ui.vertical(|ui| {
+                            ui.add_space(26.0);
+                            let result = tf!(
+                                "{total}개 항목 중 {passed}개 정상",
+                                total = total,
+                                passed = passed
+                            );
                             ui.label(
-                                RichText::new("System Readiness Scorecard")
+                                RichText::new(result)
                                     .font(FontId::new(18.0, semibold_family()))
                                     .color(pal.text_primary),
                             );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{passed}/{total} 항목 통과 · OS: {:?} · 세션: {}",
-                                    self.doctor.os, self.doctor.session_type
-                                ))
-                                .size(12.5)
-                                .color(pal.text_secondary),
-                            );
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if self.doctor.hw_encoders.is_empty() {
-                                    pill_badge(
-                                        ui,
-                                        "SW OpenH264",
-                                        pal.text_secondary,
-                                        pal.bg_elevated,
-                                    );
-                                } else {
-                                    for enc in &self.doctor.hw_encoders {
-                                        pill_badge(ui, enc, pal.ok_fg, pal.ok_bg);
-                                    }
-                                }
-                            });
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if primary_cta_button(ui, pal, Some(Icon::Refresh), "다시 검사")
-                                .clicked()
-                            {
-                                self.doctor = diagnose_system();
-                                self.push_toast(ToastKind::Info, "시스템 진단을 다시 실행했습니다.");
-                            }
-                            if secondary_button(ui, pal, Some(Icon::Copy), "진단 복사").clicked() {
-                                let summary = format!(
-                                    "Link Anything Diagnostics\nOS: {:?}\nSession: {}\nCapture: {}\nInput: {}\nAudio: {}\nClipboard: {}\nFFmpeg: {}\nHW Encoders: {:?}\nScore: {}% ({}/{})",
-                                    self.doctor.os,
-                                    self.doctor.session_type,
-                                    self.doctor.capture_backend,
-                                    self.doctor.input_backend,
-                                    self.doctor.audio_backend,
-                                    self.doctor.clipboard_backend,
-                                    self.doctor.ffmpeg_available,
-                                    self.doctor.hw_encoders,
-                                    score,
-                                    passed,
-                                    total
-                                );
-                                ui.ctx().copy_text(summary);
-                                self.push_toast(
-                                    ToastKind::Success,
-                                    "진단 요약 정보를 클립보드에 복사했습니다.",
-                                );
-                            }
+                            let system = format!("{:?} · {}", report.os, report.session_type);
+                            ui.label(RichText::new(system).size(12.0).color(pal.text_muted));
                         });
                     });
                 });
+            });
+            ui.add_space(14.0);
 
-                ui.add_space(14.0);
-
-                // 2x4 Capability Metric Tiles
-                let hw_text = if self.doctor.hw_encoders.is_empty() {
-                    "SW (OpenH264)".to_string()
-                } else {
-                    self.doctor.hw_encoders.join(", ")
-                };
-                let tiles: [(Icon, &str, String); 8] = [
-                    (Icon::Globe, "운영체제", format!("{:?}", self.doctor.os)),
-                    (Icon::Sliders, "디스플레이 세션", self.doctor.session_type.clone()),
-                    (Icon::Monitor, "화면 캡처", self.doctor.capture_backend.clone()),
-                    (Icon::Keyboard, "입력 주입", self.doctor.input_backend.clone()),
-                    (Icon::Broadcast, "오디오 백엔드", self.doctor.audio_backend.clone()),
-                    (Icon::Clipboard, "클립보드", self.doctor.clipboard_backend.clone()),
-                    (
-                        Icon::FileVideo,
-                        "FFmpeg",
-                        if self.doctor.ffmpeg_available {
-                            "사용 가능".into()
-                        } else {
-                            "미설치".into()
-                        },
-                    ),
-                    (Icon::Sparkles, "HW 인코더", hw_text),
-                ];
-
-                let cols = if ui.available_width() >= 760.0 { 4 } else { 2 };
-                let tile_w = ((ui.available_width() - 10.0 * (cols as f32 - 1.0)) / cols as f32)
-                    .max(150.0);
-                egui::Grid::new("doctor_metric_tiles")
-                    .num_columns(cols)
-                    .spacing([10.0, 10.0])
-                    .show(ui, |ui| {
-                        for (idx, (ic, title, val)) in tiles.iter().enumerate() {
-                            theme::elevated_frame(pal).show(ui, |ui| {
-                                ui.set_width(tile_w - 24.0);
-                                ui.horizontal(|ui| {
-                                    draw_icon(ui, *ic, 15.0, pal.accent_indigo);
-                                    ui.label(RichText::new(*title).size(11.5).color(pal.text_muted));
-                                });
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(val)
-                                        .font(FontId::new(13.0, semibold_family()))
-                                        .color(pal.text_primary),
-                                );
-                            });
-                            if (idx + 1) % cols == 0 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-
-                ui.add_space(14.0);
-
-                // Structured Checks
-                theme::card_frame(pal).show(ui, |ui| {
-                    section_header(ui, pal, Icon::Check, "항목별 점검", None);
-                    ui.add_space(8.0);
-                    for (label, ok, detail) in &self.doctor.checks {
-                        ui.horizontal(|ui| {
-                            if *ok {
-                                pill_badge(ui, "OK", pal.ok_fg, pal.ok_bg);
+            theme::card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_header(ui, pal, Icon::Check, t("항목별 결과"), None);
+                ui.add_space(8.0);
+                for (label, ok, detail) in &report.checks {
+                    row_from_right(ui, 28.0, |ui| {
+                        let detail = RichText::new(from_english(detail)).size(12.0);
+                        ui.label(detail.color(pal.text_muted));
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let (icon, color) = if *ok {
+                                (Icon::Check, pal.ok_fg)
                             } else {
-                                pill_badge(ui, "CHECK", pal.warn_fg, pal.warn_bg);
+                                (Icon::AlertTriangle, pal.warn_fg)
+                            };
+                            draw_icon(ui, icon, 16.0, color);
+                            let label = RichText::new(from_english(label)).size(13.5);
+                            ui.label(label.color(pal.text_primary));
+                            if !ok {
+                                pill_badge(ui, t("확인 필요"), pal.warn_fg, pal.warn_bg);
                             }
-                            ui.label(
-                                RichText::new(label)
-                                    .font(FontId::new(13.0, semibold_family()))
-                                    .color(pal.text_primary),
-                            );
-                            ui.label(
-                                RichText::new(detail)
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(pal.text_secondary),
-                            );
                         });
-                        ui.add_space(4.0);
-                    }
-                });
-
-                if !self.doctor.hints.is_empty() {
-                    ui.add_space(14.0);
-                    theme::card_frame(pal).show(ui, |ui| {
-                        section_header(ui, pal, Icon::Info, "권장 사항", None);
-                        ui.add_space(8.0);
-                        for h in &self.doctor.hints {
-                            ui.horizontal(|ui| {
-                                draw_icon(ui, Icon::ChevronRight, 13.0, pal.accent_cyan);
-                                ui.label(RichText::new(h).size(12.5).color(pal.text_secondary));
-                            });
-                        }
                     });
                 }
-                ui.add_space(16.0);
             });
+
+            if !report.hints.is_empty() {
+                ui.add_space(14.0);
+                theme::card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    section_header(ui, pal, Icon::Info, t("이렇게 해 보세요"), None);
+                    ui.add_space(8.0);
+                    for hint in &report.hints {
+                        ui.horizontal(|ui| {
+                            draw_icon(ui, Icon::ChevronRight, 13.0, pal.accent_cyan);
+                            let hint = RichText::new(from_english(hint)).size(12.5);
+                            ui.add(egui::Label::new(hint.color(pal.text_secondary)).wrap());
+                        });
+                    }
+                });
+            }
+        });
     }
+}
+
+/// For reports of problems, so always in English.
+fn summary(report: &DoctorReport) -> String {
+    let mut text = format!(
+        "Link Anything {}, {:?}, {}\nCapture: {}\nInput: {}\nSound: {}\nClipboard: {}\n",
+        env!("CARGO_PKG_VERSION"),
+        report.os,
+        report.session_type,
+        report.capture_backend,
+        report.input_backend,
+        report.audio_backend,
+        report.clipboard_backend,
+    );
+    for (label, ok, detail) in &report.checks {
+        let state = if *ok { "OK" } else { "--" };
+        text.push_str(&format!("[{state}] {label} ({detail})\n"));
+    }
+    text
 }

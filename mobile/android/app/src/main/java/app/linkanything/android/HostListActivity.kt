@@ -3,7 +3,10 @@ package app.linkanything.android
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.view.KeyEvent
@@ -18,6 +21,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.net.toUri
@@ -28,11 +32,14 @@ import androidx.core.view.updatePadding
 import app.linkanything.android.data.HostTarget
 import app.linkanything.android.data.RecentHost
 import app.linkanything.android.data.RecentHostsStore
+import app.linkanything.android.data.isReachable
 import app.linkanything.android.discovery.DiscoveredHost
 import app.linkanything.android.discovery.HostDiscovery
 import app.linkanything.android.tls.TrustedCertStore
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -48,6 +55,7 @@ class HostListActivity : ComponentActivity() {
 
     private lateinit var scroll: ScrollView
     private lateinit var content: LinearLayout
+    private lateinit var setupCard: View
     private lateinit var addressInput: EditText
     private lateinit var addressError: TextView
     private lateinit var lanList: LinearLayout
@@ -55,6 +63,9 @@ class HostListActivity : ComponentActivity() {
     private lateinit var lanProgress: ProgressBar
     private lateinit var recentList: LinearLayout
     private lateinit var recentEmpty: TextView
+
+    /** Looks up which recent hosts answer. Exists while the screen is visible. */
+    private var probes: ExecutorService? = null
 
     private var baseContentPadding = 0
 
@@ -71,7 +82,15 @@ class HostListActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        if (!isTaskRoot && intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            // Opened by a link before, the app looks like another one to the launcher. Its icon would
+            // then put a second list on top of the PC that is being viewed.
+            finish()
+            return
+        }
+        // The app is always dark, so the clock and the battery have to be light, whatever the phone uses.
+        val dark = SystemBarStyle.dark(Color.TRANSPARENT)
+        enableEdgeToEdge(dark, dark)
         setContentView(R.layout.activity_hosts)
 
         recents = RecentHostsStore(this)
@@ -80,6 +99,7 @@ class HostListActivity : ComponentActivity() {
 
         scroll = findViewById(R.id.scroll)
         content = findViewById(R.id.content)
+        setupCard = findViewById(R.id.setup_card)
         addressInput = findViewById(R.id.address_input)
         addressError = findViewById(R.id.address_error)
         lanList = findViewById(R.id.lan_list)
@@ -100,7 +120,11 @@ class HostListActivity : ComponentActivity() {
         applyContentWidth()
 
         findViewById<Button>(R.id.connect_button).setOnClickListener { connectFromInput() }
-        findViewById<Button>(R.id.scan_button).setOnClickListener { launchScanner() }
+        findViewById<Button>(R.id.setup_share).setOnClickListener { shareDownload() }
+        findViewById<TextView>(R.id.pc_link).setOnClickListener { shareDownload() }
+        val scanButton = findViewById<Button>(R.id.scan_button)
+        scanButton.setOnClickListener { launchScanner() }
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) scanButton.visibility = View.GONE
         addressInput.setOnEditorActionListener { _, actionId, event ->
             val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN
             if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE || enter) {
@@ -128,6 +152,7 @@ class HostListActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        probes = Executors.newFixedThreadPool(4)
         renderRecents()
         renderLanHosts(emptyList())
         discovery.start()
@@ -135,6 +160,8 @@ class HostListActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        probes?.shutdownNow()
+        probes = null
         discovery.stop()
         super.onStop()
     }
@@ -193,6 +220,15 @@ class HostListActivity : ComponentActivity() {
         }
     }
 
+    /** Passes the address of the download on to the PC, with whatever app the user takes for that. */
+    private fun shareDownload() {
+        val send = Intent(Intent.ACTION_SEND)
+            .setType("text/plain")
+            .putExtra(Intent.EXTRA_SUBJECT, getString(R.string.app_name))
+            .putExtra(Intent.EXTRA_TEXT, getString(R.string.download_url))
+        startActivity(Intent.createChooser(send, getString(R.string.setup_share)))
+    }
+
     private fun openHost(target: HostTarget, name: String?) {
         recents.remember(target, name)
         startActivity(ViewerActivity.intent(this, target.url, name ?: target.hostPort))
@@ -233,6 +269,7 @@ class HostListActivity : ComponentActivity() {
         val items = recents.list()
         items.forEach { recent -> recentList.addView(recentRow(recent)) }
         recentEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
+        setupCard.visibility = recentEmpty.visibility
     }
 
     private fun recentRow(recent: RecentHost): View {
@@ -243,12 +280,31 @@ class HostListActivity : ComponentActivity() {
             detail = target?.origin ?: recent.url,
             tls = target?.secure == true,
         )
+        target?.let { showWhetherReachable(row, recent.name, it) }
         row.setOnClickListener { target?.let { openHost(it, recent.name) } }
         row.setOnLongClickListener {
             if (target != null) showRecentOptions(recent, target)
             true
         }
         return row
+    }
+
+    private fun showWhetherReachable(row: View, name: String, target: HostTarget) {
+        probes?.execute {
+            val reachable = target.isReachable()
+            row.post {
+                if (!row.isAttachedToWindow) return@post
+                val state = getString(if (reachable) R.string.host_online else R.string.host_offline)
+                val detail = "${target.origin} · $state"
+                row.findViewById<TextView>(R.id.host_detail).text = detail
+                row.findViewById<View>(R.id.host_status).apply {
+                    backgroundTintList =
+                        ColorStateList.valueOf(getColor(if (reachable) R.color.la_ok else R.color.la_muted))
+                    visibility = View.VISIBLE
+                }
+                row.contentDescription = "$name, $detail"
+            }
+        }
     }
 
     private fun showRecentOptions(recent: RecentHost, target: HostTarget) {

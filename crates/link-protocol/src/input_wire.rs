@@ -5,6 +5,9 @@
 //! - Quantized `u16` normalized coordinates (`0..=65535`) for 15-byte moves & 17-byte atomic clicks
 //! - `MouseButtonWithPos` carries exact click coordinates (Motion Barrier) so clicks never land
 //!   at a stale pointer position even under aggressive motion coalescing.
+//! - `ClipboardSet` / `ClipboardReadback` travel in the same ordered stream as keys, so a viewer-side
+//!   paste lands on the host clipboard before the forwarded `Ctrl+V`, and a host clipboard
+//!   readback is only scheduled after the forwarded `Ctrl+C` was injected.
 
 use crate::messages::{InputEvent, KeyModifiers, MouseBtn};
 
@@ -22,6 +25,11 @@ const KIND_MOUSE_SCROLL: u8 = 4;
 const KIND_KEY: u8 = 5;
 const KIND_IME_TOGGLE: u8 = 6;
 const KIND_TEXT: u8 = 7;
+const KIND_CLIPBOARD_SET: u8 = 8;
+const KIND_CLIPBOARD_READBACK: u8 = 9;
+
+/// Upper bound for clipboard text carried in one binary `ClipboardSet` frame.
+pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BinaryInputPayload {
@@ -53,6 +61,13 @@ pub enum BinaryInputPayload {
     Text {
         text: String,
     },
+    /// Replace the host clipboard text before any later input in this stream is injected.
+    ClipboardSet {
+        text: String,
+    },
+    /// Read the host clipboard back once every earlier input in this stream (typically a
+    /// forwarded copy/cut shortcut) was injected; the host replies with `clipboard_data`.
+    ClipboardReadback,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +153,8 @@ pub fn encode_binary_input(frame: &BinaryInputFrame) -> Vec<u8> {
         BinaryInputPayload::Key { .. } => KIND_KEY,
         BinaryInputPayload::ImeToggle => KIND_IME_TOGGLE,
         BinaryInputPayload::Text { .. } => KIND_TEXT,
+        BinaryInputPayload::ClipboardSet { .. } => KIND_CLIPBOARD_SET,
+        BinaryInputPayload::ClipboardReadback => KIND_CLIPBOARD_READBACK,
     };
     out.push(kind);
     out.extend_from_slice(&frame.seq.to_be_bytes());
@@ -209,6 +226,13 @@ pub fn encode_binary_input(frame: &BinaryInputFrame) -> Vec<u8> {
             out.extend_from_slice(&(len as u16).to_be_bytes());
             out.extend_from_slice(&b[..len]);
         }
+        BinaryInputPayload::ClipboardSet { text } => {
+            let b = text.as_bytes();
+            let len = b.len().min(MAX_CLIPBOARD_BYTES);
+            out.extend_from_slice(&(len as u32).to_be_bytes());
+            out.extend_from_slice(&b[..len]);
+        }
+        BinaryInputPayload::ClipboardReadback => {}
     }
 
     out
@@ -311,6 +335,18 @@ pub fn decode_binary_input(data: &[u8]) -> Option<BinaryInputFrame> {
             let text = std::str::from_utf8(&body[2..2 + tlen]).ok()?.to_string();
             BinaryInputPayload::Text { text }
         }
+        KIND_CLIPBOARD_SET => {
+            if body.len() < 4 {
+                return None;
+            }
+            let tlen = u32::from_be_bytes(body[0..4].try_into().ok()?) as usize;
+            if tlen > MAX_CLIPBOARD_BYTES || body.len() < 4 + tlen {
+                return None;
+            }
+            let text = std::str::from_utf8(&body[4..4 + tlen]).ok()?.to_string();
+            BinaryInputPayload::ClipboardSet { text }
+        }
+        KIND_CLIPBOARD_READBACK => BinaryInputPayload::ClipboardReadback,
         _ => return None,
     };
 
@@ -481,6 +517,72 @@ mod tests {
         assert_eq!(
             decode_binary_input(&encode_binary_input(&text_frame)),
             Some(text_frame)
+        );
+
+        // Clipboard payloads use a u32 length so multi-line pastes above 64 KiB survive intact.
+        let big = "클립보드 줄\n".repeat(8_000);
+        assert!(big.len() > u16::MAX as usize);
+        let clip_set = BinaryInputFrame {
+            seq: 48,
+            client_ts_ms: 123510,
+            payload: BinaryInputPayload::ClipboardSet { text: big },
+        };
+        assert_eq!(
+            decode_binary_input(&encode_binary_input(&clip_set)),
+            Some(clip_set)
+        );
+        let clip_get = BinaryInputFrame {
+            seq: 49,
+            client_ts_ms: 123520,
+            payload: BinaryInputPayload::ClipboardReadback,
+        };
+        let raw_get = encode_binary_input(&clip_get);
+        assert_eq!(raw_get.len(), 10);
+        assert_eq!(raw_get[1], 9);
+        assert_eq!(decode_binary_input(&raw_get), Some(clip_get));
+    }
+
+    #[test]
+    fn clipboard_set_rejects_truncated_and_oversized_lengths() {
+        let mut raw = encode_binary_input(&BinaryInputFrame {
+            seq: 1,
+            client_ts_ms: 2,
+            payload: BinaryInputPayload::ClipboardSet { text: "abc".into() },
+        });
+        assert_eq!(raw[1], 8);
+        raw.pop();
+        assert_eq!(decode_binary_input(&raw), None);
+
+        let mut oversized = vec![INPUT_WIRE_MAGIC, 8, 0, 0, 0, 1, 0, 0, 0, 2];
+        oversized.extend_from_slice(&((MAX_CLIPBOARD_BYTES as u32) + 1).to_be_bytes());
+        assert_eq!(decode_binary_input(&oversized), None);
+    }
+
+    /// Bytes produced by the web client's `encodeBinaryClipboard` (web/src/rtc.ts); pins the shared
+    /// wire contract between the TypeScript encoder and this decoder.
+    #[test]
+    fn decodes_web_client_clipboard_frames() {
+        let set = [
+            0x05, 0x08, 0, 0, 0, 7, 0, 0, 0, 42, 0, 0, 0, 4, 0xed, 0x95, 0x9c, b'a',
+        ];
+        assert_eq!(
+            decode_binary_input(&set),
+            Some(BinaryInputFrame {
+                seq: 7,
+                client_ts_ms: 42,
+                payload: BinaryInputPayload::ClipboardSet {
+                    text: "한a".into()
+                },
+            })
+        );
+        let get = [0x05, 0x09, 0, 0, 0, 8, 0, 0, 0, 43];
+        assert_eq!(
+            decode_binary_input(&get),
+            Some(BinaryInputFrame {
+                seq: 8,
+                client_ts_ms: 43,
+                payload: BinaryInputPayload::ClipboardReadback,
+            })
         );
     }
 

@@ -1,19 +1,23 @@
+//! The controls for the picture of another computer: shared parts, and the bar of the full screen.
+
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, Context, CornerRadius, Id, Order, Pos2, Rect, RichText, Stroke};
+use egui::{Align2, Color32, Context, CornerRadius, Id, Order, Pos2, Rect, RichText, Stroke, Ui};
 use link_protocol::{
-    ArbitrationPolicy, ControlMessage, DisplayInfo, InputRole, QualityPreset, StreamStats,
-    TransportMode,
+    ArbitrationPolicy, DisplayInfo, InputRole, QualityPreset, StreamStats, TransportMode,
 };
 
-use super::gl_video::YuvColorSpace;
-use super::icons::{draw_icon, Icon};
+use super::i18n::{t, tf};
+use super::icons::Icon;
 use super::theme::{self, ThemePalette};
-use super::viewer::{resolve_default_display_id, RemoteSessionHandle, SessionStateSnapshot};
+use super::viewer::{
+    resolve_default_display_id, ControlTelemetry, RemoteSessionHandle, SessionStateSnapshot,
+};
 use super::widgets::{
     icon_button, monitor_topology_map, pill_badge, segmented_control, soft_danger_button,
     sparkline_chart, TelemetryHistory,
 };
+use super::ViewScaleMode;
 
 pub const HUD_AUTO_HIDE_DELAY: Duration = Duration::from_millis(2400);
 pub const HUD_TOP_REVEAL_BAND_PX: f32 = 36.0;
@@ -88,68 +92,285 @@ impl FullscreenHudState {
     }
 }
 
-pub fn transport_label(mode: TransportMode) -> &'static str {
-    match mode {
-        TransportMode::Auto => "Auto (H.264 / Tile)",
-        TransportMode::WebRtc => "WebRTC",
-        TransportMode::WsH264 => "WS H.264",
-        TransportMode::WsTile => "WS Tile (4:4:4)",
-        TransportMode::WsMjpeg => "WS MJPEG",
+/// What is known about the picture right now.
+#[derive(Default)]
+pub struct PictureFacts {
+    pub stats: Option<StreamStats>,
+    pub session: Option<SessionStateSnapshot>,
+    pub input: Option<ControlTelemetry>,
+    pub codec: Option<&'static str>,
+    pub hardware: bool,
+    pub decode_ms: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PictureChoices {
+    pub quality: QualityPreset,
+    pub scale: ViewScaleMode,
+    pub transport: TransportMode,
+}
+
+/// A button for each monitor of the other computer. Returns the one that was clicked.
+pub fn monitor_buttons(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    displays: &[DisplayInfo],
+    current: Option<&str>,
+) -> Option<String> {
+    let mut picked = None;
+    for (i, d) in displays.iter().enumerate() {
+        let (fg, bg, border) = if current == Some(d.id.as_str()) {
+            (Color32::WHITE, pal.accent_indigo, pal.accent_cyan)
+        } else {
+            (pal.text_secondary, pal.bg_elevated, pal.border_subtle)
+        };
+        let number = RichText::new((i + 1).to_string()).size(12.0).strong();
+        let button = egui::Button::new(number.color(fg))
+            .fill(bg)
+            .stroke(Stroke::new(1.0_f32, border))
+            .corner_radius(CornerRadius::same(6));
+        let about = tf!(
+            "모니터 {number}: {name} ({width}×{height})",
+            number = i + 1,
+            name = d.name,
+            width = d.width,
+            height = d.height
+        );
+        if ui.add(button).on_hover_text(about).clicked() {
+            picked = Some(d.id.clone());
+        }
+    }
+    picked
+}
+
+/// Whether this device may use mouse and keyboard, and a button to take or give up its turn.
+pub fn control_badge(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    session: &RemoteSessionHandle,
+    state: &SessionStateSnapshot,
+) {
+    if state.role == InputRole::ViewOnly {
+        pill_badge(ui, t("보기 전용"), pal.warn_fg, pal.warn_bg);
+        return;
+    }
+    if state.policy != ArbitrationPolicy::SingleLock {
+        pill_badge(ui, t("조작 가능"), pal.ok_fg, pal.ok_bg);
+        return;
+    }
+    if state.lock_holder.as_deref() == Some(state.session_id.as_str()) {
+        pill_badge(ui, t("이 기기가 조작 중"), pal.ok_fg, pal.ok_bg);
+        if icon_button(ui, pal, Icon::Unlock, 14.0, t("조작 권한 내려놓기"), false).clicked()
+        {
+            session.release_input_control();
+        }
+    } else {
+        let text = if state.lock_holder.is_some() {
+            t("다른 기기가 조작 중")
+        } else {
+            t("조작 중인 기기 없음")
+        };
+        pill_badge(ui, text, pal.warn_fg, pal.warn_bg);
+        if icon_button(ui, pal, Icon::Lock, 14.0, t("조작 권한 가져오기"), true).clicked() {
+            session.request_input_control();
+        }
     }
 }
 
-pub fn quality_label(q: QualityPreset) -> &'static str {
-    match q {
-        QualityPreset::Auto => "Auto · 60fps",
-        QualityPreset::Crisp => "Crisp · 4K",
-        QualityPreset::Balanced => "Balanced",
-        QualityPreset::Low => "Low",
+/// Shows size, frame rate and delay of the picture. Returns `true` when it is clicked, which opens
+/// or closes [`picture_settings`].
+pub fn picture_button(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    facts: &PictureFacts,
+    open: bool,
+) -> egui::Response {
+    let text = match &facts.stats {
+        Some(s) => {
+            // Nothing is sent while nothing changes. "0 fps" would look like a fault.
+            let rate = if s.fps > 0.0 {
+                format!("{:.0} fps", s.fps.ceil())
+            } else {
+                t("변화 없음").into()
+            };
+            let size = format!("{}×{} · {rate}", s.width, s.height);
+            s.rtt_ms
+                .map_or(size.clone(), |ms| format!("{size} · {ms} ms"))
+        }
+        None => t("화질과 연결 상태").into(),
+    };
+    let (bg, border) = if open {
+        (pal.bg_hover, pal.accent_indigo)
+    } else {
+        (pal.bg_elevated, pal.border_subtle)
+    };
+    let button = egui::Button::new(RichText::new(text).size(11.5).color(pal.accent_cyan))
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(7));
+    ui.add(button).on_hover_text(t("화질과 연결 상태"))
+}
+
+pub fn keyboard_button(ui: &mut Ui, pal: &ThemePalette, sends_keys: &mut bool) {
+    let about = if *sends_keys {
+        t("키보드 입력을 상대 PC로 보냅니다")
+    } else {
+        t("키보드 입력을 보내지 않습니다")
+    };
+    if icon_button(ui, pal, Icon::Keyboard, 15.0, about, *sends_keys).clicked() {
+        *sends_keys = !*sends_keys;
     }
 }
 
+pub fn picture_settings(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    facts: &PictureFacts,
+    history: &TelemetryHistory,
+    choices: &mut PictureChoices,
+) {
+    let stats = facts.stats.as_ref();
+    ui.horizontal(|ui| {
+        let fps = format!("{:.0} fps", stats.map_or(0.0, |s| s.fps));
+        let delay = stats
+            .and_then(|s| s.rtt_ms)
+            .map_or("-".to_string(), |ms| format!("{ms} ms"));
+        for (title, value, samples, color, floor_max) in [
+            (t("초당 프레임"), fps, &history.fps, pal.ok_fg, 60.0),
+            (
+                t("왕복 지연"),
+                delay,
+                &history.rtt_ms,
+                pal.accent_cyan,
+                50.0,
+            ),
+        ] {
+            sparkline_chart(
+                ui, pal, title, &value, samples, color, 172.0, 36.0, floor_max,
+            );
+        }
+    });
+
+    let title = |ui: &mut Ui, text: &str| {
+        ui.add_space(6.0);
+        ui.label(RichText::new(text).size(12.0).color(pal.text_muted));
+    };
+    title(ui, t("화질"));
+    segmented_control(
+        ui,
+        pal,
+        "picture_quality",
+        &mut choices.quality,
+        &[
+            (QualityPreset::Auto, t("자동")),
+            (QualityPreset::Crisp, t("선명하게")),
+            (QualityPreset::Balanced, t("균형")),
+            (QualityPreset::Low, t("데이터 절약")),
+        ],
+    );
+    title(ui, t("화면 크기"));
+    segmented_control(
+        ui,
+        pal,
+        "picture_scale",
+        &mut choices.scale,
+        &[
+            (ViewScaleMode::Fit, t("창에 맞춤")),
+            (ViewScaleMode::Fill, t("창 채우기")),
+            (ViewScaleMode::ActualOneToOne, t("원래 크기")),
+        ],
+    );
+    title(ui, t("영상을 보내는 방식"));
+    segmented_control(
+        ui,
+        pal,
+        "picture_transport",
+        &mut choices.transport,
+        &[
+            (TransportMode::Auto, t("자동")),
+            (TransportMode::WsH264, t("H.264 영상")),
+            (TransportMode::WsTile, t("바뀐 부분만")),
+            (TransportMode::WsMjpeg, t("JPEG 사진")),
+        ],
+    );
+
+    ui.add_space(10.0);
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    if let Some(s) = stats {
+        let codec = s.codec.as_deref().or(facts.codec).unwrap_or("-");
+        let codec = if facts.hardware {
+            format!("{codec} (GPU)")
+        } else {
+            codec.to_string()
+        };
+        rows.push((t("영상 형식"), codec));
+        let mbps = s.bitrate_kbps as f32 / 1000.0;
+        rows.push((t("데이터 속도"), format!("{mbps:.1} Mbps")));
+        if let Some(encoder) = &s.encoder_backend {
+            rows.push((t("인코더"), encoder.clone()));
+        }
+        if let Some(ms) = s.encode_ms {
+            rows.push((t("인코딩 시간"), format!("{ms:.1} ms")));
+        }
+        rows.push((t("디코딩 시간"), format!("{:.1} ms", facts.decode_ms)));
+        rows.push((t("건너뛴 프레임"), s.dropped_frames.to_string()));
+    }
+    if let Some(s) = &facts.session {
+        rows.push((t("화면 캡처"), s.capture_backend.clone()));
+        rows.push((t("접속한 기기 수"), s.viewer_count.to_string()));
+    }
+    if let Some(i) = &facts.input {
+        if let Some(ms) = i.input_rtt_ms {
+            rows.push((t("입력 지연"), format!("{ms} ms")));
+        }
+        if let Some(us) = i.host_exec_us {
+            let ms = us as f32 / 1000.0;
+            rows.push((t("입력 처리 시간"), format!("{ms:.1} ms")));
+        }
+    }
+    egui::Grid::new("picture_details")
+        .spacing([14.0, 4.0])
+        .show(ui, |ui| {
+            for pair in rows.chunks(2) {
+                for (name, value) in pair {
+                    ui.label(RichText::new(*name).size(11.5).color(pal.text_muted));
+                    ui.label(RichText::new(value).size(11.5).color(pal.text_secondary));
+                }
+                ui.end_row();
+            }
+        });
+}
+
+#[derive(Default)]
 pub struct HudActions {
     pub exit_fullscreen: bool,
     pub selected_display: Option<String>,
-    pub selected_quality: Option<QualityPreset>,
-    pub selected_transport: Option<TransportMode>,
-    pub selected_color_space: Option<YuvColorSpace>,
-    pub send_clipboard_text: bool,
-    pub toast: Option<String>,
+    pub fetch_clipboard: bool,
+    pub send_clipboard: bool,
 }
 
+/// The bar at the top of the full screen. It hides by itself while the mouse is elsewhere.
 #[allow(clippy::too_many_arguments)]
 pub fn render_fullscreen_hud(
     ctx: &Context,
     pal: &ThemePalette,
     hud: &mut FullscreenHudState,
-    telemetry: &TelemetryHistory,
-    sess: &RemoteSessionHandle,
+    history: &TelemetryHistory,
+    session: &RemoteSessionHandle,
     displays: &[DisplayInfo],
     current_display: Option<&str>,
-    current_quality: QualityPreset,
-    current_transport: TransportMode,
-    current_color_space: YuvColorSpace,
-    capture_keyboard: &mut bool,
-    clipboard_draft: &str,
-    last_codec: Option<&str>,
-    last_hw: bool,
-    decode_ms: f32,
+    facts: &PictureFacts,
+    choices: &mut PictureChoices,
+    sends_keys: &mut bool,
+    has_clipboard_draft: bool,
 ) -> HudActions {
-    let mut actions = HudActions {
-        exit_fullscreen: false,
-        selected_display: None,
-        selected_quality: None,
-        selected_transport: None,
-        selected_color_space: None,
-        send_clipboard_text: false,
-        toast: None,
-    };
+    let mut actions = HudActions::default();
 
     let screen_rect = ctx.screen_rect();
     let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
     let now = Instant::now();
     let pointer_over_hud = hud.blocks_pointer(pointer_pos)
-        || ctx.memory(|m| m.any_popup_open())
+        || egui::Popup::is_any_open(ctx)
         || pointer_pos
             .and_then(|p| ctx.layer_id_at(p))
             .map(|l| l.order != Order::Background)
@@ -168,23 +389,12 @@ pub fn render_fullscreen_hud(
             Pos2::new(screen_rect.center().x, screen_rect.top() + 5.0),
             egui::vec2(72.0, 4.0),
         );
-        painter.rect_filled(
-            pill_rect,
-            2.0,
-            Color32::from_rgba_unmultiplied(
-                pal.text_secondary.r(),
-                pal.text_secondary.g(),
-                pal.text_secondary.b(),
-                150,
-            ),
-        );
+        painter.rect_filled(pill_rect, 2.0, pal.text_secondary.gamma_multiply(0.6));
         return actions;
     }
 
-    let stats: Option<StreamStats> = sess.stats.lock().ok().and_then(|g| g.clone());
-    let session_state: Option<SessionStateSnapshot> = sess.current_session_state();
+    let current = resolve_default_display_id(displays, current_display);
     let y_offset = egui::lerp(-52.0..=10.0, reveal);
-
     let area_resp = egui::Area::new(Id::new("fullscreen_hud"))
         .anchor(Align2::CENTER_TOP, egui::vec2(0.0, y_offset))
         .order(Order::Foreground)
@@ -193,490 +403,84 @@ pub fn render_fullscreen_hud(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    // Pin toggle
-                    if icon_button(
-                        ui,
-                        pal,
-                        Icon::Pin,
-                        15.0,
-                        if hud.pinned {
-                            "HUD 고정 해제 (자동 숨김)"
-                        } else {
-                            "HUD 상단 고정"
-                        },
-                        hud.pinned,
-                    )
-                    .clicked()
-                    {
+                    let pin = if hud.pinned {
+                        t("이 막대를 자동으로 숨기기")
+                    } else {
+                        t("이 막대를 계속 보이기")
+                    };
+                    if icon_button(ui, pal, Icon::Pin, 15.0, pin, hud.pinned).clicked() {
                         hud.pinned = !hud.pinned;
                     }
 
-                    // 1-click monitor chips + topology map toggle
-                    if !displays.is_empty() {
+                    if displays.len() > 1 {
                         ui.separator();
-                        let cur_disp = resolve_default_display_id(displays, current_display)
-                            .unwrap_or_else(|| displays[0].id.clone());
-
-                        for (idx, d) in displays.iter().enumerate() {
-                            let active = cur_disp == d.id;
-                            let btn = egui::Button::new(
-                                RichText::new(format!("{}", idx + 1))
-                                    .size(12.0)
-                                    .strong()
-                                    .color(if active {
-                                        Color32::WHITE
-                                    } else {
-                                        pal.text_secondary
-                                    }),
-                            )
-                            .fill(if active {
-                                pal.accent_indigo
-                            } else {
-                                pal.bg_elevated
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if active {
-                                    pal.accent_cyan
-                                } else {
-                                    pal.border_subtle
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(6));
-                            if ui
-                                .add(btn)
-                                .on_hover_text(format!("{} ({}×{})", d.name, d.width, d.height))
-                                .clicked()
-                            {
-                                actions.selected_display = Some(d.id.clone());
-                            }
+                        if let Some(id) = monitor_buttons(ui, pal, displays, current.as_deref()) {
+                            actions.selected_display = Some(id);
                         }
-
-                        if displays.len() > 1
-                            && icon_button(
-                                ui,
-                                pal,
-                                Icon::MultiMonitor,
-                                15.0,
-                                "모니터 배치 맵",
-                                hud.show_monitor_map,
-                            )
-                            .clicked()
-                        {
-                            hud.show_monitor_map = !hud.show_monitor_map;
-                            if hud.show_monitor_map {
-                                hud.show_diagnostics = false;
-                            }
+                        let (icon, open) = (Icon::MultiMonitor, hud.show_monitor_map);
+                        if icon_button(ui, pal, icon, 15.0, t("모니터 배치"), open).clicked() {
+                            hud.show_monitor_map = !open;
+                            hud.show_diagnostics = false;
                         }
                     }
 
                     ui.separator();
-
-                    // Input role badge & lock toggle
-                    if let Some(st) = &session_state {
-                        let (role_txt, role_fg, role_bg) = match st.role {
-                            InputRole::ViewOnly => ("View-Only", pal.warn_fg, pal.warn_bg),
-                            InputRole::Controller => {
-                                if st.policy == ArbitrationPolicy::SingleLock {
-                                    if st.lock_holder.as_deref() == Some(st.session_id.as_str()) {
-                                        ("Lock", pal.ok_fg, pal.ok_bg)
-                                    } else {
-                                        ("대기", pal.err_fg, pal.err_bg)
-                                    }
-                                } else {
-                                    ("Controller", pal.ok_fg, pal.ok_bg)
-                                }
-                            }
-                        };
-                        pill_badge(ui, role_txt, role_fg, role_bg);
-
-                        if st.role == InputRole::Controller
-                            && st.policy == ArbitrationPolicy::SingleLock
-                        {
-                            let has_lock =
-                                st.lock_holder.as_deref() == Some(st.session_id.as_str());
-                            if has_lock {
-                                if icon_button(
-                                    ui,
-                                    pal,
-                                    Icon::Unlock,
-                                    14.0,
-                                    "제어권 잠금 해제",
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    sess.release_input_control();
-                                }
-                            } else if icon_button(ui, pal, Icon::Lock, 14.0, "제어권 요청", true)
-                                .clicked()
-                            {
-                                sess.request_input_control();
-                            }
-                        }
+                    if let Some(state) = &facts.session {
+                        control_badge(ui, pal, session, state);
                     }
-
-                    // Live telemetry signal pill -> toggles Diagnostics Drawer
-                    let telem_text = format_telemetry_pill(stats.as_ref(), last_codec, last_hw);
-                    let telem_btn = egui::Button::new(
-                        RichText::new(telem_text)
-                            .size(11.5)
-                            .monospace()
-                            .color(pal.accent_cyan),
-                    )
-                    .fill(if hud.show_diagnostics {
-                        pal.bg_hover
-                    } else {
-                        pal.bg_elevated
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if hud.show_diagnostics {
-                            pal.accent_indigo
-                        } else {
-                            pal.border_subtle
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(7));
-                    if ui
-                        .add(telem_btn)
-                        .on_hover_text("실시간 스트림 진단 및 화질 설정")
-                        .clicked()
-                    {
+                    if picture_button(ui, pal, facts, hud.show_diagnostics).clicked() {
                         hud.show_diagnostics = !hud.show_diagnostics;
-                        if hud.show_diagnostics {
-                            hud.show_monitor_map = false;
-                        }
+                        hud.show_monitor_map = false;
                     }
 
                     ui.separator();
-
-                    // Quick actions: keyboard capture, IME, clipboard, exit fullscreen
-                    if icon_button(
-                        ui,
-                        pal,
-                        Icon::Keyboard,
-                        15.0,
-                        if *capture_keyboard {
-                            "키보드 캡처 ON (클릭하여 해제)"
-                        } else {
-                            "키보드 캡처 OFF (클릭하여 활성)"
-                        },
-                        *capture_keyboard,
-                    )
-                    .clicked()
-                    {
-                        *capture_keyboard = !*capture_keyboard;
+                    keyboard_button(ui, pal, sends_keys);
+                    let input_language = RichText::new(t("한/영")).size(12.0).strong();
+                    let button = egui::Button::new(input_language.color(pal.text_secondary))
+                        .fill(pal.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                        .corner_radius(CornerRadius::same(6));
+                    let about = t("상대 PC의 한/영 전환");
+                    if ui.add(button).on_hover_text(about).clicked() {
+                        session.send_ime_toggle();
                     }
-
-                    if ui
-                        .small_button("한/영")
-                        .on_hover_text("원격 한/영 전환")
-                        .clicked()
-                    {
-                        sess.send_ime_toggle();
+                    let fetch = t("상대 PC의 클립보드 가져오기");
+                    if icon_button(ui, pal, Icon::Clipboard, 15.0, fetch, false).clicked() {
+                        actions.fetch_clipboard = true;
                     }
-
-                    if icon_button(
-                        ui,
-                        pal,
-                        Icon::Clipboard,
-                        15.0,
-                        "호스트 클립보드 가져오기",
-                        false,
-                    )
-                    .clicked()
-                    {
-                        sess.send_control(ControlMessage::ClipboardGet);
-                        actions.toast = Some("호스트 클립보드를 요청했습니다.".into());
+                    if has_clipboard_draft {
+                        let send = t("상대 PC의 클립보드로 보내기");
+                        if icon_button(ui, pal, Icon::Upload, 15.0, send, false).clicked() {
+                            actions.send_clipboard = true;
+                        }
                     }
-
-                    if !clipboard_draft.is_empty()
-                        && icon_button(ui, pal, Icon::Upload, 15.0, "클립보드 텍스트 전송", false)
-                            .clicked()
-                    {
-                        actions.send_clipboard_text = true;
-                    }
-
-                    if soft_danger_button(ui, pal, Some(Icon::ExitFullscreen), "종료 (F11)")
-                        .clicked()
-                    {
+                    let exit = t("전체 화면 끝내기 (F11)");
+                    if soft_danger_button(ui, pal, Some(Icon::ExitFullscreen), exit).clicked() {
                         actions.exit_fullscreen = true;
                     }
                 });
 
-                // Spatial Monitor Map Drawer
-                if hud.show_monitor_map && !displays.is_empty() {
+                if hud.show_monitor_map && displays.len() > 1 {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(4.0);
-                    let cur_disp = resolve_default_display_id(displays, current_display);
-                    if let Some(picked) =
-                        monitor_topology_map(ui, pal, displays, cur_disp.as_deref())
-                    {
-                        actions.selected_display = Some(picked);
+                    if let Some(id) = monitor_topology_map(ui, pal, displays, current.as_deref()) {
+                        actions.selected_display = Some(id);
                         hud.show_monitor_map = false;
                     }
                 }
-
-                // Diagnostics & Quality Drawer
                 if hud.show_diagnostics {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(6.0);
-
-                    // Sparklines row
-                    ui.horizontal(|ui| {
-                        let fps_val = stats.as_ref().map(|s| s.fps).unwrap_or(0.0);
-                        let rtt_val = stats
-                            .as_ref()
-                            .and_then(|s| s.rtt_ms)
-                            .map(|r| format!("{r} ms"))
-                            .unwrap_or_else(|| "-- ms".to_string());
-                        sparkline_chart(
-                            ui,
-                            pal,
-                            "FPS",
-                            &format!("{fps_val:.0} fps"),
-                            &telemetry.fps,
-                            pal.ok_fg,
-                            160.0,
-                            34.0,
-                            60.0,
-                        );
-                        sparkline_chart(
-                            ui,
-                            pal,
-                            "RTT",
-                            &rtt_val,
-                            &telemetry.rtt_ms,
-                            pal.accent_cyan,
-                            160.0,
-                            34.0,
-                            50.0,
-                        );
-                    });
-
-                    ui.add_space(6.0);
-
-                    // Quality segmented control + Transport + Color space
-                    ui.horizontal_wrapped(|ui| {
-                        let mut q = current_quality;
-                        if segmented_control(
-                            ui,
-                            pal,
-                            "hud_qual_seg",
-                            &mut q,
-                            &[
-                                (QualityPreset::Auto, "Auto"),
-                                (QualityPreset::Crisp, "Crisp"),
-                                (QualityPreset::Balanced, "Balanced"),
-                                (QualityPreset::Low, "Low"),
-                            ],
-                        ) {
-                            actions.selected_quality = Some(q);
-                        }
-
-                        egui::ComboBox::from_id_salt("hud_transport_combo")
-                            .selected_text(transport_label(current_transport))
-                            .show_ui(ui, |ui| {
-                                for mode in [
-                                    TransportMode::Auto,
-                                    TransportMode::WsH264,
-                                    TransportMode::WsTile,
-                                    TransportMode::WsMjpeg,
-                                ] {
-                                    if ui
-                                        .selectable_label(
-                                            current_transport == mode,
-                                            transport_label(mode),
-                                        )
-                                        .clicked()
-                                    {
-                                        actions.selected_transport = Some(mode);
-                                    }
-                                }
-                            });
-
-                        let mut cs = current_color_space;
-                        if segmented_control(
-                            ui,
-                            pal,
-                            "hud_cs_seg",
-                            &mut cs,
-                            &[
-                                (YuvColorSpace::Bt709Limited, "BT.709"),
-                                (YuvColorSpace::Bt601Limited, "BT.601"),
-                            ],
-                        ) {
-                            actions.selected_color_space = Some(cs);
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    let ctrl_tele = sess.control_telemetry.lock().ok().map(|g| g.clone());
-                    render_diagnostics_details(
-                        ui,
-                        pal,
-                        stats.as_ref(),
-                        session_state.as_ref(),
-                        ctrl_tele.as_ref(),
-                        last_codec,
-                        last_hw,
-                        decode_ms,
-                    );
+                    picture_settings(ui, pal, facts, history, choices);
                 }
             });
         });
 
     hud.hud_rect = Some(area_resp.response.rect);
-    hud.any_dropdown_open = ctx.memory(|m| m.any_popup_open());
+    hud.any_dropdown_open = egui::Popup::is_any_open(ctx);
     actions
-}
-
-pub fn format_telemetry_pill(
-    stats: Option<&StreamStats>,
-    last_codec: Option<&str>,
-    last_hw: bool,
-) -> String {
-    let Some(st) = stats else {
-        return "연결됨 · 통계 대기".to_string();
-    };
-    let mbps = st.bitrate_kbps as f32 / 1000.0;
-    let rtt = st
-        .rtt_ms
-        .map(|r| format!("{r}ms"))
-        .unwrap_or_else(|| "--ms".to_string());
-    let codec = st.codec.as_deref().or(last_codec).unwrap_or("video");
-    let hw_tag = if last_hw
-        || st
-            .encoder_backend
-            .as_deref()
-            .map(|b| {
-                b.contains("nvenc")
-                    || b.contains("vaapi")
-                    || b.contains("qsv")
-                    || b.contains("amf")
-                    || b.contains("mf")
-                    || b.contains("videotoolbox")
-            })
-            .unwrap_or(false)
-    {
-        "HW"
-    } else {
-        "SW"
-    };
-    format!(
-        "{}×{} · {:.0}fps · {rtt} · {:.1}Mbps · {} · {hw_tag}",
-        st.width, st.height, st.fps, mbps, codec
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn render_diagnostics_details(
-    ui: &mut egui::Ui,
-    pal: &ThemePalette,
-    stats: Option<&StreamStats>,
-    session_state: Option<&SessionStateSnapshot>,
-    control_telemetry: Option<&super::viewer::ControlTelemetry>,
-    last_codec: Option<&str>,
-    last_hw: bool,
-    decode_ms: f32,
-) {
-    ui.horizontal_wrapped(|ui| {
-        draw_icon(ui, Icon::Activity, 14.0, pal.accent_cyan);
-        if let Some(st) = stats {
-            ui.label(
-                RichText::new(format!("전송: {}", st.transport))
-                    .small()
-                    .color(pal.text_primary),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "코덱: {} ({})",
-                    st.codec.as_deref().or(last_codec).unwrap_or("-"),
-                    if last_hw { "HW" } else { "SW" }
-                ))
-                .small()
-                .color(pal.accent_cyan),
-            );
-            if let Some(enc) = &st.encoder_backend {
-                ui.label(
-                    RichText::new(format!("인코더: {enc}"))
-                        .small()
-                        .color(pal.text_secondary),
-                );
-            }
-            if let Some(ems) = st.encode_ms {
-                ui.label(
-                    RichText::new(format!("인코드: {ems:.1}ms"))
-                        .small()
-                        .color(pal.text_secondary),
-                );
-            }
-            ui.label(
-                RichText::new(format!("디코드: {decode_ms:.1}ms"))
-                    .small()
-                    .color(pal.text_secondary),
-            );
-            ui.label(
-                RichText::new(format!("드롭: {}", st.dropped_frames))
-                    .small()
-                    .color(if st.dropped_frames > 0 {
-                        pal.warn_fg
-                    } else {
-                        pal.text_secondary
-                    }),
-            );
-        }
-        if let Some(ss) = session_state {
-            ui.label(
-                RichText::new(format!(
-                    "캡처: {} · 정책: {:?} · 뷰어: {}",
-                    ss.capture_backend, ss.policy, ss.viewer_count
-                ))
-                .small()
-                .color(pal.accent_indigo),
-            );
-        }
-        if let Some(ct) = control_telemetry {
-            let (ch_label, ch_color) = if ct.dedicated_channel {
-                ("제어: 전용 0x05", pal.ok_fg)
-            } else {
-                ("제어: 기본", pal.warn_fg)
-            };
-            ui.label(RichText::new(ch_label).small().color(ch_color));
-            if let Some(rtt) = ct.input_rtt_ms {
-                let p99_str = ct
-                    .input_rtt_p99_ms
-                    .map(|p| format!(" (p99 {p}ms)"))
-                    .unwrap_or_default();
-                ui.label(
-                    RichText::new(format!("입력 RTT: {rtt}ms{p99_str}"))
-                        .small()
-                        .color(if rtt > 180 {
-                            pal.warn_fg
-                        } else {
-                            pal.accent_cyan
-                        }),
-                );
-            }
-            if let Some(us) = ct.host_exec_us {
-                ui.label(
-                    RichText::new(format!("주입: {us}µs"))
-                        .small()
-                        .color(pal.text_secondary),
-                );
-            }
-            if ct.coalesced_moves > 0 {
-                ui.label(
-                    RichText::new(format!("병합: {}", ct.coalesced_moves))
-                        .small()
-                        .color(pal.text_secondary),
-                );
-            }
-        }
-    });
 }
 
 #[cfg(test)]

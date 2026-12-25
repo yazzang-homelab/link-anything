@@ -117,6 +117,24 @@ class HostTargetTest {
     }
 
     @Test
+    fun encryptedAddressOfTheSamePcIsFollowed() {
+        val t = parse("192.168.0.10:8484/#pair=1234567890")
+        assertEquals("https://192.168.0.10:8484/#pair=1234567890", t.encryptedAt("https://192.168.0.10:8484/")?.url)
+        // For example a proxy in front of the PC.
+        assertEquals("https://192.168.0.10/#pair=1234567890", t.encryptedAt("https://192.168.0.10/")?.url)
+    }
+
+    @Test
+    fun otherAddressesAreNotFollowed() {
+        val t = parse("192.168.0.10")
+        assertNull(t.encryptedAt("https://192.168.0.11:8484/"))
+        assertNull(t.encryptedAt("http://192.168.0.10:9000/"))
+        assertNull(t.encryptedAt("about:blank"))
+        assertNull(t.encryptedAt(null))
+        assertNull(parse("https://192.168.0.10:8484").encryptedAt("https://192.168.0.10:9000/"))
+    }
+
+    @Test
     fun parseAbsoluteDoesNotInventHostPort() {
         assertEquals(80, HostTarget.parseAbsolute("http://h/")!!.port)
         assertNull(HostTarget.parseAbsolute("h:8484"))

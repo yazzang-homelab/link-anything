@@ -46,6 +46,18 @@ class RecentHostsStore(context: Context) {
         save(listOf(entry) + existing.take(MAX - 1))
     }
 
+    /** Shows [name] from now on; the place in the list stays. */
+    fun rename(target: HostTarget, name: String) {
+        save(list().map { if (it.target?.key == target.key) it.copy(name = name) else it })
+    }
+
+    /** The same PC is reached at [new] now. */
+    fun replace(old: HostTarget, new: HostTarget) {
+        val name = list().firstOrNull { it.target?.key == old.key }?.name
+        remove(old)
+        remember(new, name?.takeIf { it != old.hostPort })
+    }
+
     fun remove(target: HostTarget) {
         save(list().filterNot { it.target?.key == target.key })
     }

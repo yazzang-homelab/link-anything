@@ -1,22 +1,28 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use image::codecs::jpeg::JpegEncoder as ImgJpegEncoder;
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ColorType, ImageEncoder};
 use link_protocol::QualityPreset;
 use openh264::encoder::{
-    Encoder, EncoderConfig, FrameType, RateControlMode, SpsPpsStrategy, UsageType,
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, RateControlMode,
+    SpsPpsStrategy, UsageType,
 };
 use openh264::formats::YUVSource;
 use openh264::OpenH264API;
 
-use crate::{CaptureError, PixelFormat, RawFrame};
+use crate::h264_color::describe_colors;
+use crate::{scale, tiles, CaptureError, DirtyRect, PixelFormat, RawFrame};
+
+pub use crate::tiles::{
+    EncodedTileFrame, TileDeltaEncoder, TILE_CODEC_JPEG, TILE_CODEC_PNG, TILE_CODEC_RAW_RGBA,
+    TILE_DELTA_MAGIC, TILE_FLAG_FULL_FRAME_RESET, TILE_SIZE,
+};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -84,6 +90,13 @@ pub struct EncodedH264Frame {
 /// Unified H.264 encoder interface implemented by OpenH264, FFmpeg HW encoders, and AdaptiveH264Encoder.
 pub trait VideoEncoder: Send {
     fn encode_h264(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError>;
+    fn encode_h264_with_damage(
+        &mut self,
+        frame: &RawFrame,
+        _dirty_rects: &[DirtyRect],
+    ) -> Result<EncodedH264Frame, CaptureError> {
+        self.encode_h264(frame)
+    }
     fn reconfigure(
         &mut self,
         bitrate_kbps: u32,
@@ -93,6 +106,11 @@ pub trait VideoEncoder: Send {
     fn force_keyframe(&mut self);
     fn backend_name(&self) -> &str;
     fn is_hardware(&self) -> bool;
+    /// How many frames the returned packets lag behind the frames handed in. The last picture before
+    /// a pause becomes visible only after that many more frames.
+    fn frames_behind(&self) -> u32 {
+        0
+    }
 }
 
 struct ReusableI420Buffer {
@@ -152,7 +170,10 @@ pub struct OpenH264Encoder {
     bitrate_bps: u32,
     max_fps: f32,
     max_edge: u32,
+    small: RawFrame,
     yuv_raw_scratch: ReusableI420Buffer,
+    yuv_valid_dims: Option<(u32, u32)>,
+    yuv_valid_format: Option<PixelFormat>,
     force_next_idr: bool,
     cached_sps: Option<Vec<u8>>,
     cached_pps: Option<Vec<u8>>,
@@ -168,7 +189,10 @@ impl OpenH264Encoder {
             bitrate_bps,
             max_fps: clamped_fps,
             max_edge: max_edge.clamp(64, 3840),
+            small: RawFrame::default(),
             yuv_raw_scratch: ReusableI420Buffer::new(),
+            yuv_valid_dims: None,
+            yuv_valid_format: None,
             force_next_idr: true,
             cached_sps: None,
             cached_pps: None,
@@ -176,13 +200,22 @@ impl OpenH264Encoder {
     }
 
     fn build_encoder(bitrate_bps: u32, max_fps: f32) -> Result<Encoder, CaptureError> {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 4) as u16;
+        // The mode for screens takes three times as long, and leaves out faint changes such as a
+        // light highlight. So does the search for a background, which is meant for cameras.
         let config = EncoderConfig::new()
-            .set_bitrate_bps(bitrate_bps)
-            .max_frame_rate(max_fps)
-            .usage_type(UsageType::ScreenContentRealTime)
+            .bitrate(BitRate::from_bps(bitrate_bps))
+            .max_frame_rate(FrameRate::from_hz(max_fps))
+            .usage_type(UsageType::CameraVideoRealTime)
+            .background_detection(false)
+            .complexity(Complexity::Low)
             .rate_control_mode(RateControlMode::Bitrate)
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
-            .enable_skip_frame(false)
+            .skip_frames(false)
+            .num_threads(threads)
             .debug(false);
 
         let api = OpenH264API::from_source();
@@ -197,13 +230,18 @@ impl OpenH264Encoder {
     ) -> Result<(), CaptureError> {
         let new_bps = bitrate_kbps.clamp(250, 25_000) * 1000;
         let new_fps = max_fps.clamp(5, 60) as f32;
-        self.max_edge = max_edge.clamp(64, 3840);
+        let new_max_edge = max_edge.clamp(64, 3840);
+        if new_max_edge != self.max_edge {
+            self.yuv_valid_dims = None;
+        }
+        self.max_edge = new_max_edge;
         if new_bps != self.bitrate_bps || (new_fps - self.max_fps).abs() > 0.1 {
             self.bitrate_bps = new_bps;
             self.max_fps = new_fps;
             self.encoder = Self::build_encoder(new_bps, new_fps)?;
             self.cached_sps = None;
             self.cached_pps = None;
+            self.yuv_valid_dims = None;
             self.force_next_idr = true;
         }
         Ok(())
@@ -211,6 +249,9 @@ impl OpenH264Encoder {
 
     pub fn force_keyframe(&mut self) {
         self.force_next_idr = true;
+        // Rebuild the whole I420 plane on the IDR so any damage under-reported by the capture
+        // backend cannot persist past a keyframe.
+        self.yuv_valid_dims = None;
         self.encoder.force_intra_frame();
     }
 
@@ -222,14 +263,86 @@ impl OpenH264Encoder {
 
     /// Encodes a `RawFrame` into `EncodedH264Frame`, guaranteeing SPS+PPS+IDR on keyframes.
     pub fn encode_packet(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError> {
+        self.encode_packet_with_damage(frame, &[])
+    }
+
+    /// Encodes a `RawFrame` into `EncodedH264Frame` using optional `dirty_rects` for incremental
+    /// BGRA/RGBA->I420 conversion when 1:1 dimensions and format match the cached YUV buffer.
+    pub fn encode_packet_with_damage(
+        &mut self,
+        frame: &RawFrame,
+        dirty_rects: &[DirtyRect],
+    ) -> Result<EncodedH264Frame, CaptureError> {
         if frame.width < 2 || frame.height < 2 {
             return Err(CaptureError::Encoder("frame too small".into()));
         }
 
-        let (target_w, target_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
+        let size = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
+        if size == (frame.width, frame.height) {
+            return self.encode_unscaled(frame, dirty_rects);
+        }
+        let mut small = std::mem::take(&mut self.small);
+        let result =
+            scale::shrink(frame, size, &mut small).and_then(|()| self.encode_unscaled(&small, &[]));
+        self.small = small;
+        result
+    }
+
+    fn encode_unscaled(
+        &mut self,
+        frame: &RawFrame,
+        dirty_rects: &[DirtyRect],
+    ) -> Result<EncodedH264Frame, CaptureError> {
+        let (target_w, target_h) = (frame.width, frame.height);
+        let stride = (frame.stride as usize).max(target_w as usize * 4);
+        if frame.data.len() < (target_h as usize - 1) * stride + target_w as usize * 4 {
+            return Err(CaptureError::Encoder("truncated frame buffer".into()));
+        }
         self.yuv_raw_scratch
             .ensure_dims(target_w as usize, target_h as usize);
-        fill_yuv_from_frame(frame, target_w, target_h, &mut self.yuv_raw_scratch);
+
+        let cache_valid = self.yuv_valid_dims == Some((target_w, target_h))
+            && self.yuv_valid_format == Some(frame.format);
+
+        let screen_area = (target_w as u64).saturating_mul(target_h as u64);
+        let dirty_area: u64 = dirty_rects
+            .iter()
+            .map(|r| {
+                let x0 = r.x.min(target_w);
+                let y0 = r.y.min(target_h);
+                let x1 = r.x.saturating_add(r.width).min(target_w);
+                let y1 = r.y.saturating_add(r.height).min(target_h);
+                (x1.saturating_sub(x0) as u64).saturating_mul(y1.saturating_sub(y0) as u64)
+            })
+            .sum();
+
+        let can_incremental =
+            cache_valid && !dirty_rects.is_empty() && dirty_area.saturating_mul(2) < screen_area;
+
+        if can_incremental {
+            for &r in dirty_rects {
+                let x0 = (r.x & !1).min(target_w);
+                let y0 = (r.y & !1).min(target_h);
+                let x1 = (r.x.saturating_add(r.width).saturating_add(1) & !1).min(target_w);
+                let y1 = (r.y.saturating_add(r.height).saturating_add(1) & !1).min(target_h);
+                if x1 > x0 && y1 > y0 {
+                    fill_yuv_rect_1to1(
+                        frame,
+                        target_w,
+                        target_h,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        &mut self.yuv_raw_scratch,
+                    );
+                }
+            }
+        } else {
+            fill_yuv_from_frame(frame, &mut self.yuv_raw_scratch);
+            self.yuv_valid_dims = Some((target_w, target_h));
+            self.yuv_valid_format = Some(frame.format);
+        }
 
         if self.force_next_idr {
             self.encoder.force_intra_frame();
@@ -263,6 +376,14 @@ impl VideoEncoder for OpenH264Encoder {
         self.encode_packet(frame)
     }
 
+    fn encode_h264_with_damage(
+        &mut self,
+        frame: &RawFrame,
+        dirty_rects: &[DirtyRect],
+    ) -> Result<EncodedH264Frame, CaptureError> {
+        self.encode_packet_with_damage(frame, dirty_rects)
+    }
+
     fn reconfigure(
         &mut self,
         bitrate_kbps: u32,
@@ -285,9 +406,34 @@ impl VideoEncoder for OpenH264Encoder {
     }
 }
 
+/// A hardware encoder of the installed ffmpeg and what it needs to work on this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HwEncoder {
+    name: String,
+    /// Options that depend on the ffmpeg release and on the graphics chip.
+    options: Vec<String>,
+    /// Render node, for VA-API.
+    device: String,
+    /// How many frames it holds back before the first one comes out.
+    lag: u32,
+}
+
+impl HwEncoder {
+    fn new(name: &str, options: &[&str]) -> Self {
+        Self {
+            name: name.into(),
+            options: options.iter().map(|o| o.to_string()).collect(),
+            device: "/dev/dri/renderD128".into(),
+            lag: 0,
+        }
+    }
+}
+
 /// Streaming hardware-accelerated H.264 encoder backed by a persistent `ffmpeg` pipe.
 pub struct FfmpegHwEncoder {
-    encoder_name: String,
+    encoder: HwEncoder,
+    /// Trying it out: find out quickly whether it fails, and log what it uses.
+    probing: bool,
     bitrate_kbps: u32,
     max_fps: u32,
     max_edge: u32,
@@ -295,8 +441,7 @@ pub struct FfmpegHwEncoder {
     cached_sps: Option<Vec<u8>>,
     cached_pps: Option<Vec<u8>>,
     force_next_idr: bool,
-    frames_since_idr: u64,
-    last_idr_at: Instant,
+    frames_since_idr: u32,
 }
 
 struct FfmpegPipeProcess {
@@ -304,37 +449,202 @@ struct FfmpegPipeProcess {
     src_h: u32,
     out_w: u32,
     out_h: u32,
-    child: Child,
-    stdin: Option<ChildStdin>,
-    au_rx: Receiver<(Vec<u8>, bool)>,
-    stderr_ring: Arc<Mutex<VecDeque<String>>>,
-    reader_thread: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<()>>,
+    log: Arc<EncoderLog>,
+    // Dropped in this order: `ffmpeg` may be a wrapper, such as the shims of Chocolatey. Then ending
+    // it does not end the real one, but closing its input does.
+    pipe: FramePipe<ChildStdin>,
+    _process: RunningProcess,
 }
 
-impl Drop for FfmpegPipeProcess {
+struct RunningProcess {
+    child: Child,
+    /// They end when the process closes its output.
+    readers: Vec<JoinHandle<()>>,
+}
+
+impl Drop for RunningProcess {
     fn drop(&mut self) {
-        drop(self.stdin.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(h) = self.reader_thread.take() {
-            let _ = h.join();
-        }
-        if let Some(h) = self.stderr_thread.take() {
-            let _ = h.join();
+        // Completes the log, but must not block forever.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && !self.readers.iter().all(JoinHandle::is_finished) {
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 }
 
-impl FfmpegHwEncoder {
-    pub fn new(
-        encoder_name: impl Into<String>,
-        bitrate_kbps: u32,
-        max_fps: u32,
-        max_edge: u32,
-    ) -> Self {
+impl FfmpegPipeProcess {
+    fn start(
+        mut cmd: Command,
+        (src_w, src_h): (u32, u32),
+        (out_w, out_h): (u32, u32),
+        patience: Duration,
+    ) -> Result<Self, CaptureError> {
+        let error = |e: std::io::Error| CaptureError::Encoder(format!("ffmpeg start failed: {e}"));
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(error)?;
+        let (stdin, stdout, stderr) =
+            match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
+                (Some(stdin), Some(stdout), Some(stderr)) => (stdin, stdout, stderr),
+                _ => return Err(CaptureError::Encoder("ffmpeg has no pipes".into())),
+            };
+
+        let log = Arc::new(EncoderLog::default());
+        let log_writer = Arc::clone(&log);
+        let read_log = move || {
+            let mut reader = std::io::BufReader::new(stderr);
+            let mut line = String::new();
+            while std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    log_writer.add(trimmed);
+                }
+                line.clear();
+            }
+        };
+        let (au_tx, au_rx) = mpsc::channel();
+        let read_output = move || annex_b_pipe_reader_loop(stdout, au_tx);
+
+        let mut process = RunningProcess {
+            child,
+            readers: Vec::new(),
+        };
+        let thread = |name: &str| std::thread::Builder::new().name(name.into());
+        let reader = thread("link-ffmpeg-stderr")
+            .spawn(read_log)
+            .map_err(error)?;
+        process.readers.push(reader);
+        let reader = thread("link-ffmpeg-stdout")
+            .spawn(read_output)
+            .map_err(error)?;
+        process.readers.push(reader);
+        Ok(Self {
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            log,
+            pipe: FramePipe::new(stdin, au_rx, patience),
+            _process: process,
+        })
+    }
+}
+
+/// What ffmpeg wrote to stderr.
+#[derive(Default)]
+struct EncoderLog {
+    last_lines: Mutex<VecDeque<String>>,
+    /// Builds with the old Media SDK fall back to Intel's software encoder.
+    runs_in_software: AtomicBool,
+}
+
+impl EncoderLog {
+    fn add(&self, line: &str) {
+        if line.contains("using software implementation") {
+            self.runs_in_software.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut lines) = self.last_lines.lock() {
+            if lines.len() >= 32 {
+                lines.pop_front();
+            }
+            lines.push_back(line.to_string());
+        }
+    }
+
+    fn summary(&self) -> String {
+        self.last_lines
+            .lock()
+            .map(|l| l.iter().cloned().collect::<Vec<_>>().join(" | "))
+            .unwrap_or_default()
+    }
+}
+
+/// How long to wait for a picture before the encoder gets the same frame once more. Starting the
+/// graphics driver takes about 300 ms.
+const ENCODER_PATIENCE: Duration = Duration::from_millis(450);
+const PROBE_PATIENCE: Duration = Duration::from_millis(100);
+
+/// Frames on their way through an encoder, and the access units that come out of it.
+struct FramePipe<W> {
+    input: W,
+    access_units: Receiver<(Vec<u8>, bool)>,
+    patience: Duration,
+    /// Frames written minus access units received.
+    in_flight: u32,
+    /// The latest frame has not been written, because an older one was ready.
+    frame_waiting: bool,
+}
+
+impl<W: Write> FramePipe<W> {
+    fn new(input: W, access_units: Receiver<(Vec<u8>, bool)>, patience: Duration) -> Self {
         Self {
-            encoder_name: encoder_name.into(),
+            input,
+            access_units,
+            patience,
+            in_flight: 0,
+            frame_waiting: false,
+        }
+    }
+
+    /// Writes `frame` as often as given and returns the next access unit. If none comes, the encoder
+    /// holds frames back and gets the frame again.
+    fn encode(
+        &mut self,
+        frame: &RawFrame,
+        copies: u32,
+        limit: Duration,
+    ) -> Result<Vec<u8>, String> {
+        // An access unit that is ready before the frame is written is left over from a frame that was
+        // repeated only because the encoder was slow. Not adding another frame makes up for that.
+        if let Some(au) = self.finished(Duration::ZERO) {
+            self.frame_waiting = true;
+            return Ok(au);
+        }
+        self.frame_waiting = false;
+        let deadline = Instant::now() + limit;
+        let mut copies = copies.max(1);
+        loop {
+            for _ in 0..copies {
+                write_raw_frame_to_writer(&mut self.input, frame)
+                    .map_err(|e| format!("does not take frames: {e}"))?;
+                self.in_flight += 1;
+            }
+            copies = 1;
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.access_units.recv_timeout(self.patience.min(left)) {
+                Ok((au, _)) => {
+                    self.in_flight = self.in_flight.saturating_sub(1);
+                    return Ok(au);
+                }
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(RecvTimeoutError::Timeout) => return Err("returned nothing in time".into()),
+                Err(RecvTimeoutError::Disconnected) => return Err("has ended".into()),
+            }
+        }
+    }
+
+    /// The next access unit, if it comes without writing another frame.
+    fn finished(&mut self, wait: Duration) -> Option<Vec<u8>> {
+        let (au, _) = self.access_units.recv_timeout(wait).ok()?;
+        self.in_flight = self.in_flight.saturating_sub(1);
+        Some(au)
+    }
+
+    fn frames_behind(&self) -> u32 {
+        self.in_flight + u32::from(self.frame_waiting)
+    }
+}
+
+impl FfmpegHwEncoder {
+    fn new(encoder: HwEncoder, bitrate_kbps: u32, max_fps: u32, max_edge: u32) -> Self {
+        Self {
+            encoder,
+            probing: false,
             bitrate_kbps: bitrate_kbps.clamp(250, 25_000),
             max_fps: max_fps.clamp(5, 60),
             max_edge: max_edge.clamp(64, 3840),
@@ -343,7 +653,6 @@ impl FfmpegHwEncoder {
             cached_pps: None,
             force_next_idr: true,
             frames_since_idr: 0,
-            last_idr_at: Instant::now(),
         }
     }
 
@@ -354,7 +663,8 @@ impl FfmpegHwEncoder {
 
         let (out_w, out_h) = scaled_even_dimensions(src_w, src_h, self.max_edge);
         let args = build_ffmpeg_hw_args(
-            &self.encoder_name,
+            &self.encoder,
+            if self.probing { "verbose" } else { "error" },
             src_w,
             src_h,
             out_w,
@@ -367,86 +677,38 @@ impl FfmpegHwEncoder {
         let mut cmd = Command::new("ffmpeg");
         configure_bg_command(&mut cmd);
         cmd.args(args);
-
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| CaptureError::Encoder(format!("ffmpeg spawn failed: {e}")))?;
-
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| CaptureError::Encoder("ffmpeg missing stdin pipe".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| CaptureError::Encoder("ffmpeg missing stdout pipe".into()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| CaptureError::Encoder("ffmpeg missing stderr pipe".into()))?;
-
-        let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
-        let stderr_ring_clone = Arc::clone(&stderr_ring);
-        let stderr_thread = std::thread::Builder::new()
-            .name("link-ffmpeg-stderr".into())
-            .spawn(move || {
-                let mut reader = std::io::BufReader::new(stderr);
-                let mut line = String::new();
-                while std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) > 0 {
-                    let trimmed = line.trim().to_string();
-                    if !trimmed.is_empty() {
-                        if let Ok(mut ring) = stderr_ring_clone.lock() {
-                            if ring.len() >= 32 {
-                                ring.pop_front();
-                            }
-                            ring.push_back(trimmed);
-                        }
-                    }
-                    line.clear();
-                }
-            })
-            .ok();
-
-        let (au_tx, au_rx) = mpsc::channel();
-        let reader_thread = std::thread::Builder::new()
-            .name("link-ffmpeg-stdout".into())
-            .spawn(move || {
-                annex_b_pipe_reader_loop(stdout, au_tx);
-            })
-            .map_err(|e| CaptureError::Encoder(format!("ffmpeg stdout thread failed: {e}")))?;
-
-        self.process = Some(FfmpegPipeProcess {
-            src_w,
-            src_h,
-            out_w,
-            out_h,
-            child,
-            stdin: Some(stdin),
-            au_rx,
-            stderr_ring,
-            reader_thread: Some(reader_thread),
-            stderr_thread,
-        });
+        let patience = if self.probing {
+            PROBE_PATIENCE
+        } else {
+            ENCODER_PATIENCE
+        };
+        self.process = Some(FfmpegPipeProcess::start(
+            cmd,
+            (src_w, src_h),
+            (out_w, out_h),
+            patience,
+        )?);
         self.frames_since_idr = 0;
-        self.last_idr_at = Instant::now();
         self.force_next_idr = false;
         Ok(())
     }
 
-    fn stderr_summary(ring: &Arc<Mutex<VecDeque<String>>>) -> String {
-        ring.lock()
-            .map(|r| r.iter().cloned().collect::<Vec<_>>().join(" | "))
-            .unwrap_or_default()
+    /// Every GOP starts with a keyframe, so a forced one normally just takes a few frames. Only an
+    /// encoder that ignores the GOP length has to be restarted.
+    fn keyframe_overdue(&self) -> bool {
+        self.force_next_idr && self.frames_since_idr >= 2 * gop_length(self.max_fps)
     }
+}
+
+/// Short low-latency GOP (~0.5s) provides organic IDR recovery without killing ffmpeg.
+fn gop_length(max_fps: u32) -> u32 {
+    (max_fps / 2).clamp(15, 30)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_ffmpeg_hw_args(
-    encoder_name: &str,
+    encoder: &HwEncoder,
+    log_level: &str,
     src_w: u32,
     src_h: u32,
     out_w: u32,
@@ -455,16 +717,20 @@ fn build_ffmpeg_hw_args(
     max_fps: u32,
     include_aud_bsf: bool,
 ) -> Vec<String> {
-    // Short low-latency GOP (~0.5s) provides organic IDR recovery without killing ffmpeg.
-    let gop = (max_fps / 2).clamp(15, 30);
+    let encoder_name = encoder.name.as_str();
     let buf_kbps = (bitrate_kbps * 2).max(1000);
     let kbps_str = format!("{bitrate_kbps}k");
     let buf_str = format!("{buf_kbps}k");
 
-    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-loglevel".into(),
+        log_level.into(),
+    ];
 
     if encoder_name == "h264_vaapi" {
-        args.extend(["-vaapi_device".into(), "/dev/dri/renderD128".into()]);
+        args.extend(["-vaapi_device".into(), encoder.device.clone()]);
     }
 
     args.extend([
@@ -484,25 +750,23 @@ fn build_ffmpeg_hw_args(
         "pipe:0".into(),
     ]);
 
-    if encoder_name == "h264_vaapi" {
-        args.extend([
-            "-vf".into(),
-            format!("scale={out_w}:{out_h}:flags=fast_bilinear,format=nv12,hwupload"),
-        ]);
-    } else if (src_w, src_h) != (out_w, out_h) {
-        args.extend([
-            "-vf".into(),
-            format!("scale={out_w}:{out_h}:flags=fast_bilinear"),
-        ]);
-    }
-
+    let upload = if encoder_name == "h264_vaapi" {
+        ",hwupload"
+    } else {
+        ""
+    };
     args.extend([
+        "-vf".into(),
+        // By default, ffmpeg would convert with BT.601.
+        format!(
+            "scale={out_w}:{out_h}:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,format=nv12{upload}"
+        ),
         "-c:v".into(),
         encoder_name.into(),
         "-bf".into(),
         "0".into(),
         "-g".into(),
-        gop.to_string(),
+        gop_length(max_fps).to_string(),
     ]);
 
     match encoder_name {
@@ -516,6 +780,9 @@ fn build_ffmpeg_hw_args(
                 "ull".into(),
                 "-zerolatency".into(),
                 "1".into(),
+                // By default NVENC holds back as many frames as it has buffers.
+                "-delay".into(),
+                "0".into(),
                 "-rc".into(),
                 "cbr".into(),
                 "-b:v".into(),
@@ -524,8 +791,6 @@ fn build_ffmpeg_hw_args(
                 kbps_str,
                 "-bufsize".into(),
                 buf_str,
-                "-pix_fmt".into(),
-                "yuv420p".into(),
             ]);
         }
         "h264_amf" => {
@@ -542,8 +807,6 @@ fn build_ffmpeg_hw_args(
                 kbps_str.clone(),
                 "-maxrate".into(),
                 kbps_str,
-                "-pix_fmt".into(),
-                "yuv420p".into(),
             ]);
         }
         "h264_qsv" => {
@@ -558,26 +821,26 @@ fn build_ffmpeg_hw_args(
                 kbps_str.clone(),
                 "-maxrate".into(),
                 kbps_str,
-                "-pix_fmt".into(),
-                "nv12".into(),
             ]);
         }
         "h264_mf" => {
             args.extend([
+                // Without this, Media Foundation uses Microsoft's software encoder.
+                "-hw_encoding".into(),
+                "1".into(),
                 "-rate_control".into(),
                 "cbr".into(),
                 "-scenario".into(),
                 "live_streaming".into(),
                 "-b:v".into(),
                 kbps_str,
-                "-pix_fmt".into(),
-                "nv12".into(),
             ]);
         }
         "h264_vaapi" => {
             args.extend([
+                // ffmpeg rejects "baseline" here.
                 "-profile:v".into(),
-                "baseline".into(),
+                "constrained_baseline".into(),
                 "-b:v".into(),
                 kbps_str,
             ]);
@@ -600,11 +863,11 @@ fn build_ffmpeg_hw_args(
                 "baseline".into(),
                 "-b:v".into(),
                 kbps_str,
-                "-pix_fmt".into(),
-                "yuv420p".into(),
             ]);
         }
     }
+
+    args.extend(encoder.options.iter().cloned());
 
     if include_aud_bsf {
         args.extend(["-bsf:v".into(), "h264_metadata=aud=insert".into()]);
@@ -671,107 +934,58 @@ impl VideoEncoder for FfmpegHwEncoder {
             return Err(CaptureError::Encoder("frame too small".into()));
         }
         let (target_w, target_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
-        let need_spawn = match &self.process {
+        let fresh = match &self.process {
             None => true,
             Some(p) => {
                 p.src_w != frame.width
                     || p.src_h != frame.height
                     || p.out_w != target_w
                     || p.out_h != target_h
-                    || (self.force_next_idr
-                        && self.frames_since_idr > 0
-                        && self.last_idr_at.elapsed() >= Duration::from_millis(2500))
+                    || self.keyframe_overdue()
             }
         };
-
-        if need_spawn {
+        if fresh {
             self.spawn_process(frame.width, frame.height)?;
         }
 
-        let frames_since_idr = self.frames_since_idr;
-
-        let proc_ref = self.process.as_mut().expect("ffmpeg process spawned");
-        let Some(stdin) = proc_ref.stdin.as_mut() else {
-            return Err(CaptureError::Encoder("ffmpeg stdin closed".into()));
-        };
-
-        let recv_res = if need_spawn {
-            // Stepped startup prime: wait 450ms after frame 1 so cold D3D11/AMF/QSV init (~300ms)
-            // completes cleanly without racing FFmpeg's async filter/encoder queues, then write up
-            // to 2 prime frames if the hardware pipeline buffers initial frames before flushing AU #1.
-            let prime_waits_ms = [450u64, 450u64, 1500u64];
-            let mut last_res = Err(RecvTimeoutError::Timeout);
-            for (idx, wait_ms) in prime_waits_ms.iter().enumerate() {
-                if let Err(e) = write_raw_frame_to_writer(stdin, frame) {
-                    let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
-                    self.process = None;
-                    return Err(CaptureError::Encoder(format!(
-                        "ffmpeg stdin write failed on prime {} ({}): {e} [{err_msg}]",
-                        idx + 1,
-                        self.encoder_name
-                    )));
-                }
-                match proc_ref.au_rx.recv_timeout(Duration::from_millis(*wait_ms)) {
-                    Err(RecvTimeoutError::Timeout) if idx + 1 < prime_waits_ms.len() => continue,
-                    other => {
-                        last_res = other;
-                        break;
-                    }
-                }
-            }
-            last_res
+        let pipe = &mut self.process.as_mut().expect("ffmpeg process spawned").pipe;
+        let result = if fresh {
+            pipe.encode(frame, self.encoder.lag + 1, Duration::from_millis(2400))
         } else {
-            if let Err(e) = write_raw_frame_to_writer(stdin, frame) {
-                let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
-                self.process = None;
+            pipe.encode(frame, 1, Duration::from_millis(1200))
+        };
+        let au_bytes = match result {
+            Ok(au) => au,
+            Err(e) => {
+                // Ending the process first completes its log.
+                let log = self.process.take().map(|p| Arc::clone(&p.log));
                 return Err(CaptureError::Encoder(format!(
-                    "ffmpeg stdin write failed ({}): {e} [{err_msg}]",
-                    self.encoder_name
+                    "ffmpeg {} {e} [{}]",
+                    self.encoder.name,
+                    log.map(|l| l.summary()).unwrap_or_default()
                 )));
             }
-            let timeout = if frames_since_idr == 0 {
-                Duration::from_millis(2000)
-            } else {
-                Duration::from_millis(1200)
-            };
-            proc_ref.au_rx.recv_timeout(timeout)
         };
-
-        match recv_res {
-            Ok((au_bytes, _has_idr)) => {
-                let (normalized, is_idr) = ensure_sps_pps_before_idr(
-                    &au_bytes,
-                    &mut self.cached_sps,
-                    &mut self.cached_pps,
-                );
-                if is_idr {
-                    self.frames_since_idr = 0;
-                    self.last_idr_at = Instant::now();
-                } else {
-                    self.frames_since_idr += 1;
-                }
-                Ok(EncodedH264Frame {
-                    data: normalized,
-                    width: target_w,
-                    height: target_h,
-                    is_keyframe: is_idr,
-                    hw_encoded: true,
-                    backend: self.encoder_name.clone(),
-                })
-            }
-            Err(e) => {
-                let err_msg = self
-                    .process
-                    .as_ref()
-                    .map(|p| Self::stderr_summary(&p.stderr_ring))
-                    .unwrap_or_default();
-                self.process = None;
-                Err(CaptureError::Encoder(format!(
-                    "ffmpeg stdout timeout/closed ({}): {e} [{err_msg}]",
-                    self.encoder_name
-                )))
-            }
+        if !fresh && !pipe.frame_waiting {
+            self.encoder.lag = pipe.in_flight;
         }
+
+        let (normalized, is_idr) =
+            ensure_sps_pps_before_idr(&au_bytes, &mut self.cached_sps, &mut self.cached_pps);
+        if is_idr {
+            self.frames_since_idr = 0;
+            self.force_next_idr = false;
+        } else {
+            self.frames_since_idr = self.frames_since_idr.saturating_add(1);
+        }
+        Ok(EncodedH264Frame {
+            data: normalized,
+            width: target_w,
+            height: target_h,
+            is_keyframe: is_idr,
+            hw_encoded: true,
+            backend: self.encoder.name.clone(),
+        })
     }
 
     fn reconfigure(
@@ -798,11 +1012,15 @@ impl VideoEncoder for FfmpegHwEncoder {
     }
 
     fn backend_name(&self) -> &str {
-        &self.encoder_name
+        &self.encoder.name
     }
 
     fn is_hardware(&self) -> bool {
         true
+    }
+
+    fn frames_behind(&self) -> u32 {
+        self.process.as_ref().map_or(0, |p| p.pipe.frames_behind())
     }
 }
 
@@ -844,7 +1062,7 @@ impl HwRecoveryState {
 /// Automatically uses a verified hardware H.264 encoder when available, with instant transparent
 /// fallback to `OpenH264Encoder` on runtime errors AND exponential-backoff HW self-healing.
 pub struct AdaptiveH264Encoder {
-    hw_encoder_name: Option<String>,
+    hw_encoder: Option<HwEncoder>,
     hw: Option<FfmpegHwEncoder>,
     hw_recovery: HwRecoveryState,
     sw: OpenH264Encoder,
@@ -856,12 +1074,12 @@ pub struct AdaptiveH264Encoder {
 impl AdaptiveH264Encoder {
     pub fn new(bitrate_kbps: u32, max_fps: u32, max_edge: u32) -> Result<Self, CaptureError> {
         let sw = OpenH264Encoder::new(bitrate_kbps, max_fps, max_edge)?;
-        let hw_encoder_name = probe_working_hw_encoder();
-        let hw = hw_encoder_name
-            .as_ref()
-            .map(|name| FfmpegHwEncoder::new(name.clone(), bitrate_kbps, max_fps, max_edge));
+        let hw_encoder = working_hw_encoder().cloned();
+        let hw = hw_encoder
+            .clone()
+            .map(|e| FfmpegHwEncoder::new(e, bitrate_kbps, max_fps, max_edge));
         Ok(Self {
-            hw_encoder_name,
+            hw_encoder,
             hw,
             hw_recovery: HwRecoveryState::new(),
             sw,
@@ -878,7 +1096,7 @@ impl AdaptiveH264Encoder {
     ) -> Result<Self, CaptureError> {
         let sw = OpenH264Encoder::new(bitrate_kbps, max_fps, max_edge)?;
         Ok(Self {
-            hw_encoder_name: None,
+            hw_encoder: None,
             hw: None,
             hw_recovery: HwRecoveryState::new(),
             sw,
@@ -889,19 +1107,24 @@ impl AdaptiveH264Encoder {
     }
 }
 
-impl VideoEncoder for AdaptiveH264Encoder {
-    fn encode_h264(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError> {
+impl AdaptiveH264Encoder {
+    fn encode_h264_inner(
+        &mut self,
+        frame: &RawFrame,
+        dirty_rects: &[DirtyRect],
+    ) -> Result<EncodedH264Frame, CaptureError> {
         // Attempt HW self-healing after cooldown backoff expires.
         if self.hw.is_none() {
-            if let Some(name) = &self.hw_encoder_name {
+            if let Some(encoder) = &self.hw_encoder {
                 if self.hw_recovery.should_retry(Instant::now()) {
+                    let name = &encoder.name;
                     let mut candidate = FfmpegHwEncoder::new(
-                        name.clone(),
+                        encoder.clone(),
                         self.bitrate_kbps,
                         self.max_fps,
                         self.max_edge,
                     );
-                    match candidate.encode_h264(frame) {
+                    match candidate.encode_h264_with_damage(frame, dirty_rects) {
                         Ok(pkt) => {
                             tracing::info!(encoder = %name, "Hardware H.264 encoder recovered");
                             self.hw_recovery.on_success();
@@ -922,7 +1145,7 @@ impl VideoEncoder for AdaptiveH264Encoder {
         }
 
         if let Some(hw) = &mut self.hw {
-            match hw.encode_h264(frame) {
+            match hw.encode_h264_with_damage(frame, dirty_rects) {
                 Ok(pkt) => {
                     self.hw_recovery.on_success();
                     return Ok(pkt);
@@ -931,12 +1154,12 @@ impl VideoEncoder for AdaptiveH264Encoder {
                     let name = hw.backend_name().to_string();
                     // Try 1 immediate clean respawn before falling back to software.
                     let mut respawned = FfmpegHwEncoder::new(
-                        name.clone(),
+                        hw.encoder.clone(),
                         self.bitrate_kbps,
                         self.max_fps,
                         self.max_edge,
                     );
-                    match respawned.encode_h264(frame) {
+                    match respawned.encode_h264_with_damage(frame, dirty_rects) {
                         Ok(pkt) => {
                             tracing::info!(
                                 encoder = %name,
@@ -960,7 +1183,21 @@ impl VideoEncoder for AdaptiveH264Encoder {
                 }
             }
         }
-        self.sw.encode_packet(frame)
+        self.sw.encode_packet_with_damage(frame, dirty_rects)
+    }
+}
+
+impl VideoEncoder for AdaptiveH264Encoder {
+    fn encode_h264(&mut self, frame: &RawFrame) -> Result<EncodedH264Frame, CaptureError> {
+        self.encode_h264_inner(frame, &[])
+    }
+
+    fn encode_h264_with_damage(
+        &mut self,
+        frame: &RawFrame,
+        dirty_rects: &[DirtyRect],
+    ) -> Result<EncodedH264Frame, CaptureError> {
+        self.encode_h264_inner(frame, dirty_rects)
     }
 
     fn reconfigure(
@@ -994,6 +1231,10 @@ impl VideoEncoder for AdaptiveH264Encoder {
 
     fn is_hardware(&self) -> bool {
         self.hw.is_some()
+    }
+
+    fn frames_behind(&self) -> u32 {
+        self.hw.as_ref().map_or(0, |h| h.frames_behind())
     }
 }
 
@@ -1173,7 +1414,14 @@ fn parse_annex_b_stream_from_chunks(
                     &mut in_nalu,
                 ),
                 Err(_) if current_has_vcl => {
-                    match chunk_rx.recv_timeout(Duration::from_millis(2)) {
+                    // ffmpeg writes in blocks of 32 KiB, and pipes pass on whole pages. After a whole
+                    // number of pages the rest is still to come, which takes longer on a busy computer.
+                    let quiet_ms = if (current_au.len() + pending.len()).is_multiple_of(4096) {
+                        100
+                    } else {
+                        2
+                    };
+                    match chunk_rx.recv_timeout(Duration::from_millis(quiet_ms)) {
                         Ok(c) => process_chunk(
                             c,
                             &mut pending,
@@ -1255,536 +1503,68 @@ pub fn extract_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
 
 /// Caches SPS (`nal_type=7`) and PPS (`nal_type=8`) and guarantees every IDR (`nal_type=5`)
 /// Access Unit begins with `SPS + PPS + IDR` (preserving any AUD if present, or placing SPS/PPS
-/// immediately before the IDR). Returns `(normalized_bytes, contains_idr)`.
+/// immediately before the IDR). The SPS says how the colors were converted.
+/// Returns `(normalized_bytes, contains_idr)`.
 pub fn ensure_sps_pps_before_idr(
     au: &[u8],
     cached_sps: &mut Option<Vec<u8>>,
     cached_pps: &mut Option<Vec<u8>>,
 ) -> (Vec<u8>, bool) {
-    let nalus = extract_annex_b_nalus(au);
-    if nalus.is_empty() {
-        return (au.to_vec(), false);
-    }
-
-    let mut has_sps = false;
-    let mut has_pps = false;
-    let mut has_idr = false;
-
-    for nalu in &nalus {
-        let sc_len = if nalu.starts_with(&[0, 0, 0, 1]) {
+    let nal_type = |nalu: &[u8]| {
+        let start_code = if nalu.starts_with(&[0, 0, 0, 1]) {
             4
         } else {
             3
         };
-        if nalu.len() <= sc_len {
-            continue;
-        }
-        match nalu[sc_len] & 0x1F {
+        nalu.get(start_code).map_or(0, |header| header & 0x1F)
+    };
+    let mut nalus: Vec<Cow<[u8]>> = extract_annex_b_nalus(au)
+        .into_iter()
+        .map(Cow::Borrowed)
+        .collect();
+    if nalus.is_empty() {
+        return (au.to_vec(), false);
+    }
+
+    let (mut has_sps, mut has_pps, mut has_idr) = (false, false, false);
+    for nalu in &mut nalus {
+        match nal_type(nalu) {
             7 => {
                 has_sps = true;
+                if let Some(described) = describe_colors(nalu) {
+                    *nalu = Cow::Owned(described);
+                }
                 *cached_sps = Some(nalu.to_vec());
             }
             8 => {
                 has_pps = true;
                 *cached_pps = Some(nalu.to_vec());
             }
-            5 => {
-                has_idr = true;
-            }
+            5 => has_idr = true,
             _ => {}
         }
     }
 
-    if !has_idr || (has_sps && has_pps) {
-        return (au.to_vec(), has_idr);
-    }
-
     let mut out = Vec::with_capacity(au.len() + 64);
-    let first_is_aud = nalus.first().is_some_and(|first| {
-        let sc = if first.starts_with(&[0, 0, 0, 1]) {
-            4
-        } else {
-            3
-        };
-        first.len() > sc && (first[sc] & 0x1F) == 9
-    });
-
-    if first_is_aud {
-        out.extend_from_slice(nalus[0]);
+    let (aud, rest) = nalus.split_at(usize::from(nal_type(&nalus[0]) == 9));
+    out.extend(aud.iter().flat_map(|nalu| nalu.iter()));
+    if has_idr && !has_sps {
+        out.extend(cached_sps.iter().flatten());
     }
-    if !has_sps {
-        if let Some(sps) = cached_sps.as_deref() {
-            out.extend_from_slice(sps);
-        }
+    if has_idr && !has_pps {
+        out.extend(cached_pps.iter().flatten());
     }
-    if !has_pps {
-        if let Some(pps) = cached_pps.as_deref() {
-            out.extend_from_slice(pps);
-        }
+    for nalu in rest {
+        out.extend_from_slice(nalu);
     }
-    if first_is_aud {
-        for nalu in &nalus[1..] {
-            out.extend_from_slice(nalu);
-        }
-    } else {
-        out.extend_from_slice(au);
-    }
-    (out, true)
+    (out, has_idr)
 }
 
-/// Wire packet magic for `0x04` Dirty-Tile Delta Frame.
-pub const TILE_DELTA_MAGIC: u8 = 0x04;
-pub const TILE_FLAG_FULL_FRAME_RESET: u8 = 0x01;
-pub const TILE_CODEC_RAW_RGBA: u8 = 0;
-pub const TILE_CODEC_PNG: u8 = 1;
-pub const TILE_CODEC_JPEG: u8 = 2;
-pub const TILE_SIZE: u32 = 64;
-
-/// Result of encoding a frame with `TileDeltaEncoder`.
-#[derive(Debug, Clone)]
-pub struct EncodedTileFrame {
-    pub packet: Vec<u8>,
-    pub seq: u32,
-    pub base_seq: u32,
-    pub width: u32,
-    pub height: u32,
-    pub tile_count: u16,
-    pub full_frame_reset: bool,
-}
-
-/// Dirty-tile delta encoder producing `0x04` binary packets (`64x64` tiles, lossless PNG for UI
-/// edits, JPEG for full-screen motion, zero bytes on unchanged frames).
-pub struct TileDeltaEncoder {
-    max_edge: u32,
-    jpeg_quality: u8,
-    seq: u32,
-    prev_w: u32,
-    prev_h: u32,
-    prev_rgba: Vec<u8>,
-    curr_rgba: Vec<u8>,
-    tile_rgba_scratch: Vec<u8>,
-    tile_payload_scratch: Vec<u8>,
-    force_reset: bool,
-}
-
-impl TileDeltaEncoder {
-    pub fn new(jpeg_quality: u8, max_edge: u32) -> Self {
-        Self {
-            max_edge: max_edge.clamp(240, 3840),
-            jpeg_quality: jpeg_quality.clamp(25, 95),
-            seq: 0,
-            prev_w: 0,
-            prev_h: 0,
-            prev_rgba: Vec::new(),
-            curr_rgba: Vec::new(),
-            tile_rgba_scratch: Vec::with_capacity((TILE_SIZE * TILE_SIZE * 4) as usize),
-            tile_payload_scratch: Vec::with_capacity(32_768),
-            force_reset: true,
-        }
-    }
-
-    pub fn reconfigure(&mut self, jpeg_quality: u8, max_edge: u32) {
-        self.jpeg_quality = jpeg_quality.clamp(25, 95);
-        self.max_edge = max_edge.clamp(240, 3840);
-    }
-
-    pub fn force_keyframe(&mut self) {
-        self.force_reset = true;
-    }
-
-    /// Encodes `frame` into a `0x04` wire packet. Returns `Ok(None)` if the frame is pixel-identical
-    /// to the previous encoded frame and no full reset was requested.
-    pub fn encode(&mut self, frame: &RawFrame) -> Result<Option<EncodedTileFrame>, CaptureError> {
-        if frame.width == 0 || frame.height == 0 {
-            return Err(CaptureError::Encoder("empty frame".into()));
-        }
-
-        let (fb_w, fb_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
-        convert_frame_to_rgba(frame, fb_w, fb_h, &mut self.curr_rgba);
-
-        let dim_changed = fb_w != self.prev_w
-            || fb_h != self.prev_h
-            || self.prev_rgba.len() != self.curr_rgba.len();
-        let is_reset = self.force_reset || dim_changed || self.seq == 0;
-
-        if !is_reset {
-            let cols = fb_w.div_ceil(TILE_SIZE);
-            let rows = fb_h.div_ceil(TILE_SIZE);
-            let total_tiles = (cols * rows) as usize;
-            let mut dirty_tiles: Vec<(u32, u32, u32, u32)> = Vec::new();
-
-            for ty in 0..rows {
-                let y0 = ty * TILE_SIZE;
-                let th = TILE_SIZE.min(fb_h - y0);
-                for tx in 0..cols {
-                    let x0 = tx * TILE_SIZE;
-                    let tw = TILE_SIZE.min(fb_w - x0);
-                    if tile_differs_u64(
-                        &self.prev_rgba,
-                        &self.curr_rgba,
-                        fb_w as usize,
-                        x0 as usize,
-                        y0 as usize,
-                        tw as usize,
-                        th as usize,
-                    ) {
-                        dirty_tiles.push((x0, y0, tw, th));
-                    }
-                }
-            }
-
-            if dirty_tiles.is_empty() {
-                return Ok(None);
-            }
-
-            // If >65% of tiles changed, emit a single full-frame reset tile for fast motion.
-            if dirty_tiles.len() * 100 > total_tiles * 65 {
-                let base_seq = self.seq;
-                self.seq = self.seq.wrapping_add(1).max(1);
-                let packet = self.encode_full_frame_packet(
-                    fb_w,
-                    fb_h,
-                    frame.timestamp_ms,
-                    base_seq,
-                    TILE_CODEC_JPEG,
-                )?;
-                std::mem::swap(&mut self.prev_rgba, &mut self.curr_rgba);
-                self.prev_w = fb_w;
-                self.prev_h = fb_h;
-                return Ok(Some(EncodedTileFrame {
-                    packet,
-                    seq: self.seq,
-                    base_seq,
-                    width: fb_w,
-                    height: fb_h,
-                    tile_count: 1,
-                    full_frame_reset: true,
-                }));
-            }
-
-            let base_seq = self.seq;
-            self.seq = self.seq.wrapping_add(1).max(1);
-            let tile_count = dirty_tiles.len().min(u16::MAX as usize) as u16;
-            let mut packet = Vec::with_capacity(24 + dirty_tiles.len() * 1024);
-            write_tile_header(
-                &mut packet,
-                0,
-                self.seq,
-                base_seq,
-                fb_w as u16,
-                fb_h as u16,
-                frame.timestamp_ms,
-                tile_count,
-            );
-
-            for &(x0, y0, tw, th) in dirty_tiles.iter().take(tile_count as usize) {
-                extract_rgba_tile(
-                    &self.curr_rgba,
-                    fb_w as usize,
-                    x0 as usize,
-                    y0 as usize,
-                    tw as usize,
-                    th as usize,
-                    &mut self.tile_rgba_scratch,
-                );
-                self.tile_payload_scratch.clear();
-                PngEncoder::new_with_quality(
-                    &mut self.tile_payload_scratch,
-                    CompressionType::Fast,
-                    FilterType::Sub,
-                )
-                .write_image(&self.tile_rgba_scratch, tw, th, ColorType::Rgba8.into())
-                .map_err(|e| CaptureError::Encoder(e.to_string()))?;
-
-                let (codec, payload): (u8, &[u8]) =
-                    if self.tile_rgba_scratch.len() <= self.tile_payload_scratch.len() {
-                        (TILE_CODEC_RAW_RGBA, &self.tile_rgba_scratch)
-                    } else {
-                        (TILE_CODEC_PNG, &self.tile_payload_scratch)
-                    };
-
-                write_tile_record(
-                    &mut packet,
-                    x0 as u16,
-                    y0 as u16,
-                    tw as u16,
-                    th as u16,
-                    codec,
-                    payload,
-                );
-            }
-
-            std::mem::swap(&mut self.prev_rgba, &mut self.curr_rgba);
-            self.prev_w = fb_w;
-            self.prev_h = fb_h;
-            return Ok(Some(EncodedTileFrame {
-                packet,
-                seq: self.seq,
-                base_seq,
-                width: fb_w,
-                height: fb_h,
-                tile_count,
-                full_frame_reset: false,
-            }));
-        }
-
-        // Full-frame lossless PNG reset on initial frame, resolution change, or keyframe request.
-        let base_seq = self.seq;
-        self.seq = self.seq.wrapping_add(1).max(1);
-        self.force_reset = false;
-        let packet = self.encode_full_frame_packet(
-            fb_w,
-            fb_h,
-            frame.timestamp_ms,
-            base_seq,
-            TILE_CODEC_PNG,
-        )?;
-        std::mem::swap(&mut self.prev_rgba, &mut self.curr_rgba);
-        self.prev_w = fb_w;
-        self.prev_h = fb_h;
-
-        Ok(Some(EncodedTileFrame {
-            packet,
-            seq: self.seq,
-            base_seq,
-            width: fb_w,
-            height: fb_h,
-            tile_count: 1,
-            full_frame_reset: true,
-        }))
-    }
-
-    fn encode_full_frame_packet(
-        &mut self,
-        fb_w: u32,
-        fb_h: u32,
-        timestamp_ms: u64,
-        base_seq: u32,
-        preferred_codec: u8,
-    ) -> Result<Vec<u8>, CaptureError> {
-        self.tile_payload_scratch.clear();
-        let mut use_jpeg = preferred_codec == TILE_CODEC_JPEG;
-        if !use_jpeg {
-            PngEncoder::new_with_quality(
-                &mut self.tile_payload_scratch,
-                CompressionType::Fast,
-                FilterType::Sub,
-            )
-            .write_image(&self.curr_rgba, fb_w, fb_h, ColorType::Rgba8.into())
-            .map_err(|e| CaptureError::Encoder(e.to_string()))?;
-            // Real photographic/video desktops can produce 2-4 MB lossless PNGs that choke
-            // Tailscale/Wi-Fi links; fall back to crisp JPEG when full-frame PNG exceeds 1.2 MB.
-            if self.tile_payload_scratch.len() > 1_200_000 {
-                self.tile_payload_scratch.clear();
-                use_jpeg = true;
-            }
-        }
-        let codec = if use_jpeg {
-            let mut rgb = Vec::with_capacity((fb_w * fb_h * 3) as usize);
-            for px in self.curr_rgba.as_chunks::<4>().0 {
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            }
-            let mut cur = Cursor::new(&mut self.tile_payload_scratch);
-            ImgJpegEncoder::new_with_quality(&mut cur, self.jpeg_quality.max(86))
-                .write_image(&rgb, fb_w, fb_h, ColorType::Rgb8.into())
-                .map_err(|e| CaptureError::Encoder(e.to_string()))?;
-            TILE_CODEC_JPEG
-        } else {
-            TILE_CODEC_PNG
-        };
-
-        let mut packet = Vec::with_capacity(24 + 13 + self.tile_payload_scratch.len());
-        write_tile_header(
-            &mut packet,
-            TILE_FLAG_FULL_FRAME_RESET,
-            self.seq,
-            base_seq,
-            fb_w as u16,
-            fb_h as u16,
-            timestamp_ms,
-            1,
-        );
-        write_tile_record(
-            &mut packet,
-            0,
-            0,
-            fb_w as u16,
-            fb_h as u16,
-            codec,
-            &self.tile_payload_scratch,
-        );
-        Ok(packet)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_tile_header(
-    out: &mut Vec<u8>,
-    flags: u8,
-    seq: u32,
-    base_seq: u32,
-    fb_w: u16,
-    fb_h: u16,
-    ts_ms: u64,
-    tile_count: u16,
-) {
-    out.push(TILE_DELTA_MAGIC);
-    out.push(flags);
-    out.extend_from_slice(&seq.to_be_bytes());
-    out.extend_from_slice(&base_seq.to_be_bytes());
-    out.extend_from_slice(&fb_w.to_be_bytes());
-    out.extend_from_slice(&fb_h.to_be_bytes());
-    out.extend_from_slice(&ts_ms.to_be_bytes());
-    out.extend_from_slice(&tile_count.to_be_bytes());
-}
-
-fn write_tile_record(out: &mut Vec<u8>, x: u16, y: u16, w: u16, h: u16, codec: u8, payload: &[u8]) {
-    out.extend_from_slice(&x.to_be_bytes());
-    out.extend_from_slice(&y.to_be_bytes());
-    out.extend_from_slice(&w.to_be_bytes());
-    out.extend_from_slice(&h.to_be_bytes());
-    out.push(codec);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload);
-}
-
-#[inline]
-fn tile_differs_u64(
-    prev: &[u8],
-    curr: &[u8],
-    fb_w: usize,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
-) -> bool {
-    let fb_stride = fb_w * 4;
-    let row_bytes = tw * 4;
-    for dy in 0..th {
-        let off = (y0 + dy) * fb_stride + x0 * 4;
-        let a = &prev[off..off + row_bytes];
-        let b = &curr[off..off + row_bytes];
-        let (ca, ra) = a.as_chunks::<8>();
-        let (cb, rb) = b.as_chunks::<8>();
-        for (wa, wb) in ca.iter().zip(cb.iter()) {
-            let ua = u64::from_ne_bytes(*wa);
-            let ub = u64::from_ne_bytes(*wb);
-            if ua != ub {
-                return true;
-            }
-        }
-        if ra != rb {
-            return true;
-        }
-    }
-    false
-}
-
-fn extract_rgba_tile(
-    rgba: &[u8],
-    fb_w: usize,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
-    out: &mut Vec<u8>,
-) {
-    let row_bytes = tw * 4;
-    let fb_stride = fb_w * 4;
-    out.resize(row_bytes * th, 0);
-    for dy in 0..th {
-        let src_off = (y0 + dy) * fb_stride + x0 * 4;
-        let dst_off = dy * row_bytes;
-        out[dst_off..dst_off + row_bytes].copy_from_slice(&rgba[src_off..src_off + row_bytes]);
-    }
-}
-
-fn convert_frame_to_rgba(frame: &RawFrame, dst_w: u32, dst_h: u32, out: &mut Vec<u8>) {
-    let w = dst_w as usize;
-    let h = dst_h as usize;
-    let src_w = frame.width as usize;
-    let src_h = frame.height as usize;
-    let stride = (frame.stride as usize).max(src_w * 4);
-    let is_bgra = frame.format == PixelFormat::Bgra;
-    out.resize(w * h * 4, 0);
-
-    if src_w == w && src_h == h {
-        let row_bytes = w * 4;
-        for y in 0..h {
-            let src_off = y * stride;
-            let dst_off = y * row_bytes;
-            if src_off + row_bytes > frame.data.len() {
-                break;
-            }
-            let src_row = &frame.data[src_off..src_off + row_bytes];
-            let dst_row = &mut out[dst_off..dst_off + row_bytes];
-            if is_bgra {
-                for (s, d) in src_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<4>().0)
-                {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = 255;
-                }
-            } else {
-                for (s, d) in src_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<4>().0)
-                {
-                    d[0] = s[0];
-                    d[1] = s[1];
-                    d[2] = s[2];
-                    d[3] = 255;
-                }
-            }
-        }
-        return;
-    }
-
-    let step_x = (src_w << 16) / w.max(1);
-    let step_y = (src_h << 16) / h.max(1);
-    let mut sy_fp = 0usize;
-    for dy in 0..h {
-        let sy = (sy_fp >> 16).min(src_h.saturating_sub(1));
-        sy_fp += step_y;
-        let row_off = sy * stride;
-        let dst_row = &mut out[dy * w * 4..(dy + 1) * w * 4];
-        let mut sx_fp = 0usize;
-        for dpx in dst_row.as_chunks_mut::<4>().0 {
-            let sx = (sx_fp >> 16).min(src_w.saturating_sub(1));
-            sx_fp += step_x;
-            let p = row_off + sx * 4;
-            if p + 3 < frame.data.len() {
-                if is_bgra {
-                    dpx[0] = frame.data[p + 2];
-                    dpx[1] = frame.data[p + 1];
-                    dpx[2] = frame.data[p];
-                    dpx[3] = 255;
-                } else {
-                    dpx[0] = frame.data[p];
-                    dpx[1] = frame.data[p + 1];
-                    dpx[2] = frame.data[p + 2];
-                    dpx[3] = 255;
-                }
-            }
-        }
-    }
-}
-
-/// Adaptive JPEG encoder used for WebSocket fallback streaming and thumbnails.
+/// Encodes whole pictures as JPEG, for viewers that can do nothing else.
 pub struct JpegEncoder {
     quality: u8,
     max_edge: u32,
-    rgb_scratch: Vec<u8>,
-    jpeg_scratch: Vec<u8>,
+    small: RawFrame,
 }
 
 impl JpegEncoder {
@@ -1792,8 +1572,7 @@ impl JpegEncoder {
         Self {
             quality: quality.clamp(25, 95),
             max_edge: max_edge.clamp(240, 3840),
-            rgb_scratch: Vec::new(),
-            jpeg_scratch: Vec::new(),
+            small: RawFrame::default(),
         }
     }
 
@@ -1807,91 +1586,21 @@ impl JpegEncoder {
         if frame.width == 0 || frame.height == 0 {
             return Err(CaptureError::Encoder("empty frame".into()));
         }
-        let (target_w, target_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
-        let w = target_w as usize;
-        let h = target_h as usize;
-        let needed = w * h * 3;
-        self.rgb_scratch.resize(needed, 0);
-
-        let src_w = frame.width as usize;
-        let src_h = frame.height as usize;
-        let stride = (frame.stride as usize).max(src_w * 4);
-        let is_bgra = frame.format == PixelFormat::Bgra;
-
-        if src_w == w && src_h == h {
-            let row_bytes = src_w * 4;
-            for y in 0..h {
-                let row_off = y * stride;
-                if row_off + row_bytes > frame.data.len() {
-                    break;
-                }
-                let src_row = &frame.data[row_off..row_off + row_bytes];
-                let dst_row = &mut self.rgb_scratch[y * w * 3..(y + 1) * w * 3];
-                if is_bgra {
-                    for (s, d) in src_row
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(dst_row.as_chunks_mut::<3>().0)
-                    {
-                        d[0] = s[2];
-                        d[1] = s[1];
-                        d[2] = s[0];
-                    }
-                } else {
-                    for (s, d) in src_row
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(dst_row.as_chunks_mut::<3>().0)
-                    {
-                        d[0] = s[0];
-                        d[1] = s[1];
-                        d[2] = s[2];
-                    }
-                }
-            }
+        let size = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
+        let without_padding = frame.stride == frame.width * 4;
+        let frame = if size == (frame.width, frame.height) && without_padding {
+            frame
         } else {
-            let step_x = (src_w << 16) / w.max(1);
-            let step_y = (src_h << 16) / h.max(1);
-            let mut sy_fp = 0usize;
-            for dy in 0..h {
-                let sy = (sy_fp >> 16).min(src_h.saturating_sub(1));
-                sy_fp += step_y;
-                let row_off = sy * stride;
-                let dst_row = &mut self.rgb_scratch[dy * w * 3..(dy + 1) * w * 3];
-                let mut sx_fp = 0usize;
-                for d in dst_row.as_chunks_mut::<3>().0 {
-                    let sx = (sx_fp >> 16).min(src_w.saturating_sub(1));
-                    sx_fp += step_x;
-                    let p = row_off + sx * 4;
-                    if p + 3 < frame.data.len() {
-                        if is_bgra {
-                            d[0] = frame.data[p + 2];
-                            d[1] = frame.data[p + 1];
-                            d[2] = frame.data[p];
-                        } else {
-                            d[0] = frame.data[p];
-                            d[1] = frame.data[p + 1];
-                            d[2] = frame.data[p + 2];
-                        }
-                    }
-                }
-            }
-        }
-
-        self.jpeg_scratch.clear();
-        let mut cursor = Cursor::new(&mut self.jpeg_scratch);
-        ImgJpegEncoder::new_with_quality(&mut cursor, self.quality)
-            .write_image(
-                &self.rgb_scratch,
-                target_w,
-                target_h,
-                ColorType::Rgb8.into(),
-            )
-            .map_err(|e| CaptureError::Encoder(e.to_string()))?;
-
-        Ok((self.jpeg_scratch.clone(), target_w, target_h))
+            scale::shrink(frame, size, &mut self.small)?;
+            &self.small
+        };
+        let colors = match frame.format {
+            PixelFormat::Bgra => jpeg_encoder::ColorType::Bgra,
+            PixelFormat::Rgba => jpeg_encoder::ColorType::Rgba,
+        };
+        let half = jpeg_encoder::SamplingFactor::F_2_2;
+        let jpeg = tiles::encode_jpeg(&frame.data, colors, size, self.quality, half)?;
+        Ok((jpeg, size.0, size.1))
     }
 }
 
@@ -1910,163 +1619,197 @@ pub fn scaled_even_dimensions(src_w: u32, src_h: u32, max_edge: u32) -> (u32, u3
     ((w & !1).max(2), (h & !1).max(2))
 }
 
+/// BT.709 with the limited range, in 1/65536. This is what players expect of HD video if they do not
+/// read the description in the stream (see [`crate::h264_color`]).
 #[inline(always)]
 fn rgb_to_y(r: i32, g: i32, b: i32) -> u8 {
-    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8
+    (((11966 * r + 40254 * g + 4064 * b + 32768) >> 16) + 16).clamp(0, 255) as u8
 }
 
 #[inline(always)]
 fn rgb_to_uv(r: i32, g: i32, b: i32) -> (u8, u8) {
-    let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-    let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+    let u = (((-6596 * r - 22188 * g + 28784 * b + 32768) >> 16) + 128).clamp(0, 255) as u8;
+    let v = (((28784 * r - 26145 * g - 2639 * b + 32768) >> 16) + 128).clamp(0, 255) as u8;
     (u, v)
 }
 
-/// Converts BGRA/RGBA frame directly into a pre-sized `ReusableI420Buffer` with zero allocation.
-fn fill_yuv_from_frame(frame: &RawFrame, dst_w: u32, dst_h: u32, yuv: &mut ReusableI420Buffer) {
+#[allow(clippy::too_many_arguments)]
+fn fill_yuv_1to1_band(
+    frame_data: &[u8],
+    stride: usize,
+    is_bgra: bool,
+    w: usize,
+    py_start: usize,
+    py_end: usize,
+    px_start: usize,
+    px_end: usize,
+    y_band: &mut [u8],
+    u_band: &mut [u8],
+    v_band: &mut [u8],
+) {
+    let half_w = w / 2;
+    for (local_py, py) in (py_start..py_end).enumerate() {
+        let dy0 = py * 2;
+        let dy1 = dy0 + 1;
+        let srow0 = &frame_data[dy0 * stride..dy0 * stride + w * 4];
+        let srow1 = &frame_data[dy1 * stride..dy1 * stride + w * 4];
+        let (yrow0, yrow1) = y_band[local_py * 2 * w..(local_py * 2 + 2) * w].split_at_mut(w);
+        let urow = &mut u_band[local_py * half_w..(local_py + 1) * half_w];
+        let vrow = &mut v_band[local_py * half_w..(local_py + 1) * half_w];
+
+        for px in px_start..px_end {
+            let s_off = px * 8;
+            let x0 = px * 2;
+            let (r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11) = if is_bgra {
+                (
+                    srow0[s_off + 2] as i32,
+                    srow0[s_off + 1] as i32,
+                    srow0[s_off] as i32,
+                    srow0[s_off + 6] as i32,
+                    srow0[s_off + 5] as i32,
+                    srow0[s_off + 4] as i32,
+                    srow1[s_off + 2] as i32,
+                    srow1[s_off + 1] as i32,
+                    srow1[s_off] as i32,
+                    srow1[s_off + 6] as i32,
+                    srow1[s_off + 5] as i32,
+                    srow1[s_off + 4] as i32,
+                )
+            } else {
+                (
+                    srow0[s_off] as i32,
+                    srow0[s_off + 1] as i32,
+                    srow0[s_off + 2] as i32,
+                    srow0[s_off + 4] as i32,
+                    srow0[s_off + 5] as i32,
+                    srow0[s_off + 6] as i32,
+                    srow1[s_off] as i32,
+                    srow1[s_off + 1] as i32,
+                    srow1[s_off + 2] as i32,
+                    srow1[s_off + 4] as i32,
+                    srow1[s_off + 5] as i32,
+                    srow1[s_off + 6] as i32,
+                )
+            };
+
+            yrow0[x0] = rgb_to_y(r00, g00, b00);
+            yrow0[x0 + 1] = rgb_to_y(r01, g01, b01);
+            yrow1[x0] = rgb_to_y(r10, g10, b10);
+            yrow1[x0 + 1] = rgb_to_y(r11, g11, b11);
+
+            let (u, v) = rgb_to_uv(
+                (r00 + r01 + r10 + r11) >> 2,
+                (g00 + g01 + g10 + g11) >> 2,
+                (b00 + b01 + b10 + b11) >> 2,
+            );
+            urow[px] = u;
+            vrow[px] = v;
+        }
+    }
+}
+
+/// Updates only an even-aligned `(x0..x1, y0..y1)` 1:1 rectangle in `yuv`.
+#[allow(clippy::too_many_arguments)]
+fn fill_yuv_rect_1to1(
+    frame: &RawFrame,
+    dst_w: u32,
+    dst_h: u32,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    yuv: &mut ReusableI420Buffer,
+) {
     let w = dst_w as usize;
     let h = dst_h as usize;
-    let stride = (frame.stride as usize).max((frame.width as usize) * 4);
+    let stride = (frame.stride as usize).max(w * 4);
+    if frame.data.len() < (h.saturating_sub(1)) * stride + w * 4 {
+        return;
+    }
     let is_bgra = frame.format == PixelFormat::Bgra;
-    let src_w = frame.width as usize;
-    let src_h = frame.height as usize;
+    let y_len = w * h;
+    let uv_len = y_len / 4;
+    let (y_plane, uv_planes) = yuv.raw.split_at_mut(y_len);
+    let (u_plane, v_plane) = uv_planes.split_at_mut(uv_len);
+
+    let py_start = (y0 as usize) / 2;
+    let py_end = (y1 as usize) / 2;
+    let px_start = (x0 as usize) / 2;
+    let px_end = (x1 as usize) / 2;
+    let half_w = w / 2;
+
+    fill_yuv_1to1_band(
+        &frame.data,
+        stride,
+        is_bgra,
+        w,
+        py_start,
+        py_end,
+        px_start,
+        px_end,
+        &mut y_plane[py_start * 2 * w..py_end * 2 * w],
+        &mut u_plane[py_start * half_w..py_end * half_w],
+        &mut v_plane[py_start * half_w..py_end * half_w],
+    );
+}
+
+/// Converts a frame to I420. `yuv` already has its size, which is even, and the data is complete.
+fn fill_yuv_from_frame(frame: &RawFrame, yuv: &mut ReusableI420Buffer) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let stride = (frame.stride as usize).max(w * 4);
+    let is_bgra = frame.format == PixelFormat::Bgra;
 
     let y_len = w * h;
     let uv_len = y_len / 4;
     let (y_plane, uv_planes) = yuv.raw.split_at_mut(y_len);
     let (u_plane, v_plane) = uv_planes.split_at_mut(uv_len);
 
-    if src_w == w && src_h == h && frame.data.len() >= (h.saturating_sub(1)) * stride + w * 4 {
-        let half_w = w / 2;
-        for py in 0..h / 2 {
-            let dy0 = py * 2;
-            let dy1 = dy0 + 1;
-            let srow0 = &frame.data[dy0 * stride..dy0 * stride + w * 4];
-            let srow1 = &frame.data[dy1 * stride..dy1 * stride + w * 4];
-            let (yrow0, yrow1) = y_plane[dy0 * w..(dy1 + 1) * w].split_at_mut(w);
-            let urow = &mut u_plane[py * half_w..(py + 1) * half_w];
-            let vrow = &mut v_plane[py * half_w..(py + 1) * half_w];
-
-            for px in 0..half_w {
-                let s_off = px * 8;
-                let x0 = px * 2;
-                let (r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11) = if is_bgra {
-                    (
-                        srow0[s_off + 2] as i32,
-                        srow0[s_off + 1] as i32,
-                        srow0[s_off] as i32,
-                        srow0[s_off + 6] as i32,
-                        srow0[s_off + 5] as i32,
-                        srow0[s_off + 4] as i32,
-                        srow1[s_off + 2] as i32,
-                        srow1[s_off + 1] as i32,
-                        srow1[s_off] as i32,
-                        srow1[s_off + 6] as i32,
-                        srow1[s_off + 5] as i32,
-                        srow1[s_off + 4] as i32,
-                    )
-                } else {
-                    (
-                        srow0[s_off] as i32,
-                        srow0[s_off + 1] as i32,
-                        srow0[s_off + 2] as i32,
-                        srow0[s_off + 4] as i32,
-                        srow0[s_off + 5] as i32,
-                        srow0[s_off + 6] as i32,
-                        srow1[s_off] as i32,
-                        srow1[s_off + 1] as i32,
-                        srow1[s_off + 2] as i32,
-                        srow1[s_off + 4] as i32,
-                        srow1[s_off + 5] as i32,
-                        srow1[s_off + 6] as i32,
-                    )
-                };
-
-                yrow0[x0] = rgb_to_y(r00, g00, b00);
-                yrow0[x0 + 1] = rgb_to_y(r01, g01, b01);
-                yrow1[x0] = rgb_to_y(r10, g10, b10);
-                yrow1[x0 + 1] = rgb_to_y(r11, g11, b11);
-
-                let (u, v) = rgb_to_uv(
-                    (r00 + r01 + r10 + r11) >> 2,
-                    (g00 + g01 + g10 + g11) >> 2,
-                    (b00 + b01 + b10 + b11) >> 2,
-                );
-                urow[px] = u;
-                vrow[px] = v;
-            }
-        }
-        return;
-    }
-
-    // 16.16 fixed-point scaling path
-    let step_x = (src_w << 16) / w.max(1);
-    let step_y = (src_h << 16) / h.max(1);
     let half_w = w / 2;
-    let mut sy_fp = 0usize;
-
-    for dy in 0..h {
-        let sy = (sy_fp >> 16).min(src_h.saturating_sub(1));
-        sy_fp += step_y;
-        let row_off = sy * stride;
-        let y_row = &mut y_plane[dy * w..(dy + 1) * w];
-        let mut sx_fp = 0usize;
-
-        if (dy & 1) == 0 {
-            let py = dy / 2;
-            let u_row = &mut u_plane[py * half_w..(py + 1) * half_w];
-            let v_row = &mut v_plane[py * half_w..(py + 1) * half_w];
-            for dx in 0..w {
-                let sx = (sx_fp >> 16).min(src_w.saturating_sub(1));
-                sx_fp += step_x;
-                let p = row_off + sx * 4;
-                if p + 3 >= frame.data.len() {
-                    continue;
+    let total_py = h / 2;
+    if h >= 540 && total_py >= 4 {
+        let n_bands = 4;
+        let band_py = total_py.div_ceil(n_bands);
+        let mut y_rem = y_plane;
+        let mut u_rem = u_plane;
+        let mut v_rem = v_plane;
+        let frame_data = &frame.data;
+        std::thread::scope(|s| {
+            for b in 0..n_bands {
+                let py_start = b * band_py;
+                if py_start >= total_py {
+                    break;
                 }
-                let (r, g, b) = if is_bgra {
-                    (
-                        frame.data[p + 2] as i32,
-                        frame.data[p + 1] as i32,
-                        frame.data[p] as i32,
-                    )
-                } else {
-                    (
-                        frame.data[p] as i32,
-                        frame.data[p + 1] as i32,
-                        frame.data[p + 2] as i32,
-                    )
-                };
-                y_row[dx] = rgb_to_y(r, g, b);
-                if (dx & 1) == 0 {
-                    let (u, v) = rgb_to_uv(r, g, b);
-                    u_row[dx / 2] = u;
-                    v_row[dx / 2] = v;
-                }
+                let py_end = ((b + 1) * band_py).min(total_py);
+                let rows_py = py_end - py_start;
+                let (y_band, y_rest) = y_rem.split_at_mut(rows_py * 2 * w);
+                let (u_band, u_rest) = u_rem.split_at_mut(rows_py * half_w);
+                let (v_band, v_rest) = v_rem.split_at_mut(rows_py * half_w);
+                y_rem = y_rest;
+                u_rem = u_rest;
+                v_rem = v_rest;
+                s.spawn(move || {
+                    fill_yuv_1to1_band(
+                        frame_data, stride, is_bgra, w, py_start, py_end, 0, half_w, y_band,
+                        u_band, v_band,
+                    );
+                });
             }
-        } else {
-            for y_out in y_row.iter_mut() {
-                let sx = (sx_fp >> 16).min(src_w.saturating_sub(1));
-                sx_fp += step_x;
-                let p = row_off + sx * 4;
-                if p + 3 >= frame.data.len() {
-                    continue;
-                }
-                let (r, g, b) = if is_bgra {
-                    (
-                        frame.data[p + 2] as i32,
-                        frame.data[p + 1] as i32,
-                        frame.data[p] as i32,
-                    )
-                } else {
-                    (
-                        frame.data[p] as i32,
-                        frame.data[p + 1] as i32,
-                        frame.data[p + 2] as i32,
-                    )
-                };
-                *y_out = rgb_to_y(r, g, b);
-            }
-        }
+        });
+    } else {
+        fill_yuv_1to1_band(
+            &frame.data,
+            stride,
+            is_bgra,
+            w,
+            0,
+            total_py,
+            0,
+            half_w,
+            y_plane,
+            u_plane,
+            v_plane,
+        );
     }
 }
 
@@ -2087,112 +1830,140 @@ fn ffmpeg_supports_h264_metadata_aud() -> bool {
 
 /// Probes `ffmpeg` availability and hardware video encoders supported on this host.
 pub fn probe_ffmpeg_and_hw_encoders() -> (bool, Vec<String>) {
-    let mut ver_cmd = Command::new("ffmpeg");
-    configure_bg_command(&mut ver_cmd);
-    let ok = ver_cmd
-        .arg("-version")
+    let mut cmd = Command::new("ffmpeg");
+    configure_bg_command(&mut cmd);
+    let Some(out) = cmd
+        .args(["-hide_banner", "-encoders"])
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
+        .ok()
+        .filter(|o| o.status.success())
+    else {
         return (false, Vec::new());
-    }
+    };
 
-    let mut hw = Vec::new();
-    let mut enc_cmd = Command::new("ffmpeg");
-    configure_bg_command(&mut enc_cmd);
-    if let Ok(out) = enc_cmd.args(["-hide_banner", "-encoders"]).output() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for candidate in [
-            "h264_nvenc",
-            "h264_amf",
-            "h264_qsv",
-            "h264_mf",
-            "h264_vaapi",
-            "h264_videotoolbox",
-            "hevc_vaapi",
-            "hevc_nvenc",
-            "hevc_videotoolbox",
-        ] {
-            if text.contains(candidate) {
-                hw.push(candidate.to_string());
-            }
-        }
-    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let hw = [
+        "h264_nvenc",
+        "h264_amf",
+        "h264_qsv",
+        "h264_mf",
+        "h264_vaapi",
+        "h264_videotoolbox",
+        "hevc_vaapi",
+        "hevc_nvenc",
+        "hevc_videotoolbox",
+    ]
+    .into_iter()
+    .filter(|name| text.contains(name))
+    .map(str::to_string)
+    .collect();
     (true, hw)
 }
 
-static WORKING_HW_ENCODER: OnceLock<Option<String>> = OnceLock::new();
+static WORKING_HW_ENCODER: OnceLock<Option<HwEncoder>> = OnceLock::new();
 
-/// Probes hardware H.264 encoders in priority order, verifying each candidate with a 256x256 encode
-/// AND decoding the emitted Annex-B output in `openh264::decoder::Decoder`.
+/// Name of the hardware H.264 encoder that works on this computer. The first call tries them out.
 pub fn probe_working_hw_encoder() -> Option<String> {
+    working_hw_encoder().map(|e| e.name.clone())
+}
+
+fn working_hw_encoder() -> Option<&'static HwEncoder> {
     WORKING_HW_ENCODER
         .get_or_init(|| {
-            let (ffmpeg_ok, listed) = probe_ffmpeg_and_hw_encoders();
-            if !ffmpeg_ok {
-                return None;
-            }
-            let priority = [
-                "h264_nvenc",
-                "h264_amf",
-                "h264_qsv",
-                "h264_mf",
-                "h264_vaapi",
-                "h264_videotoolbox",
-            ];
-            // Probe at 256x256: AMD AMF (h264_amf) and NVENC reject <128x128 frames.
-            let test_frame = RawFrame {
-                width: 256,
-                height: 256,
-                stride: 256 * 4,
-                format: PixelFormat::Bgra,
-                data: vec![0x80u8; 256 * 256 * 4],
-                timestamp_ms: 1,
-            };
-
-            for candidate in priority {
-                if !listed.iter().any(|e| e == candidate) {
-                    continue;
-                }
-                let mut enc = FfmpegHwEncoder::new(candidate, 1500, 30, 256);
-                let pkt = match enc.encode_h264(&test_frame) {
-                    Ok(pkt) => pkt,
+            let (_, listed) = probe_ffmpeg_and_hw_encoders();
+            let candidates = hw_encoder_candidates(&listed, &render_nodes());
+            candidates.into_iter().find_map(|encoder| {
+                let label = format!("{} {}", encoder.name, encoder.options.join(" "));
+                match check_hw_encoder(encoder) {
+                    Ok(encoder) => {
+                        tracing::info!(encoder = %label, lag = encoder.lag, "Hardware H.264 encoder active");
+                        Some(encoder)
+                    }
                     Err(e) => {
-                        tracing::debug!(encoder = %candidate, error = %e, "HW H.264 probe candidate failed");
-                        continue;
-                    }
-                };
-                if pkt.data.is_empty() {
-                    tracing::debug!(encoder = %candidate, "HW H.264 probe produced empty bitstream");
-                    continue;
-                }
-                if let Ok(mut dec) = openh264::decoder::Decoder::new() {
-                    match dec.decode(&pkt.data) {
-                        Ok(Some(yuv)) if yuv.dimensions() == (256, 256) => {
-                            tracing::info!(encoder = %candidate, "Hardware H.264 encoder active");
-                            return Some(candidate.to_string());
-                        }
-                        Ok(other) => {
-                            tracing::debug!(
-                                encoder = %candidate,
-                                decoded = ?other.map(|y| y.dimensions()),
-                                "HW H.264 probe output did not yield 256x256 frame"
-                            );
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                encoder = %candidate,
-                                error = %e,
-                                "HW H.264 probe output failed OpenH264 decode check"
-                            );
-                        }
+                        tracing::debug!(encoder = %label, "Hardware H.264 encoder does not work: {e}");
+                        None
                     }
                 }
-            }
-            None
+            })
         })
-        .clone()
+        .as_ref()
+}
+
+/// The GPUs of a Linux computer that can encode without a display.
+fn render_nodes() -> Vec<String> {
+    let mut nodes: Vec<String> = std::fs::read_dir("/dev/dri")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.path().to_str().map(str::to_string))
+        .filter(|path| path.starts_with("/dev/dri/renderD"))
+        .collect();
+    nodes.sort();
+    nodes
+}
+
+/// The hardware encoders among those `listed` by ffmpeg, in the order in which to try them.
+fn hw_encoder_candidates(listed: &[String], render_nodes: &[String]) -> Vec<HwEncoder> {
+    let mut candidates = Vec::new();
+    for name in [
+        "h264_nvenc",
+        "h264_amf",
+        "h264_qsv",
+        "h264_mf",
+        "h264_vaapi",
+        "h264_videotoolbox",
+    ] {
+        if !listed.iter().any(|e| e == name) {
+            continue;
+        }
+        match name {
+            // Recent Intel chips have only the low power encoder, old ones only the other one.
+            "h264_qsv" => candidates.extend([
+                HwEncoder::new(name, &["-async_depth", "1"]),
+                HwEncoder::new(name, &["-async_depth", "1", "-low_power", "1"]),
+            ]),
+            // FFmpeg before 5.1 does not know the option. It always finishes one frame at a time.
+            "h264_vaapi" => candidates.extend(render_nodes.iter().flat_map(|node| {
+                [&["-async_depth", "1"][..], &[]].map(|options| HwEncoder {
+                    device: node.clone(),
+                    ..HwEncoder::new(name, options)
+                })
+            })),
+            _ => candidates.push(HwEncoder::new(name, &[])),
+        }
+    }
+    candidates
+}
+
+/// Encodes a test picture and decodes it again. Returns the encoder with its measured lag.
+fn check_hw_encoder(encoder: HwEncoder) -> Result<HwEncoder, String> {
+    // AMD AMF (h264_amf) and NVENC reject less than 128x128.
+    let test_frame = RawFrame {
+        width: 256,
+        height: 256,
+        stride: 256 * 4,
+        format: PixelFormat::Bgra,
+        data: vec![0x80u8; 256 * 256 * 4],
+        timestamp_ms: 1,
+    };
+    let mut enc = FfmpegHwEncoder::new(encoder, 1500, 30, 256);
+    enc.probing = true;
+    let pkt = enc.encode_h264(&test_frame).map_err(|e| e.to_string())?;
+    let mut decoder = openh264::decoder::Decoder::new().map_err(|e| e.to_string())?;
+    match decoder.decode(&pkt.data) {
+        Ok(Some(yuv)) if yuv.dimensions() == (256, 256) => {}
+        Ok(_) => return Err("its output does not show the test picture".into()),
+        Err(e) => return Err(format!("its output cannot be decoded: {e}")),
+    }
+
+    let process = enc.process.as_mut().ok_or("has ended")?;
+    if process.log.runs_in_software.load(Ordering::Relaxed) {
+        return Err("runs in software".into());
+    }
+    // Whatever does not come out by itself is held back until the next frame.
+    while process.pipe.finished(PROBE_PATIENCE).is_some() {}
+    enc.encoder.lag = process.pipe.in_flight;
+    Ok(enc.encoder.clone())
 }
 
 #[cfg(test)]
@@ -2239,6 +2010,43 @@ mod tests {
             .expect("decode pkt2")
             .expect("frame 2 decoded");
         assert_eq!(yuv2.dimensions(), (1280, 720));
+    }
+
+    #[test]
+    fn openh264_shows_a_faint_highlight() {
+        let (width, height) = (640u32, 480u32);
+        let mut frame = RawFrame {
+            width,
+            height,
+            stride: width * 4,
+            format: PixelFormat::Bgra,
+            data: vec![255u8; (width * height * 4) as usize],
+            timestamp_ms: 0,
+        };
+        let mut enc = OpenH264Encoder::new(6000, 60, 1920).expect("create encoder");
+        let mut dec = openh264::decoder::Decoder::new().expect("create decoder");
+        for _ in 0..3 {
+            let packet = enc.encode_packet(&frame).expect("encode the page");
+            dec.decode(&packet.data).expect("decode the page");
+        }
+
+        for y in 100..140 {
+            for x in 100..400 {
+                let p = ((y * width + x) * 4) as usize;
+                frame.data[p..p + 3].fill(252);
+            }
+        }
+        let mut shown = 0.0;
+        for _ in 0..3 {
+            let packet = enc.encode_packet(&frame).expect("encode the highlight");
+            let yuv = dec.decode(&packet.data).expect("decode").expect("picture");
+            let (stride, luma) = (yuv.strides().0, yuv.y());
+            let row = |y: usize| &luma[y * stride + 100..y * stride + 400];
+            let sum: u32 = (100..140).flat_map(row).map(|&v| u32::from(v)).sum();
+            shown = f64::from(sum) / (40.0 * 300.0);
+        }
+        // White is 235, and 252 of 255 is between 232 and 233.
+        assert!((231.5..233.5).contains(&shown), "luma {shown}");
     }
 
     #[test]
@@ -2440,32 +2248,6 @@ mod tests {
     }
 
     #[test]
-    fn convert_frame_to_rgba_forces_alpha_255_on_rgba_input() {
-        // 1:1 path with RGBX (alpha byte = 0x00)
-        let frame_1to1 = RawFrame {
-            width: 4,
-            height: 2,
-            stride: 16,
-            format: PixelFormat::Rgba,
-            data: [10, 20, 30, 0].repeat(8),
-            timestamp_ms: 1,
-        };
-        let mut out = Vec::new();
-        convert_frame_to_rgba(&frame_1to1, 4, 2, &mut out);
-        assert_eq!(out.len(), 32);
-        for px in out.as_chunks::<4>().0 {
-            assert_eq!(px, &[10, 20, 30, 255]);
-        }
-
-        // Scaled path with RGBX (alpha byte = 0x00)
-        convert_frame_to_rgba(&frame_1to1, 2, 2, &mut out);
-        assert_eq!(out.len(), 16);
-        for px in out.as_chunks::<4>().0 {
-            assert_eq!(px, &[10, 20, 30, 255]);
-        }
-    }
-
-    #[test]
     fn annex_b_stream_reassembles_4kb_chunks_and_split_start_codes() {
         let aud1 = [0u8, 0, 0, 1, 0x09, 0x10];
         let sps = [0u8, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F];
@@ -2522,8 +2304,51 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_in_the_middle_of_an_access_unit_does_not_split_it() {
+        // The way ffmpeg writes a large picture: whole blocks, then the rest.
+        let mut picture = vec![0u8, 0, 0, 1, 0x65, 0x88];
+        picture.resize(32768 + 777, 0x55);
+        let next = [0u8, 0, 0, 1, 0x41, 0x9A, 0x11];
+
+        let (chunk_tx, chunk_rx) = mpsc::channel();
+        let (au_tx, au_rx) = mpsc::channel();
+        let parser = std::thread::spawn(move || parse_annex_b_stream_from_chunks(chunk_rx, au_tx));
+        chunk_tx.send(picture[..32768].to_vec()).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        chunk_tx.send(picture[32768..].to_vec()).unwrap();
+        // The end of a picture is recognized without waiting for the next one.
+        let (first, _) = au_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(first == picture, "{} of {}", first.len(), picture.len());
+        chunk_tx.send(next.to_vec()).unwrap();
+        assert_eq!(
+            au_rx.recv_timeout(Duration::from_secs(5)).unwrap().0,
+            next.to_vec()
+        );
+        drop(chunk_tx);
+        parser.join().unwrap();
+    }
+
+    fn hw_args(encoder: &HwEncoder, include_aud_bsf: bool) -> Vec<String> {
+        build_ffmpeg_hw_args(
+            encoder,
+            "error",
+            1920,
+            1080,
+            1920,
+            1080,
+            6000,
+            60,
+            include_aud_bsf,
+        )
+    }
+
+    fn has(args: &[String], option: &str, value: &str) -> bool {
+        args.windows(2).any(|w| w == [option, value])
+    }
+
+    #[test]
     fn ffmpeg_hw_args_include_low_probe_and_amf_constrained_baseline() {
-        let amf = build_ffmpeg_hw_args("h264_amf", 256, 256, 256, 256, 1500, 30, true);
+        let amf = hw_args(&HwEncoder::new("h264_amf", &[]), true);
         let probe_pos = amf
             .iter()
             .position(|a| a == "-probesize")
@@ -2531,16 +2356,207 @@ mod tests {
         let raw_pos = amf.iter().position(|a| a == "rawvideo").expect("rawvideo");
         assert!(probe_pos < raw_pos, "probesize must precede rawvideo");
         assert_eq!(amf[probe_pos + 1], "32");
-        assert!(amf.windows(2).any(|w| w == ["-analyzeduration", "0"]));
-        assert!(amf
-            .windows(2)
-            .any(|w| w == ["-profile:v", "constrained_baseline"]));
-        assert!(!amf.windows(2).any(|w| w == ["-profile:v", "baseline"]));
+        assert!(has(&amf, "-analyzeduration", "0"));
+        assert!(has(&amf, "-profile:v", "constrained_baseline"));
+        assert!(!has(&amf, "-profile:v", "baseline"));
 
-        let mf = build_ffmpeg_hw_args("h264_mf", 1920, 1080, 1920, 1080, 6000, 60, false);
+        let mf = hw_args(&HwEncoder::new("h264_mf", &[]), false);
         assert!(!mf.iter().any(|a| a == "-profile:v"));
-        assert!(mf.windows(2).any(|w| w == ["-scenario", "live_streaming"]));
+        assert!(has(&mf, "-scenario", "live_streaming"));
+        assert!(has(&mf, "-hw_encoding", "1"));
         assert!(!mf.iter().any(|a| a == "-bsf:v"));
+    }
+
+    #[test]
+    fn ffmpeg_hw_args_ask_for_the_picture_without_delay() {
+        let nvenc = hw_args(&HwEncoder::new("h264_nvenc", &[]), true);
+        assert!(has(&nvenc, "-delay", "0"));
+
+        let nodes = [
+            "/dev/dri/renderD128".to_string(),
+            "/dev/dri/renderD129".into(),
+        ];
+        let listed = [
+            "h264_vaapi".to_string(),
+            "h264_qsv".into(),
+            "hevc_vaapi".into(),
+        ];
+        let found = hw_encoder_candidates(&listed, &nodes);
+        let names: Vec<_> = found.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names[..2], ["h264_qsv"; 2]);
+        assert_eq!(names[2..], ["h264_vaapi"; 4]);
+        let args: Vec<_> = found.iter().map(|e| hw_args(e, true)).collect();
+        let one_frame: Vec<_> = args.iter().map(|a| has(a, "-async_depth", "1")).collect();
+        assert_eq!(one_frame, [true, true, true, false, true, false]);
+        let low_power: Vec<_> = args.iter().map(|a| has(a, "-low_power", "1")).collect();
+        assert_eq!(low_power, [false, true, false, false, false, false]);
+        for (args, node) in args[2..].chunks(2).zip(&nodes) {
+            assert!(args.iter().all(|a| has(a, "-vaapi_device", node)));
+            assert!(args
+                .iter()
+                .all(|a| has(a, "-profile:v", "constrained_baseline")));
+        }
+        // Options of the encoder have to come before the output file.
+        assert!(args.iter().all(|a| a.last().unwrap() == "pipe:1"));
+        assert!(hw_encoder_candidates(&listed[..1], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_software_encoder_is_recognized_by_its_log() {
+        let log = EncoderLog::default();
+        log.add(
+            "[h264_qsv @ 0x1] Initialized an internal MFX session using hardware accelerated implementation",
+        );
+        assert!(!log.runs_in_software.load(Ordering::Relaxed));
+        log.add(
+            "[h264_qsv @ 0x1] Initialized an internal MFX session using software implementation",
+        );
+        assert!(log.runs_in_software.load(Ordering::Relaxed));
+        for i in 0..40 {
+            log.add(&format!("line {i}"));
+        }
+        assert!(log.summary().starts_with("line 8 | line 9 |"));
+    }
+
+    /// Stands in for ffmpeg. Returns the number of the frame, `lag` frames late.
+    struct FakeEncoder {
+        frames: u8,
+        lag: u8,
+        /// Returns nothing before this many frames, like an encoder that is still starting.
+        ready_after: u8,
+        returned: u8,
+        out: Option<mpsc::Sender<(Vec<u8>, bool)>>,
+    }
+
+    impl Write for FakeEncoder {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.frames += 1;
+            while self.frames >= self.ready_after && self.returned + self.lag < self.frames {
+                self.returned += 1;
+                if let Some(out) = &self.out {
+                    let _ = out.send((vec![self.returned], false));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn fake_pipe(lag: u8, ready_after: u8) -> FramePipe<FakeEncoder> {
+        let (tx, rx) = mpsc::channel();
+        let encoder = FakeEncoder {
+            frames: 0,
+            lag,
+            ready_after,
+            returned: 0,
+            out: Some(tx),
+        };
+        FramePipe::new(encoder, rx, Duration::from_millis(50))
+    }
+
+    fn any_frame() -> RawFrame {
+        RawFrame {
+            width: 2,
+            height: 2,
+            stride: 8,
+            format: PixelFormat::Bgra,
+            data: vec![0; 16],
+            timestamp_ms: 0,
+        }
+    }
+
+    #[test]
+    fn frame_pipe_reports_how_far_the_encoder_is_behind() {
+        let (frame, limit) = (any_frame(), Duration::from_secs(5));
+        let mut prompt = fake_pipe(0, 0);
+        for i in 1..5u8 {
+            assert_eq!(prompt.encode(&frame, 1, limit), Ok(vec![i]));
+            assert_eq!(prompt.frames_behind(), 0);
+        }
+
+        // With a known lag, the first picture comes at once.
+        let mut late = fake_pipe(2, 0);
+        let start = Instant::now();
+        for i in 1..5u8 {
+            let copies = if i == 1 { 3 } else { 1 };
+            assert_eq!(late.encode(&frame, copies, limit), Ok(vec![i]));
+            assert_eq!(late.frames_behind(), 2);
+        }
+        assert!(start.elapsed() < late.patience);
+
+        // With an unknown one, the frame is repeated until something comes out.
+        let mut unknown = fake_pipe(1, 0);
+        assert_eq!(unknown.encode(&frame, 1, limit), Ok(vec![1]));
+        assert_eq!((unknown.input.frames, unknown.frames_behind()), (2, 1));
+
+        unknown.input.out = None;
+        let ended = unknown.encode(&frame, 1, limit).unwrap_err();
+        assert_eq!(ended, "has ended");
+        let mut stuck = fake_pipe(100, 0);
+        let e = stuck
+            .encode(&frame, 1, Duration::from_millis(5))
+            .unwrap_err();
+        assert_eq!(e, "returned nothing in time");
+    }
+
+    #[test]
+    fn frame_pipe_catches_up_after_a_slow_start() {
+        let (frame, limit) = (any_frame(), Duration::from_secs(5));
+        // Three frames went in before the encoder was ready, then it returned all of them.
+        let mut pipe = fake_pipe(0, 3);
+        assert_eq!(pipe.encode(&frame, 3, limit), Ok(vec![1]));
+        assert_eq!(pipe.frames_behind(), 2);
+        // The next two frames are not written, but count as not visible yet.
+        assert_eq!(pipe.encode(&frame, 1, limit), Ok(vec![2]));
+        assert_eq!((pipe.input.frames, pipe.frames_behind()), (3, 2));
+        assert_eq!(pipe.encode(&frame, 1, limit), Ok(vec![3]));
+        assert_eq!((pipe.input.frames, pipe.frames_behind()), (3, 1));
+        assert_eq!(pipe.encode(&frame, 1, limit), Ok(vec![4]));
+        assert_eq!((pipe.input.frames, pipe.frames_behind()), (4, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_encoder_also_ends_an_ffmpeg_behind_a_wrapper() {
+        // The shell stands for the wrapper, `cat` for the real ffmpeg.
+        let start = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            FfmpegPipeProcess::start(cmd, (2, 2), (2, 2), Duration::from_secs(5)).unwrap()
+        };
+        let mut wrapped = start("echo ready >&2; cat; :");
+        // `cat` returns the frame. It is no H.264, so nothing comes out of the parser.
+        write_raw_frame_to_writer(&mut wrapped.pipe.input, &any_frame()).unwrap();
+        while wrapped.log.summary() != "ready" {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let begin = Instant::now();
+        drop(wrapped);
+        assert!(begin.elapsed() < Duration::from_millis(400));
+
+        // One that goes on regardless must not block the caller.
+        let deaf = start("sleep 3; :");
+        std::thread::sleep(Duration::from_millis(20));
+        let begin = Instant::now();
+        drop(deaf);
+        assert!(begin.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_forced_keyframe_restarts_only_an_encoder_that_ignores_the_gop_length() {
+        let mut enc = FfmpegHwEncoder::new(HwEncoder::new("h264_mf", &[]), 6000, 60, 1920);
+        assert_eq!(gop_length(60), 30);
+        enc.frames_since_idr = 59;
+        enc.force_keyframe();
+        assert!(!enc.keyframe_overdue());
+        enc.frames_since_idr = 60;
+        assert!(enc.keyframe_overdue());
+        enc.force_next_idr = false;
+        assert!(!enc.keyframe_overdue());
+        assert_eq!(enc.frames_behind(), 0);
     }
 
     #[test]
@@ -2601,5 +2617,62 @@ mod tests {
         st.on_success();
         assert_eq!(st.consecutive_failures, 0);
         assert_eq!(st.on_failure(t0), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dirty_rect_i420_incremental_matches_full_conversion() {
+        let w = 640u32;
+        let h = 540u32;
+        let stride = (w * 4) as usize;
+        let mut base = RawFrame {
+            width: w,
+            height: h,
+            stride: stride as u32,
+            format: PixelFormat::Bgra,
+            data: vec![32u8; stride * h as usize],
+            timestamp_ms: 1,
+        };
+        let mut inc = ReusableI420Buffer::new();
+        inc.ensure_dims(w as usize, h as usize);
+        fill_yuv_from_frame(&base, &mut inc);
+
+        // Mutate an odd-aligned rectangle [17..99, 23..111]
+        for y in 23..111usize {
+            for x in 17..99usize {
+                let off = y * stride + x * 4;
+                base.data[off] = ((x * 7 + y) & 0xff) as u8;
+                base.data[off + 1] = ((x + y * 5) & 0xff) as u8;
+                base.data[off + 2] = (((x * 3) ^ y) & 0xff) as u8;
+                base.data[off + 3] = 255;
+            }
+        }
+
+        let dirty = DirtyRect {
+            x: 17,
+            y: 23,
+            width: 82,
+            height: 88,
+        };
+        let x0 = dirty.x & !1;
+        let y0 = dirty.y & !1;
+        let x1 = (dirty.x + dirty.width + 1) & !1;
+        let y1 = (dirty.y + dirty.height + 1) & !1;
+        fill_yuv_rect_1to1(&base, w, h, x0, y0, x1, y1, &mut inc);
+
+        let mut full = ReusableI420Buffer::new();
+        full.ensure_dims(w as usize, h as usize);
+        fill_yuv_from_frame(&base, &mut full);
+
+        assert_eq!(inc.raw, full.raw);
+
+        // Also verify OpenH264Encoder::encode_packet_with_damage succeeds on incremental path.
+        let mut h264 = OpenH264Encoder::new(4000, 60, 1920).expect("openh264");
+        let _ = h264.encode_packet_with_damage(&base, &[]).expect("first");
+        let pkt = h264
+            .encode_packet_with_damage(&base, &[dirty])
+            .expect("incremental");
+        assert!(!pkt.data.is_empty());
+        assert_eq!(pkt.width, w);
+        assert_eq!(pkt.height, h);
     }
 }

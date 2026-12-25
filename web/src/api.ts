@@ -42,6 +42,8 @@ export interface HostInfo {
   displays: DisplayInfo[];
   capabilities: HostCapabilities;
   permissions: HostPermissions;
+  /** This device may watch and read, but not control the PC or change anything. */
+  view_only?: boolean;
 }
 
 export interface ViewerSessionInfo {
@@ -129,6 +131,7 @@ export interface TrustedDevice {
   fingerprint: string;
   created_at: number;
   last_seen: number;
+  view_only?: boolean;
 }
 
 export interface PendingApproval {
@@ -166,8 +169,51 @@ export function getOrCreateViewerId(): string {
   return id;
 }
 
+/** iPadOS introduces itself as a Mac; only the touch screen gives it away. */
+function isIpad(): boolean {
+  return (
+    /ipad/i.test(navigator.userAgent) ||
+    (/macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1)
+  );
+}
+
+export function detectClientOs(): string {
+  const ua = navigator.userAgent.toLowerCase();
+  if (/iphone|ipod/.test(ua) || isIpad()) return 'ios';
+  if (/android/.test(ua)) return 'android';
+  if (/mac os x/.test(ua)) return 'macos';
+  if (/windows/.test(ua)) return 'windows';
+  if (/linux/.test(ua)) return 'linux';
+  return 'web';
+}
+
+/** A name people recognise in the PC's device list, unlike `navigator.platform` ("Linux armv8l"). */
+export function defaultDeviceName(): string {
+  switch (detectClientOs()) {
+    case 'ios':
+      return isIpad() ? 'iPad' : 'iPhone';
+    case 'android': {
+      const model = /Android [^;)]*; ([^;)]+)/.exec(navigator.userAgent)?.[1];
+      const name = model?.replace(/ Build\/.*$/, '').trim();
+      return name && name !== 'K' ? name : 'Android';
+    }
+    case 'macos':
+      return 'Mac';
+    case 'windows':
+      return 'Windows PC';
+    case 'linux':
+      return 'Linux PC';
+    default:
+      return 'Web Browser';
+  }
+}
+
 export function getSavedDeviceName(): string {
-  return localStorage.getItem('link_device_name') || navigator.platform || 'Web Viewer';
+  return localStorage.getItem('link_device_name') || defaultDeviceName();
+}
+
+export function setSavedDeviceName(name: string): void {
+  localStorage.setItem('link_device_name', name);
 }
 
 export function getSavedToken(): string | null {
@@ -182,53 +228,112 @@ export function setSavedToken(token: string | null): void {
   }
 }
 
-export function detectClientOs(): string {
-  const ua = navigator.userAgent.toLowerCase();
-  if (/iphone|ipad|ipod/.test(ua)) return 'ios';
-  if (/android/.test(ua)) return 'android';
-  if (/mac os x/.test(ua)) return 'macos';
-  if (/windows/.test(ua)) return 'windows';
-  if (/linux/.test(ua)) return 'linux';
-  return 'web';
-}
-
 export function authQueryUrl(path: string): string {
   const token = getSavedToken() || '';
   const sep = path.includes('?') ? '&' : '?';
   return `${path}${sep}token=${encodeURIComponent(token)}`;
 }
 
-export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers || {});
-  const token = getSavedToken();
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
+/** A request that the host refused (`status` is the HTTP code) or never answered (`status` 0). */
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'ApiError';
   }
+}
+
+let loginRejectedHandler: (() => void) | null = null;
+
+/** Runs when the host has answered 401 and no newer login is saved. May run more than once. */
+export function setLoginRejectedHandler(handler: () => void): void {
+  loginRejectedHandler = handler;
+}
+
+/**
+ * The only place that forgets a login on its own: the host has answered 401 to it. A newer login
+ * that was saved while the request was on its way stays.
+ */
+function forgetRejectedToken(rejected: string | null): void {
+  if (rejected && rejected === getSavedToken()) setSavedToken(null);
+}
+
+async function send(url: string, init: RequestInit, token: string | null): Promise<Response> {
+  const headers = new Headers(init.headers || {});
+  if (token) headers.set('Authorization', `Bearer ${token}`);
   if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-
-  const res = await fetch(url, { ...init, headers });
-  if (res.status === 401) {
-    setSavedToken(null);
-    throw new Error('UNAUTHORIZED');
+  try {
+    return await fetch(url, { ...init, headers });
+  } catch {
+    throw new ApiError(0, 'The PC did not answer');
   }
+}
+
+/** The host's own explanation: `{"error": "…"}`, or the plain body. */
+export function errorMessageFrom(body: string, status: number): string {
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown };
+    if (parsed.error) return String(parsed.error);
+  } catch {
+    // Not JSON: use the text as it is.
+  }
+  return body.trim().slice(0, 300) || `HTTP ${status}`;
+}
+
+async function readBody<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    const txt = await res.text();
-    let msg = txt;
-    try {
-      const parsed = JSON.parse(txt);
-      if (parsed.error) msg = parsed.error;
-    } catch {
-      // keep raw text
-    }
-    throw new Error(msg || `HTTP ${res.status}`);
+    throw new ApiError(res.status, errorMessageFrom(await res.text().catch(() => ''), res.status));
   }
   const ct = res.headers.get('content-type') || '';
-  if (ct.includes('application/json')) {
-    return (await res.json()) as T;
+  return (ct.includes('application/json') ? await res.json() : await res.text()) as T;
+}
+
+async function sendWithLogin(url: string, init: RequestInit): Promise<Response> {
+  const token = getSavedToken();
+  const res = await send(url, init, token);
+  if (res.status === 401) {
+    forgetRejectedToken(token);
+    if (!getSavedToken()) loginRejectedHandler?.();
+    throw new ApiError(401, 'Unauthorized');
   }
-  return (await res.text()) as unknown as T;
+  return res;
+}
+
+export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
+  return readBody<T>(await sendWithLogin(url, init));
+}
+
+export type HostProbe =
+  | { kind: 'ok' | 'remote_disabled'; host: HostInfo }
+  | { kind: 'unauthorized' }
+  | { kind: 'unreachable' };
+
+/**
+ * Finds out why a connection failed, which browsers do not tell for WebSockets. A host that is
+ * still starting (5xx) counts as unreachable, so that callers keep trying.
+ */
+export async function probeHost(timeoutMs = 4000): Promise<HostProbe> {
+  const abort = new AbortController();
+  const timer = window.setTimeout(() => abort.abort(), timeoutMs);
+  const token = getSavedToken();
+  try {
+    const res = await send('/api/host', { signal: abort.signal, cache: 'no-store' }, token);
+    if (res.status === 401) {
+      forgetRejectedToken(token);
+      return { kind: 'unauthorized' };
+    }
+    const host = await readBody<HostInfo>(res);
+    if (!host?.permissions) return { kind: 'unreachable' };
+    return { kind: host.permissions.allow_remote ? 'ok' : 'remote_disabled', host };
+  } catch {
+    return { kind: 'unreachable' };
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 export interface PairResponse {
@@ -238,8 +343,10 @@ export interface PairResponse {
   host?: HostInfo;
 }
 
+// Pairing calls carry no login: a 401 there means "wrong code", never "login expired".
+
 export async function pairWithCode(code: string, deviceName: string): Promise<PairResponse> {
-  return apiFetch<PairResponse>('/api/auth/pair', {
+  const init: RequestInit = {
     method: 'POST',
     body: JSON.stringify({
       code,
@@ -247,11 +354,13 @@ export async function pairWithCode(code: string, deviceName: string): Promise<Pa
       device_name: deviceName,
       os: detectClientOs(),
     }),
-  });
+  };
+  return readBody<PairResponse>(await send('/api/auth/pair', init, null));
 }
 
 export async function pollApproval(requestId: string): Promise<PairResponse> {
-  return apiFetch<PairResponse>(`/api/auth/pair/status?request_id=${encodeURIComponent(requestId)}`);
+  const url = `/api/auth/pair/status?request_id=${encodeURIComponent(requestId)}`;
+  return readBody<PairResponse>(await send(url, { cache: 'no-store' }, null));
 }
 
 export async function fetchHostInfo(): Promise<HostInfo> {
@@ -294,6 +403,47 @@ export async function kickSession(sessionId: string): Promise<unknown> {
   });
 }
 
+const PREVIEW_BYTES = 64 * 1024;
+
+export interface TextPreview {
+  text: string;
+  truncated: boolean;
+}
+
+/** Loads the beginning of a text file. `legacyEncoding` is used when the file is not UTF-8. */
+export async function fetchTextPreview(
+  path: string,
+  size: number,
+  legacyEncoding: string,
+): Promise<TextPreview> {
+  // A range on an empty file is answered with 416.
+  if (size === 0) return { text: '', truncated: false };
+  const res = await sendWithLogin(`/api/files/download?path=${encodeURIComponent(path)}`, {
+    headers: { Range: `bytes=0-${PREVIEW_BYTES - 1}` },
+  });
+  if (!res.ok) await readBody(res);
+  const bytes = new Uint8Array(await res.arrayBuffer()).subarray(0, PREVIEW_BYTES);
+  const truncated = size > bytes.byteLength;
+  return { text: decodeText(bytes, truncated, legacyEncoding), truncated };
+}
+
+function decodeText(bytes: Uint8Array, truncated: boolean, legacyEncoding: string): string {
+  // `stream` keeps a character that was cut off at the end from counting as an error.
+  const opts = { stream: truncated };
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes, opts);
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes, opts);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes, opts);
+  } catch {
+    return new TextDecoder(legacyEncoding).decode(bytes, opts);
+  }
+}
+
+/** The last part of a path of the PC, with either kind of slash. */
+export function baseName(path: string): string {
+  return path.split(/[/\\]+/).filter(Boolean).pop() ?? path;
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   const units = ['KB', 'MB', 'GB', 'TB'];
@@ -316,8 +466,8 @@ export function formatDuration(sec?: number): string {
   return `${m}:${String(r).padStart(2, '0')}`;
 }
 
-export function escapeHtml(s: string): string {
-  return s.replace(
+export function escapeHtml(s: unknown): string {
+  return String(s ?? '').replace(
     /[&<>"']/g,
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] || c),
   );

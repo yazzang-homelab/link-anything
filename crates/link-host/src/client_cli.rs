@@ -1,16 +1,23 @@
-use std::io::{self, Write};
+use std::collections::HashSet;
+use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use link_capture::diagnose_system;
-use link_protocol::{normalize_pairing_code, HostInfo, OsKind, SignalingMessage};
+use link_protocol::{normalize_pairing_code, HostInfo, OsKind, PendingApproval, SignalingMessage};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_tungstenite::{connect_async, tungstenite::Message as TMsg};
 
+use crate::auth::AuthManager;
 use crate::config::HostStore;
 use crate::discovery::discover_lan_hosts;
+use crate::known_hosts::Unreachable;
+use crate::local_admin::LocalAdminClient;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct PairApiResp {
@@ -38,11 +45,15 @@ pub(crate) async fn parse_api_json<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// For one question to the host.
+pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub async fn run_connect(
     target: &str,
     relay_url: Option<&str>,
     code_override: Option<&str>,
     open_browser: bool,
+    forget_certificate: bool,
 ) -> Result<()> {
     let store = HostStore::load_or_init(None)?;
 
@@ -59,19 +70,35 @@ pub async fn run_connect(
             public_key: store.identity.public_key_b64.clone(),
         };
         ws.send(TMsg::Text(serde_json::to_string(&join)?)).await?;
-        println!("Connected to signaling room {norm}. Waiting for peer signaling response...");
-        if let Some(Ok(TMsg::Text(txt))) = ws.next().await {
-            println!("Relay message: {txt}");
-        }
-        return Ok(());
+        return match tokio::time::timeout(API_TIMEOUT, ws.next()).await {
+            Ok(Some(Ok(TMsg::Text(txt)))) => match serde_json::from_str(&txt)? {
+                SignalingMessage::RelayError { message, .. } => bail!("{message}"),
+                _ => {
+                    println!(
+                        "The relay works and that host is reachable through it. Showing its screen \
+                         through a relay is not possible yet: use a direct address or Tailscale."
+                    );
+                    Ok(())
+                }
+            },
+            _ => bail!("no answer from the relay"),
+        };
     }
 
     let base_url = resolve_target_url(target)?;
     println!("Connecting to {base_url}...");
 
+    let hosts = &store.known_hosts;
+    if forget_certificate {
+        hosts.forget(&base_url);
+    }
     let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .use_preconfigured_tls(hosts.tls_config(&base_url))
         .build()?;
+    let base_url = hosts.find(&client, &base_url).await.map_err(|e| match e {
+        Unreachable::NoAnswer(_) => e.into(),
+        _ => anyhow!("{e}. If you know why, repeat with --forget-certificate"),
+    })?;
 
     // Try Ed25519 trusted-device login first, fallback to 10-digit pairing code.
     let token = match try_ed25519_login(&client, &base_url, &store).await {
@@ -88,6 +115,7 @@ pub async fn run_connect(
     let info: HostInfo = client
         .get(format!("{base_url}/api/host"))
         .bearer_auth(&token)
+        .timeout(API_TIMEOUT)
         .send()
         .await?
         .error_for_status()?
@@ -137,6 +165,7 @@ pub(crate) async fn try_ed25519_login(
     let resp = client
         .post(format!("{base_url}/api/auth/challenge"))
         .json(&json!({ "device_id": store.identity.device_id }))
+        .timeout(API_TIMEOUT)
         .send()
         .await?;
     let ch_res: serde_json::Value = parse_api_json(resp).await?;
@@ -153,6 +182,7 @@ pub(crate) async fn try_ed25519_login(
             "challenge_b64": challenge,
             "signature_b64": sig,
         }))
+        .timeout(API_TIMEOUT)
         .send()
         .await?;
     let ver: PairApiResp = parse_api_json(ver_resp).await?;
@@ -176,6 +206,7 @@ pub(crate) async fn submit_pair_request(
             "os": OsKind::current_host(),
             "public_key_b64": store.identity.public_key_b64,
         }))
+        .timeout(API_TIMEOUT)
         .send()
         .await?;
     parse_api_json(resp).await
@@ -190,6 +221,7 @@ pub(crate) async fn poll_pair_status_once(
         .get(format!(
             "{base_url}/api/auth/pair/status?request_id={request_id}"
         ))
+        .timeout(API_TIMEOUT)
         .send()
         .await?;
     parse_api_json(resp).await
@@ -224,7 +256,9 @@ fn prompt_line(prompt: &str) -> Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
     let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
+    if io::stdin().read_line(&mut line)? == 0 {
+        bail!("no more input");
+    }
     Ok(line.trim().to_string())
 }
 
@@ -237,26 +271,86 @@ pub(crate) fn open_in_browser(url: &str) {
     let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
 }
 
-pub fn run_devices(scan: bool, revoke: Option<&str>) -> Result<()> {
-    let store = HostStore::load_or_init(None)?;
-    if let Some(id) = revoke {
-        let mut list = store.trusted_devices.write().expect("trusted lock");
-        let before = list.len();
-        list.retain(|d| d.device_id != id);
-        let removed = list.len() != before;
-        drop(list);
-        if removed {
-            store.save_trusted()?;
-            println!("Revoked trusted device: {id}");
-        } else {
-            println!("Device not found: {id}");
+#[derive(Debug, Default)]
+pub struct DevicesOptions {
+    pub scan: bool,
+    pub code: bool,
+    pub approve: Option<String>,
+    pub deny: Option<String>,
+    pub revoke: Option<String>,
+    pub config_dir: Option<PathBuf>,
+}
+
+/// Finds the one entry the user meant by its id or device name, or by the start of either.
+fn pick<'a, T>(entries: &'a [T], wanted: &str, names: fn(&T) -> [&str; 2]) -> Result<&'a T> {
+    let wanted_lower = wanted.to_lowercase();
+    let matching = |test: fn(&str, &str) -> bool| -> Vec<&'a T> {
+        let is_match = |e: &&T| {
+            names(e)
+                .iter()
+                .any(|n| test(&n.to_lowercase(), &wanted_lower))
+        };
+        entries.iter().filter(is_match).collect()
+    };
+    let mut found = matching(|name, wanted| name == wanted);
+    if found.is_empty() {
+        found = matching(|name, wanted| name.starts_with(wanted));
+    }
+    match found[..] {
+        [only] => Ok(only),
+        [] => bail!("No device matches {wanted:?}"),
+        _ => bail!("{wanted:?} matches several devices; use the id"),
+    }
+}
+
+fn pick_request<'a>(pending: &'a [PendingApproval], wanted: &str) -> Result<&'a PendingApproval> {
+    if wanted == "last" {
+        return pending.last().context("No device is waiting for approval");
+    }
+    pick(pending, wanted, |p| [&p.request_id, &p.device_name])
+}
+
+pub async fn run_devices(opts: DevicesOptions) -> Result<()> {
+    let store = HostStore::load_or_init(opts.config_dir)?;
+    let running = LocalAdminClient::connect(&store.config_dir).await;
+
+    if opts.code || opts.approve.is_some() || opts.deny.is_some() {
+        let host = running
+            .as_ref()
+            .context("No host is running on this computer with these settings")?;
+        if opts.code {
+            println!("{}", host.pairing_code().await?);
+        }
+        for (wanted, approved) in [(opts.approve, true), (opts.deny, false)] {
+            let Some(wanted) = wanted else { continue };
+            let pending = host.pending().await?;
+            let req = pick_request(&pending, &wanted)?;
+            host.decide(&req.request_id, approved).await?;
+            println!(
+                "{} {} ({})",
+                if approved { "Approved" } else { "Denied" },
+                req.device_name,
+                req.remote_addr
+            );
         }
         return Ok(());
     }
 
-    if scan {
+    if let Some(wanted) = opts.revoke {
+        let trusted = store.trusted_devices.read().expect("trusted lock").clone();
+        let device = pick(&trusted, &wanted, |d| [&d.device_id, &d.name])?;
+        if let Some(host) = &running {
+            host.revoke(&device.device_id).await?;
+        } else {
+            AuthManager::new(Arc::clone(&store)).revoke_device(&device.device_id);
+        }
+        println!("Removed {} ({})", device.name, device.device_id);
+        return Ok(());
+    }
+
+    if opts.scan {
         println!("Scanning LAN for _link-anything._tcp.local. hosts...");
-        let hosts = discover_lan_hosts(1500);
+        let hosts = tokio::task::spawn_blocking(|| discover_lan_hosts(1500)).await?;
         if hosts.is_empty() {
             println!("No LAN hosts discovered.");
         } else {
@@ -276,21 +370,67 @@ pub fn run_devices(scan: bool, revoke: Option<&str>) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(host) = &running {
+        for p in host.pending().await? {
+            println!(
+                "Waiting for approval: {} ({:?}) from {}  id={}",
+                p.device_name,
+                p.os,
+                p.remote_addr,
+                &p.request_id[..8.min(p.request_id.len())]
+            );
+        }
+    }
+
     let list = store.trusted_devices.read().expect("trusted lock").clone();
     if list.is_empty() {
         println!("No trusted devices registered.");
     } else {
         for d in list {
             println!(
-                "  {} ({:?})  id={}  fp={}",
+                "  {} ({:?}){}  id={}  fp={}",
                 d.name,
                 d.os,
+                if d.view_only { "  view-only" } else { "" },
                 d.device_id,
                 &d.fingerprint[..12.min(d.fingerprint.len())]
             );
         }
     }
     Ok(())
+}
+
+/// Asks on the host's terminal whether to let a new device in, so a computer without the desktop app
+/// can accept its first device. Does nothing when nobody is at a terminal (services, pipes).
+pub fn spawn_terminal_approver(auth: Arc<AuthManager>) {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut asked = HashSet::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(400));
+            for req in auth.pending_approvals() {
+                if !asked.insert(req.request_id.clone()) {
+                    continue;
+                }
+                let question = format!(
+                    "\nAllow {} ({:?}, {}) to use this computer? [y/N] ",
+                    req.device_name, req.os, req.remote_addr
+                );
+                // End of input: nobody can answer any more.
+                let Ok(answer) = prompt_line(&question) else {
+                    return;
+                };
+                let yes = matches!(answer.to_lowercase().as_str(), "y" | "yes");
+                match auth.decide_approval(&req.request_id, yes) {
+                    Ok(()) if yes => println!("Allowed {}.", req.device_name),
+                    Ok(()) => println!("Refused {}.", req.device_name),
+                    Err((_, why)) => println!("{why}"),
+                }
+            }
+        }
+    });
 }
 
 pub fn run_doctor() {
@@ -328,5 +468,26 @@ pub fn run_doctor() {
         for h in rep.hints {
             println!("  * {h}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_is_found_by_id_name_or_the_start_of_either() {
+        let devices = [
+            ["a1f0", "iPhone"],
+            ["b2e0", "iPhone 15"],
+            ["b3d0", "거실 태블릿"],
+        ];
+        let pick = |wanted| pick(&devices, wanted, |d| *d).ok().map(|d| d[0]);
+        assert_eq!(pick("b2e0"), Some("b2e0"));
+        assert_eq!(pick("iphone"), Some("a1f0"));
+        assert_eq!(pick("iphone 1"), Some("b2e0"));
+        assert_eq!(pick("거실"), Some("b3d0"));
+        assert_eq!(pick("b"), None, "matches two");
+        assert_eq!(pick("ipad"), None);
     }
 }

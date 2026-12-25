@@ -1,49 +1,58 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Link Anything</string>
-    <string name="tagline">Remote desktop, files and video for every device you own. No cloud, no accounts.</string>
+    <string name="tagline">Your PC on this device: screen, files and videos. No cloud, no account.</string>
 
-    <string name="connect_title">Connect to a host</string>
-    <string name="connect_hint">IP or URL — e.g. 192.168.0.10</string>
+    <string name="setup_title">First time here?</string>
+    <string name="setup_step_1">1. Install Link Anything on your PC and choose “Start sharing”. It is free for Windows, macOS and Linux.</string>
+    <string name="setup_step_2">2. Scan the QR code in its window with this device.</string>
+    <string name="setup_step_3">3. Approve this device on the PC. From then on it connects right away.</string>
+    <string name="setup_share">Send the download link to my PC</string>
+    <string name="pc_version">Link Anything for PC</string>
+    <string name="connect_title">Connect to a PC</string>
+    <string name="connect_or">Or enter its address</string>
+    <string name="connect_hint">e.g. 192.168.0.10</string>
     <string name="connect_button">Connect</string>
     <string name="scan_qr">Scan QR code</string>
-    <string name="connect_help">After connecting, pair with the 10-digit code shown on the host.</string>
+    <string name="connect_help">The QR code and the address are in the Link Anything window on the PC.</string>
 
-    <string name="section_lan">On this network</string>
-    <string name="section_recent">Recent hosts</string>
-    <string name="lan_scanning">Searching for Link Anything hosts…</string>
-    <string name="lan_empty">No hosts found yet. Start the host on the same Wi-Fi, or enter its address (LAN or Tailscale IP) above.</string>
-    <string name="recent_empty">Hosts you connect to will appear here.</string>
+    <string name="section_lan">PCs on this network</string>
+    <string name="section_recent">Recent PCs</string>
+    <string name="lan_scanning">Looking for PCs…</string>
+    <string name="lan_empty">No PC found yet. It has to be on the same Wi-Fi, with sharing started in Link Anything. With Tailscale, scan the QR code or enter the address.</string>
+    <string name="recent_empty">PCs you connect to appear here.</string>
+    <string name="host_online">On</string>
+    <string name="host_offline">No answer</string>
     <string name="tls_badge">TLS</string>
     <string name="privacy_policy">Privacy policy</string>
     <string name="version_label">Version %1$s</string>
 
-    <string name="invalid_address">Enter a valid host address, e.g. 192.168.0.10:8484</string>
-    <string name="pairing_code_entered">That looks like a pairing code. Enter the host address first — you will type the code after connecting.</string>
-    <string name="qr_prompt">Point the camera at the QR code shown by the Link Anything host</string>
-    <string name="qr_invalid">This QR code does not contain a Link Anything host address.</string>
+    <string name="invalid_address">Enter the address of the PC, e.g. 192.168.0.10:8484</string>
+    <string name="pairing_code_entered">This is the pairing code. Enter the address of the PC first; the code comes after that.</string>
+    <string name="qr_prompt">Point the camera at the QR code in the Link Anything window on the PC</string>
+    <string name="qr_invalid">This QR code has no address of a PC.</string>
 
-    <string name="recent_remove">Remove from recent hosts</string>
+    <string name="recent_remove">Remove from the list</string>
     <string name="recent_forget_cert">Forget trusted certificate</string>
     <string name="recent_removed">Removed %1$s</string>
     <string name="cert_forgotten">Certificate for %1$s forgotten</string>
 
     <string name="viewer_connecting">Connecting to %1$s…</string>
-    <string name="viewer_error_title">Can\'t reach the host</string>
-    <string name="viewer_error_body">%1$s\n\nMake sure Link Anything is running on the host and that this device can reach it (same Wi-Fi, Tailscale or VPN).</string>
-    <string name="viewer_cert_rejected">The host\'s certificate was not trusted.</string>
+    <string name="viewer_error_title">Can’t reach the PC</string>
+    <string name="viewer_error_body">Is the PC on and is Link Anything sharing? Are both on the same Wi-Fi, or is Tailscale on?\n\nThis page connects by itself as soon as the PC answers.\n\n%1$s</string>
+    <string name="viewer_cert_rejected">The certificate of the PC was not trusted.</string>
     <string name="retry">Retry</string>
-    <string name="back_to_hosts">Back to hosts</string>
+    <string name="back_to_hosts">Back to the list</string>
     <string name="leave_title">Disconnect?</string>
-    <string name="leave_body">Return to the host list? The remote session will be closed.</string>
+    <string name="leave_body">You return to the list of PCs.</string>
     <string name="leave_confirm">Disconnect</string>
     <string name="cancel">Cancel</string>
 
-    <string name="tls_title">Untrusted certificate</string>
-    <string name="tls_body">%1$s presented a certificate that Android does not trust — typically the self-signed certificate of a host started with TLS enabled.\n\nOnly continue if this is your own host on a network you trust.\n\nSHA-256 fingerprint:\n%2$s</string>
-    <string name="tls_trust">Trust this host</string>
+    <string name="tls_title">Is this your PC?</string>
+    <string name="tls_body">%1$s encrypts the connection with a certificate it made itself, so Android cannot check whose it is. That is normal for Link Anything with TLS.\n\nContinue only if this is your PC. The app remembers the certificate and warns you if it changes.\n\nSHA-256 fingerprint:\n%2$s</string>
+    <string name="tls_trust">Yes, connect</string>
     <string name="tls_changed_title">Certificate changed</string>
-    <string name="tls_changed_body">The certificate of %1$s no longer matches the one you trusted before. The host may have regenerated it — or someone may be intercepting the connection.\n\nNew SHA-256 fingerprint:\n%2$s</string>
+    <string name="tls_changed_body">The certificate of %1$s is not the one you trusted before. Either Link Anything was set up again on the PC, or someone is intercepting the connection.\n\nNew SHA-256 fingerprint:\n%2$s</string>
     <string name="tls_trust_new">Trust new certificate</string>
 
     <string name="file_chooser_title">Choose files to upload</string>

@@ -1,31 +1,37 @@
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use link_capture::scroll::copy_within;
 use link_protocol::{
     decode_binary_input_ack, encode_binary_input, ArbitrationPolicy, BinaryInputFrame,
-    BinaryInputPayload, ControlMessage, DisplayInfo, FileListResponse, HostInfo,
-    HostSessionSummary, InputEvent, InputRole, KeyModifiers, MouseBtn, OsKind, QualityPreset,
+    BinaryInputPayload, CaptureState, ControlMessage, DisplayInfo, HostInfo, HostSessionSummary,
+    InputEvent, InputRole, KeyModifiers, MouseBtn, OsKind, QualityPreset, SessionEndReason,
     StreamStats, TransportMode,
 };
 use openh264::decoder::Decoder as OpenH264Decoder;
 use openh264::formats::YUVSource;
-use serde_json::json;
 use tokio::sync::{mpsc, Notify};
-use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::Message as TMsg};
+use tokio_tungstenite::{
+    connect_async_tls_with_config,
+    tungstenite::{error::ProtocolError, Error as WsError, Message as TMsg},
+    Connector,
+};
 
 use crate::client_cli::{
-    parse_api_json, poll_pair_status_once, submit_pair_request, try_ed25519_login,
+    parse_api_json, poll_pair_status_once, submit_pair_request, try_ed25519_login, API_TIMEOUT,
 };
-use crate::config::{default_home_dir, HostStore};
+use crate::config::HostStore;
+use crate::known_hosts::Unreachable;
 
 use super::gl_video::{VideoFrameData, YuvColorSpace, YuvFrame};
+use super::host_api::HostApi;
+use super::i18n::{t, tf};
 
-const MAX_VIDEO_QUEUE_LEN: usize = 12;
+const MAX_VIDEO_QUEUE_LEN: usize = 3;
 
 #[derive(Clone)]
 pub struct DecodedFrame {
@@ -48,12 +54,50 @@ pub struct SessionStateSnapshot {
     pub viewer_count: usize,
 }
 
+/// Why there is no fresh picture, or `None` while the host is sending one.
+pub fn capture_state_text(state: CaptureState) -> Option<&'static str> {
+    match state {
+        CaptureState::Live => None,
+        CaptureState::Locked => Some(t("상대 PC가 잠겨 있습니다. 잠금을 풀면 화면이 나옵니다.")),
+        CaptureState::AwaitingPermission => Some(t(
+            "상대 PC에 화면 공유를 허용할지 묻는 창이 떠 있습니다. 허용해 주세요.",
+        )),
+        CaptureState::Denied => Some(t(
+            "상대 PC에서 화면 공유를 거부했습니다. 다시 연결하면 한 번 더 묻습니다.",
+        )),
+        CaptureState::Unavailable => Some(t(
+            "상대 PC의 화면을 가져오지 못하고 있습니다. 자동으로 다시 시도합니다.",
+        )),
+    }
+}
+
+fn session_end_text(reason: SessionEndReason) -> &'static str {
+    match reason {
+        SessionEndReason::Kicked => t("상대 PC에서 이 연결을 끝냈습니다."),
+        SessionEndReason::Revoked => {
+            t("상대 PC에서 이 기기의 등록을 해제했습니다. 다시 연결하려면 새 코드가 필요합니다.")
+        }
+        SessionEndReason::RemoteDisabled => t("상대 PC에서 원격 화면을 껐습니다."),
+    }
+}
+
+fn connection_lost() -> String {
+    t("상대 PC와의 연결이 끊어졌습니다. 상대 PC가 꺼졌거나 네트워크가 끊겼을 수 있습니다.").into()
+}
+
 #[derive(Debug, Clone)]
 pub enum ViewerPhase {
     Disconnected,
     Connecting(String),
-    WaitingApproval { request_id: String },
+    WaitingApproval {
+        request_id: String,
+    },
     Connected(HostInfo),
+    /// The computer at this address is not certain to be the one it was before.
+    NotTrusted {
+        url: String,
+        reason: &'static str,
+    },
     Error(String),
 }
 
@@ -85,6 +129,10 @@ enum ClientReliableInput {
         text: String,
     },
     ImeToggle,
+    ClipboardSet {
+        text: String,
+    },
+    ClipboardReadback,
 }
 
 pub struct ClientInputQueue {
@@ -162,6 +210,10 @@ impl ClientInputQueue {
                     },
                     ClientReliableInput::Text { text } => BinaryInputPayload::Text { text },
                     ClientReliableInput::ImeToggle => BinaryInputPayload::ImeToggle,
+                    ClientReliableInput::ClipboardSet { text } => {
+                        BinaryInputPayload::ClipboardSet { text }
+                    }
+                    ClientReliableInput::ClipboardReadback => BinaryInputPayload::ClipboardReadback,
                 });
             }
         }
@@ -196,12 +248,14 @@ pub struct RemoteSessionHandle {
     pub stats: Arc<Mutex<Option<StreamStats>>>,
     pub session_state: Arc<Mutex<Option<SessionStateSnapshot>>>,
     pub viewers_summary: Arc<Mutex<Option<HostSessionSummary>>>,
+    pub capture_state: Arc<Mutex<CaptureState>>,
     pub displays: Arc<Mutex<Vec<DisplayInfo>>>,
     pub active_display: Arc<Mutex<Option<String>>>,
     pub clipboard_from_host: Arc<Mutex<Option<String>>>,
     pub control_telemetry: Arc<Mutex<ControlTelemetry>>,
     pub input_queue: Arc<ClientInputQueue>,
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
+    client: reqwest::Client,
     pub base_url: String,
     resolved_base_url: Arc<Mutex<String>>,
     pub token: Arc<Mutex<Option<String>>>,
@@ -269,12 +323,14 @@ impl RemoteSessionHandle {
             stats: Arc::new(Mutex::new(None)),
             session_state: Arc::new(Mutex::new(None)),
             viewers_summary: Arc::new(Mutex::new(None)),
+            capture_state: Arc::default(),
             displays: Arc::new(Mutex::new(Vec::new())),
             active_display: Arc::new(Mutex::new(None)),
             clipboard_from_host: Arc::new(Mutex::new(None)),
             control_telemetry: Arc::new(Mutex::new(ControlTelemetry::default())),
             input_queue: Arc::new(ClientInputQueue::new()),
             control_tx,
+            client: reqwest::Client::new(),
             base_url: "http://127.0.0.1:9999".to_string(),
             resolved_base_url: Arc::new(Mutex::new("http://127.0.0.1:9999".to_string())),
             token: Arc::new(Mutex::new(Some("test-token".to_string()))),
@@ -292,6 +348,20 @@ impl RemoteSessionHandle {
     pub fn send_ime_toggle(&self) {
         self.input_queue
             .push_reliable(ClientReliableInput::ImeToggle);
+    }
+
+    /// Publishes viewer clipboard text to the host ahead of any later key in the same ordered
+    /// input stream, so a forwarded paste shortcut pastes exactly this text.
+    pub fn send_clipboard_set(&self, text: String) {
+        self.input_queue
+            .push_reliable(ClientReliableInput::ClipboardSet { text });
+    }
+
+    /// Requests the host clipboard after every earlier queued input (e.g. a forwarded copy
+    /// shortcut) was injected; the reply arrives as `clipboard_data`.
+    pub fn request_clipboard_readback(&self) {
+        self.input_queue
+            .push_reliable(ClientReliableInput::ClipboardReadback);
     }
 
     pub fn select_display(&self, id: String) {
@@ -361,8 +431,14 @@ impl RemoteSessionHandle {
         self.notify_stop.notify_waiters();
     }
 
-    pub fn current_token(&self) -> Option<String> {
-        self.token.lock().ok().and_then(|g| g.clone())
+    /// `None` until this device is signed in.
+    pub fn api(&self) -> Option<HostApi> {
+        let token = self.token.lock().ok()?.clone()?;
+        Some(HostApi::new(
+            self.client.clone(),
+            self.current_base_url(),
+            token,
+        ))
     }
 
     pub fn current_base_url(&self) -> String {
@@ -412,46 +488,6 @@ pub fn normalize_target_url(raw: &str) -> Result<String> {
     Ok(format!("http://{trimmed}:8484"))
 }
 
-pub fn alternate_scheme_url(base_url: &str) -> Option<String> {
-    if let Some(rest) = base_url.strip_prefix("https://") {
-        Some(format!("http://{rest}"))
-    } else {
-        base_url
-            .strip_prefix("http://")
-            .map(|rest| format!("https://{rest}"))
-    }
-}
-
-async fn resolve_reachable_base_url(client: &reqwest::Client, initial_url: &str) -> Result<String> {
-    let first_err = match client
-        .get(format!("{initial_url}/api/health"))
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => return Ok(initial_url.to_string()),
-        Ok(resp) => format!("HTTP {}", resp.status()),
-        Err(e) => e.to_string(),
-    };
-
-    if let Some(alt_url) = alternate_scheme_url(initial_url) {
-        if let Ok(resp) = client
-            .get(format!("{alt_url}/api/health"))
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                return Ok(alt_url);
-            }
-        }
-    }
-
-    bail!(
-        "호스트에 연결할 수 없습니다 ({initial_url}) — 상대 PC에서 Link Anything 호스트가 실행 중인지, 네트워크/방화벽을 확인하세요. ({first_err})"
-    )
-}
-
 pub fn to_ws_url(base_url: &str, token: &str) -> String {
     let ws_base = if let Some(rest) = base_url.strip_prefix("https://") {
         format!("wss://{rest}")
@@ -479,11 +515,35 @@ pub fn to_control_ws_url(base_url: &str, token: &str, session_id: Option<&str>) 
     }
 }
 
-pub(crate) fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .danger_accept_invalid_certs(true)
-        .build()?)
+pub fn is_recoverable_ws_error(err: &WsError) -> bool {
+    match err {
+        WsError::Io(io_err) => {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::TimedOut
+            ) {
+                return true;
+            }
+            let msg = io_err.to_string();
+            msg.contains("close_notify") || msg.contains("unexpected-eof")
+        }
+        WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+        _ => false,
+    }
+}
+
+pub fn format_ws_stream_error(err: &WsError) -> String {
+    let text = err.to_string();
+    // The text of rustls for a missing goodbye is a link to its documentation.
+    if is_recoverable_ws_error(err) || text.contains("docs.rs/rustls") {
+        connection_lost()
+    } else {
+        tf!("연결에 문제가 생겼습니다: {error}", error = text)
+    }
 }
 
 pub fn build_viewer_hello(
@@ -497,6 +557,7 @@ pub fn build_viewer_hello(
         os: Some(OsKind::current_host()),
         supports_h264: true,
         supports_tile: true,
+        supports_tile_moves: true,
         preferred_transport: Some(preferred_transport),
         audio_only: false,
     }
@@ -511,6 +572,14 @@ pub fn connect_remote_session(
     preferred_transport: TransportMode,
 ) -> Result<RemoteSessionHandle> {
     let base_url = normalize_target_url(&raw_target)?;
+    let hosts = Arc::clone(&store.known_hosts);
+    let tls = hosts.tls_config(&base_url);
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30))
+        .use_preconfigured_tls(tls.clone())
+        .build()?;
+    let connector = Connector::Rustls(Arc::new(tls));
     let resolved_base_url = Arc::new(Mutex::new(base_url.clone()));
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let phase = Arc::new(Mutex::new(ViewerPhase::Connecting(base_url.clone())));
@@ -518,6 +587,7 @@ pub fn connect_remote_session(
     let stats = Arc::new(Mutex::new(None));
     let session_state = Arc::new(Mutex::new(None));
     let viewers_summary = Arc::new(Mutex::new(None));
+    let capture_state: Arc<Mutex<CaptureState>> = Arc::default();
     let displays_slot = Arc::new(Mutex::new(Vec::new()));
     let active_display = Arc::new(Mutex::new(None));
     let clipboard_from_host = Arc::new(Mutex::new(None));
@@ -533,12 +603,14 @@ pub fn connect_remote_session(
         stats: Arc::clone(&stats),
         session_state: Arc::clone(&session_state),
         viewers_summary: Arc::clone(&viewers_summary),
+        capture_state: Arc::clone(&capture_state),
         displays: Arc::clone(&displays_slot),
         active_display: Arc::clone(&active_display),
         clipboard_from_host: Arc::clone(&clipboard_from_host),
         control_telemetry: Arc::clone(&control_telemetry),
         input_queue: Arc::clone(&input_queue),
         control_tx: control_tx.clone(),
+        client: client.clone(),
         base_url: base_url.clone(),
         resolved_base_url: Arc::clone(&resolved_base_url),
         token: Arc::clone(&token_slot),
@@ -554,19 +626,11 @@ pub fn connect_remote_session(
         .unwrap_or_else(|_| "Desktop Viewer".to_string());
 
     rt.spawn(async move {
-        let client = match build_http_client(15) {
-            Ok(c) => c,
-            Err(e) => {
-                set_phase(&phase, ViewerPhase::Error(e.to_string()), &ctx);
-                return;
-            }
-        };
-
-        let active_url = match resolve_reachable_base_url(&client, &base_url).await {
+        let mut active_url = match hosts.find(&client, &base_url).await {
             Ok(url) => url,
             Err(e) => {
                 if !shutdown.load(Ordering::Relaxed) {
-                    set_phase(&phase, ViewerPhase::Error(e.to_string()), &ctx);
+                    set_phase(&phase, unreachable_phase(e, &base_url), &ctx);
                 }
                 return;
             }
@@ -581,7 +645,7 @@ pub fn connect_remote_session(
         let auth_res =
             authenticate_viewer(&client, &active_url, &store, &code, &phase, &shutdown, &ctx).await;
 
-        let session_token = match auth_res {
+        let mut session_token = match auth_res {
             Ok(tk) => tk,
             Err(e) => {
                 if !shutdown.load(Ordering::Relaxed) {
@@ -598,6 +662,7 @@ pub fn connect_remote_session(
         let info_resp = match client
             .get(format!("{active_url}/api/host"))
             .bearer_auth(&session_token)
+            .timeout(API_TIMEOUT)
             .send()
             .await
         {
@@ -627,47 +692,6 @@ pub fn connect_remote_session(
         }
         set_phase(&phase, ViewerPhase::Connected(host_info), &ctx);
 
-        let ws_url = to_ws_url(&active_url, &session_token);
-        let connector = ws_url
-            .starts_with("wss://")
-            .then(crate::tls::self_signed_ws_connector);
-        // disable_nagle = true eliminates 40-200ms Nagle + Delayed ACK stalls.
-        let ws_stream = match connect_async_tls_with_config(&ws_url, None, true, connector).await {
-            Ok((ws, _)) => ws,
-            Err(e) => {
-                set_phase(
-                    &phase,
-                    ViewerPhase::Error(format!("WebSocket connection failed: {e}")),
-                    &ctx,
-                );
-                return;
-            }
-        };
-
-        let (mut ws_tx, mut ws_rx) = ws_stream.split();
-
-        let hello = build_viewer_hello(
-            Some(viewer_device_id),
-            Some(viewer_device_name),
-            preferred_transport,
-        );
-        if let Ok(txt) = serde_json::to_string(&hello) {
-            if ws_tx.send(TMsg::Text(txt)).await.is_err() {
-                set_phase(
-                    &phase,
-                    ViewerPhase::Error("초기 Hello 전송 실패".into()),
-                    &ctx,
-                );
-                return;
-            }
-        }
-        if let Some(disp_id) = default_disp {
-            let sel = ControlMessage::SelectDisplay { id: disp_id };
-            if let Ok(txt) = serde_json::to_string(&sel) {
-                let _ = ws_tx.send(TMsg::Text(txt)).await;
-            }
-        }
-
         let frame_seq = Arc::new(AtomicU64::new(0));
         let decoder_queue = spawn_video_decoder_thread(
             Arc::clone(&latest_frame),
@@ -677,196 +701,397 @@ pub fn connect_remote_session(
             ctx.clone(),
         );
 
-        // Decouple outgoing video-channel control/pong writes from incoming video reads so
-        // TCP backpressure never stalls reading frames or stats.
-        let (video_out_tx, mut video_out_rx) = mpsc::unbounded_channel::<TMsg>();
-        let video_writer_stop = Arc::clone(&shutdown);
-        let video_writer_task = tokio::spawn(async move {
-            while let Some(msg) = video_out_rx.recv().await {
-                if video_writer_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                if ws_tx.send(msg).await.is_err() {
-                    break;
-                }
-            }
-            let _ = ws_tx.close().await;
-        });
+        enum DisconnectReason {
+            UserShutdown,
+            ServerClosed,
+            RecoverableDrop(String),
+            FatalError(String),
+        }
 
-        // Spawn dedicated Control Island task (`/ws/control`) decoupled from video transport.
-        let (sid_tx, sid_rx) = tokio::sync::watch::channel::<Option<String>>(None);
-        let ctrl_island_task = tokio::spawn(run_control_island_loop(
-            active_url.clone(),
-            session_token.clone(),
-            sid_rx,
-            Arc::clone(&input_queue),
-            Arc::clone(&control_telemetry),
-            video_out_tx.clone(),
-            Arc::clone(&shutdown),
-            Arc::clone(&notify_stop),
-            ctx.clone(),
-        ));
+        const MAX_WS_RECONNECTS: usize = 3;
+        const RECONNECT_BACKOFF_MS: [u64; MAX_WS_RECONNECTS] = [400, 1000, 2000];
+        let mut reconnect_attempts = 0usize;
+        let mut last_disconnect_msg = connection_lost();
 
-        loop {
+        'ws_reconnect: loop {
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
 
-            tokio::select! {
-                biased;
-                _ = notify_stop.notified() => {
-                    break;
-                }
-                maybe_ctrl = control_rx.recv() => {
-                    let Some(ctrl) = maybe_ctrl else {
-                        break;
-                    };
-                    if let ControlMessage::SwitchTransport { .. } | ControlMessage::SelectDisplay { .. } = &ctrl {
-                        decoder_queue.signal_resync();
-                    }
-                    if let Ok(txt) = serde_json::to_string(&ctrl) {
-                        if video_out_tx.send(TMsg::Text(txt)).is_err() {
-                            if !shutdown.load(Ordering::Relaxed) {
-                                set_phase(&phase, ViewerPhase::Error("원격 제어 채널이 끊어졌습니다".into()), &ctx);
+            let ws_url = to_ws_url(&active_url, &session_token);
+            // disable_nagle = true eliminates 40-200ms Nagle + Delayed ACK stalls.
+            let mut ws_res =
+                connect_async_tls_with_config(&ws_url, None, true, Some(connector.clone())).await;
+
+            // If a reconnect hits HTTP 401/403 (e.g. host restarted and cleared in-memory sessions),
+            // silently refresh the session token via Ed25519 trusted-device login once.
+            if reconnect_attempts > 0 {
+                if let Err(WsError::Http(ref resp)) = ws_res {
+                    let status = resp.status().as_u16();
+                    if status == 401 || status == 403 {
+                        if let Ok(fresh_token) =
+                            try_ed25519_login(&client, &active_url, &store).await
+                        {
+                            session_token = fresh_token;
+                            if let Ok(mut g) = token_slot.lock() {
+                                *g = Some(session_token.clone());
                             }
-                            break;
+                            let retry_url = to_ws_url(&active_url, &session_token);
+                            ws_res = connect_async_tls_with_config(
+                                &retry_url,
+                                None,
+                                true,
+                                Some(connector.clone()),
+                            )
+                            .await;
                         }
                     }
                 }
-                maybe_msg = ws_rx.next() => {
-                    match maybe_msg {
-                        Some(Ok(TMsg::Binary(bin))) => {
-                            if let Some(&magic) = bin.first() {
-                                if matches!(magic, 0x01 | 0x03 | 0x04) {
-                                    decoder_queue.push(bin.to_vec());
+            }
+
+            let ws_stream = match ws_res {
+                Ok((ws, _)) => ws,
+                Err(e) => {
+                    if reconnect_attempts == 0 {
+                        if !shutdown.load(Ordering::Relaxed) {
+                            set_phase(
+                                &phase,
+                                ViewerPhase::Error(format!("WebSocket connection failed: {e}")),
+                                &ctx,
+                            );
+                        }
+                        break;
+                    }
+                    if reconnect_attempts < MAX_WS_RECONNECTS && !shutdown.load(Ordering::Relaxed) {
+                        let delay = RECONNECT_BACKOFF_MS[reconnect_attempts];
+                        reconnect_attempts += 1;
+                        tokio::select! {
+                            _ = notify_stop.notified() => break 'ws_reconnect,
+                            _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                        }
+                        if let Ok(next_url) = hosts.find(&client, &active_url).await {
+                            if next_url != active_url {
+                                active_url = next_url;
+                                if let Ok(mut g) = resolved_base_url.lock() {
+                                    *g = active_url.clone();
                                 }
                             }
                         }
-                        Some(Ok(TMsg::Text(txt))) => {
-                            if let Ok(ctrl) = serde_json::from_str::<ControlMessage>(&txt) {
-                                match ctrl {
-                                    ControlMessage::Stats(st) => {
-                                        if let Ok(mut g) = stats.lock() {
-                                            *g = Some(st);
-                                        }
-                                        ctx.request_repaint();
+                        continue 'ws_reconnect;
+                    }
+                    if !shutdown.load(Ordering::Relaxed) {
+                        set_phase(&phase, ViewerPhase::Error(last_disconnect_msg), &ctx);
+                    }
+                    break;
+                }
+            };
+
+            let (mut ws_tx, mut ws_rx) = ws_stream.split();
+
+            let hello = build_viewer_hello(
+                Some(viewer_device_id.clone()),
+                Some(viewer_device_name.clone()),
+                preferred_transport,
+            );
+            if let Ok(txt) = serde_json::to_string(&hello) {
+                if ws_tx.send(TMsg::Text(txt)).await.is_err() {
+                    if reconnect_attempts == 0 {
+                        set_phase(
+                            &phase,
+                            ViewerPhase::Error(connection_lost()),
+                            &ctx,
+                        );
+                        break;
+                    }
+                    if reconnect_attempts < MAX_WS_RECONNECTS && !shutdown.load(Ordering::Relaxed) {
+                        let delay = RECONNECT_BACKOFF_MS[reconnect_attempts];
+                        reconnect_attempts += 1;
+                        tokio::select! {
+                            _ = notify_stop.notified() => break 'ws_reconnect,
+                            _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                        }
+                        continue 'ws_reconnect;
+                    }
+                    set_phase(&phase, ViewerPhase::Error(last_disconnect_msg), &ctx);
+                    break;
+                }
+            }
+            let current_disp = active_display
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .or_else(|| default_disp.clone());
+            if let Some(disp_id) = current_disp {
+                let sel = ControlMessage::SelectDisplay { id: disp_id };
+                if let Ok(txt) = serde_json::to_string(&sel) {
+                    let _ = ws_tx.send(TMsg::Text(txt)).await;
+                }
+            }
+
+            // Decouple outgoing video-channel control/pong writes from incoming video reads so
+            // TCP backpressure never stalls reading frames or stats.
+            let (video_out_tx, mut video_out_rx) = mpsc::unbounded_channel::<TMsg>();
+            let video_writer_stop = Arc::clone(&shutdown);
+            let video_writer_task = tokio::spawn(async move {
+                while let Some(msg) = video_out_rx.recv().await {
+                    if video_writer_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if ws_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = ws_tx.close().await;
+            });
+
+            // Spawn dedicated Control Island task (`/ws/control`) decoupled from video transport.
+            let (sid_tx, sid_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+            let ctrl_island_task = tokio::spawn(run_control_island_loop(
+                active_url.clone(),
+                connector.clone(),
+                session_token.clone(),
+                sid_rx,
+                Arc::clone(&input_queue),
+                Arc::clone(&control_telemetry),
+                Arc::clone(&clipboard_from_host),
+                video_out_tx.clone(),
+                Arc::clone(&shutdown),
+                Arc::clone(&notify_stop),
+                ctx.clone(),
+            ));
+
+            let mut received_any_activity = false;
+            let disconnect_reason = loop {
+                if shutdown.load(Ordering::Relaxed) {
+                    break DisconnectReason::UserShutdown;
+                }
+
+                tokio::select! {
+                    biased;
+                    _ = notify_stop.notified() => {
+                        break DisconnectReason::UserShutdown;
+                    }
+                    maybe_ctrl = control_rx.recv() => {
+                        let Some(ctrl) = maybe_ctrl else {
+                            break DisconnectReason::UserShutdown;
+                        };
+                        if let ControlMessage::SwitchTransport { .. } | ControlMessage::SelectDisplay { .. } = &ctrl {
+                            decoder_queue.signal_resync();
+                        }
+                        if let Ok(txt) = serde_json::to_string(&ctrl) {
+                            if video_out_tx.send(TMsg::Text(txt)).is_err() {
+                                break DisconnectReason::RecoverableDrop(connection_lost());
+                            }
+                        }
+                    }
+                    maybe_msg = ws_rx.next() => {
+                        match maybe_msg {
+                            Some(Ok(TMsg::Binary(bin))) => {
+                                received_any_activity = true;
+                                if let Some(&magic) = bin.first() {
+                                    if matches!(magic, 0x01 | 0x03 | 0x04) {
+                                        decoder_queue.push(bin.to_vec());
                                     }
-                                    ControlMessage::ClipboardData { text } => {
-                                        if let Ok(mut g) = clipboard_from_host.lock() {
-                                            *g = Some(text);
-                                        }
-                                        ctx.request_repaint();
-                                    }
-                                    ControlMessage::DisplaysUpdated { displays } => {
-                                        if let Ok(mut g) = displays_slot.lock() {
-                                            *g = displays.clone();
-                                        }
-                                        if let Ok(mut act) = active_display.lock() {
-                                            *act = resolve_default_display_id(&displays, act.as_deref());
-                                        }
-                                        if let Ok(mut p) = phase.lock() {
-                                            if let ViewerPhase::Connected(info) = &mut *p {
-                                                info.displays = displays;
+                                }
+                            }
+                            Some(Ok(TMsg::Ping(payload))) => {
+                                let _ = video_out_tx.send(TMsg::Pong(payload));
+                            }
+                            Some(Ok(TMsg::Text(txt))) => {
+                                if let Ok(ctrl) = serde_json::from_str::<ControlMessage>(&txt) {
+                                    match ctrl {
+                                        ControlMessage::Stats(st) => {
+                                            if let Ok(mut g) = stats.lock() {
+                                                *g = Some(st);
                                             }
+                                            ctx.request_repaint();
                                         }
-                                        ctx.request_repaint();
-                                    }
-                                    ControlMessage::DisplaySelected { id, width, height } => {
-                                        if let Ok(mut act) = active_display.lock() {
-                                            *act = Some(id.clone());
-                                        }
-                                        if let Ok(mut ds) = displays_slot.lock() {
-                                            if let Some(d) = ds.iter_mut().find(|d| d.id == id) {
-                                                d.width = width;
-                                                d.height = height;
+                                        ControlMessage::ClipboardData { text } => {
+                                            if let Ok(mut g) = clipboard_from_host.lock() {
+                                                *g = Some(text);
                                             }
+                                            ctx.request_repaint();
                                         }
-                                        if let Ok(mut p) = phase.lock() {
-                                            if let ViewerPhase::Connected(info) = &mut *p {
-                                                if let Some(d) = info.displays.iter_mut().find(|d| d.id == id) {
+                                        ControlMessage::DisplaysUpdated { displays } => {
+                                            if let Ok(mut g) = displays_slot.lock() {
+                                                *g = displays.clone();
+                                            }
+                                            if let Ok(mut act) = active_display.lock() {
+                                                *act = resolve_default_display_id(&displays, act.as_deref());
+                                            }
+                                            if let Ok(mut p) = phase.lock() {
+                                                if let ViewerPhase::Connected(info) = &mut *p {
+                                                    info.displays = displays;
+                                                }
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                        ControlMessage::DisplaySelected { id, width, height } => {
+                                            if let Ok(mut act) = active_display.lock() {
+                                                *act = Some(id.clone());
+                                            }
+                                            if let Ok(mut ds) = displays_slot.lock() {
+                                                if let Some(d) = ds.iter_mut().find(|d| d.id == id) {
                                                     d.width = width;
                                                     d.height = height;
                                                 }
                                             }
+                                            if let Ok(mut p) = phase.lock() {
+                                                if let ViewerPhase::Connected(info) = &mut *p {
+                                                    if let Some(d) = info.displays.iter_mut().find(|d| d.id == id) {
+                                                        d.width = width;
+                                                        d.height = height;
+                                                    }
+                                                }
+                                            }
+                                            decoder_queue.signal_resync();
+                                            ctx.request_repaint();
                                         }
-                                        decoder_queue.signal_resync();
-                                        ctx.request_repaint();
-                                    }
-                                    ControlMessage::SessionState {
-                                        session_id,
-                                        role,
-                                        policy,
-                                        lock_holder,
-                                        active_display: disp_id,
-                                        encoder_backend,
-                                        capture_backend,
-                                        viewer_count,
-                                    } => {
-                                        let _ = sid_tx.send(Some(session_id.clone()));
-                                        if let Ok(mut act) = active_display.lock() {
-                                            let current_invalid = act
-                                                .as_deref()
-                                                .and_then(|cur| {
-                                                    displays_slot
-                                                        .lock()
-                                                        .ok()
-                                                        .map(|ds| !ds.is_empty() && !ds.iter().any(|d| d.id == cur))
-                                                })
-                                                .unwrap_or(false);
-                                            if (act.is_none() || current_invalid) && !disp_id.is_empty() {
-                                                *act = Some(disp_id.clone());
+                                        ControlMessage::SessionState {
+                                            session_id,
+                                            role,
+                                            policy,
+                                            lock_holder,
+                                            active_display: disp_id,
+                                            encoder_backend,
+                                            capture_backend,
+                                            viewer_count,
+                                        } => {
+                                            received_any_activity = true;
+                                            let _ = sid_tx.send(Some(session_id.clone()));
+                                            if let Ok(mut act) = active_display.lock() {
+                                                let current_invalid = act
+                                                    .as_deref()
+                                                    .and_then(|cur| {
+                                                        displays_slot
+                                                            .lock()
+                                                            .ok()
+                                                            .map(|ds| !ds.is_empty() && !ds.iter().any(|d| d.id == cur))
+                                                    })
+                                                    .unwrap_or(false);
+                                                if (act.is_none() || current_invalid) && !disp_id.is_empty() {
+                                                    *act = Some(disp_id.clone());
+                                                }
+                                            }
+                                            if let Ok(mut g) = session_state.lock() {
+                                                *g = Some(SessionStateSnapshot {
+                                                    session_id,
+                                                    role,
+                                                    policy,
+                                                    lock_holder,
+                                                    active_display: disp_id,
+                                                    encoder_backend,
+                                                    capture_backend,
+                                                    viewer_count,
+                                                });
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                        ControlMessage::CaptureState { state, .. } => {
+                                            if let Ok(mut g) = capture_state.lock() {
+                                                *g = state;
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                        ControlMessage::SessionEnded { reason } => {
+                                            break DisconnectReason::FatalError(
+                                                session_end_text(reason).into(),
+                                            );
+                                        }
+                                        ControlMessage::ViewersUpdated { summary } => {
+                                            if let Ok(mut g) = viewers_summary.lock() {
+                                                *g = Some(summary);
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                        ControlMessage::Ping { ts } => {
+                                            if let Ok(pong_txt) = serde_json::to_string(&ControlMessage::Pong { ts }) {
+                                                let _ = video_out_tx.send(TMsg::Text(pong_txt));
                                             }
                                         }
-                                        if let Ok(mut g) = session_state.lock() {
-                                            *g = Some(SessionStateSnapshot {
-                                                session_id,
-                                                role,
-                                                policy,
-                                                lock_holder,
-                                                active_display: disp_id,
-                                                encoder_backend,
-                                                capture_backend,
-                                                viewer_count,
-                                            });
-                                        }
-                                        ctx.request_repaint();
+                                        _ => {}
                                     }
-                                    ControlMessage::ViewersUpdated { summary } => {
-                                        if let Ok(mut g) = viewers_summary.lock() {
-                                            *g = Some(summary);
-                                        }
-                                        ctx.request_repaint();
-                                    }
-                                    ControlMessage::Ping { ts } => {
-                                        if let Ok(pong_txt) = serde_json::to_string(&ControlMessage::Pong { ts }) {
-                                            let _ = video_out_tx.send(TMsg::Text(pong_txt));
-                                        }
-                                    }
-                                    _ => {}
                                 }
                             }
-                        }
-                        Some(Ok(TMsg::Close(_))) | None => {
-                            if !shutdown.load(Ordering::Relaxed) {
-                                set_phase(&phase, ViewerPhase::Error("호스트와의 연결이 종료되었습니다".into()), &ctx);
+                            Some(Ok(TMsg::Close(_))) => {
+                                break DisconnectReason::ServerClosed;
                             }
-                            break;
-                        }
-                        Some(Err(e)) => {
-                            if !shutdown.load(Ordering::Relaxed) {
-                                set_phase(&phase, ViewerPhase::Error(format!("스트림 오류: {e}")), &ctx);
+                            None => {
+                                break DisconnectReason::RecoverableDrop(connection_lost());
                             }
-                            break;
+                            Some(Err(e)) => {
+                                let formatted = format_ws_stream_error(&e);
+                                if is_recoverable_ws_error(&e) {
+                                    break DisconnectReason::RecoverableDrop(formatted);
+                                }
+                                break DisconnectReason::FatalError(formatted);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
+                }
+            };
+
+            drop(video_out_tx);
+            ctrl_island_task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(150), video_writer_task).await;
+
+            if received_any_activity {
+                reconnect_attempts = 0;
+            }
+
+            match disconnect_reason {
+                DisconnectReason::UserShutdown => break,
+                DisconnectReason::ServerClosed => {
+                    if !shutdown.load(Ordering::Relaxed) {
+                        set_phase(
+                            &phase,
+                            ViewerPhase::Error(t("상대 PC와의 연결이 끝났습니다.").into()),
+                            &ctx,
+                        );
+                    }
+                    break;
+                }
+                DisconnectReason::FatalError(msg) => {
+                    if !shutdown.load(Ordering::Relaxed) {
+                        set_phase(&phase, ViewerPhase::Error(msg), &ctx);
+                    }
+                    break;
+                }
+                DisconnectReason::RecoverableDrop(msg) => {
+                    last_disconnect_msg = msg;
+                    if shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if reconnect_attempts >= MAX_WS_RECONNECTS {
+                        set_phase(&phase, ViewerPhase::Error(last_disconnect_msg), &ctx);
+                        break;
+                    }
+                    let delay = RECONNECT_BACKOFF_MS[reconnect_attempts];
+                    reconnect_attempts += 1;
+                    tracing::warn!(
+                        attempt = reconnect_attempts,
+                        max = MAX_WS_RECONNECTS,
+                        delay_ms = delay,
+                        "ws/remote stream dropped unexpectedly; attempting reconnect"
+                    );
+                    tokio::select! {
+                        _ = notify_stop.notified() => break 'ws_reconnect,
+                        _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                    }
+                    if let Ok(next_url) = hosts.find(&client, &active_url).await {
+                        if next_url != active_url {
+                            active_url = next_url;
+                            if let Ok(mut g) = resolved_base_url.lock() {
+                                *g = active_url.clone();
+                            }
+                        }
+                    }
+                    decoder_queue.signal_resync();
                 }
             }
         }
 
-        drop(video_out_tx);
-        ctrl_island_task.abort();
-        let _ = tokio::time::timeout(Duration::from_millis(150), video_writer_task).await;
         decoder_queue.stop();
     });
 
@@ -876,10 +1101,12 @@ pub fn connect_remote_session(
 #[allow(clippy::too_many_arguments)]
 async fn run_control_island_loop(
     base_url: String,
+    connector: Connector,
     token: String,
     mut sid_rx: tokio::sync::watch::Receiver<Option<String>>,
     input_queue: Arc<ClientInputQueue>,
     telemetry: Arc<Mutex<ControlTelemetry>>,
+    clipboard_from_host: Arc<Mutex<Option<String>>>,
     fallback_video_tx: mpsc::UnboundedSender<TMsg>,
     shutdown: Arc<AtomicBool>,
     notify_stop: Arc<Notify>,
@@ -895,11 +1122,8 @@ async fn run_control_island_loop(
     while !shutdown.load(Ordering::Relaxed) {
         let session_id = sid_rx.borrow().clone();
         let ctrl_url = to_control_ws_url(&base_url, &token, session_id.as_deref());
-        let connector = ctrl_url
-            .starts_with("wss://")
-            .then(crate::tls::self_signed_ws_connector);
 
-        match connect_async_tls_with_config(&ctrl_url, None, true, connector).await {
+        match connect_async_tls_with_config(&ctrl_url, None, true, Some(connector.clone())).await {
             Ok((ws, _)) => {
                 backoff_ms = 1000;
                 if let Ok(mut t) = telemetry.lock() {
@@ -913,6 +1137,7 @@ async fn run_control_island_loop(
                 let rtt_samples_rd = Arc::clone(&rtt_samples);
                 let tele_rd = Arc::clone(&telemetry);
                 let iq_rd = Arc::clone(&input_queue);
+                let clip_rd = Arc::clone(&clipboard_from_host);
                 let ctx_rd = ctx.clone();
 
                 let reader = tokio::spawn(async move {
@@ -941,6 +1166,16 @@ async fn run_control_island_loop(
                                     t.coalesced_moves =
                                         iq_rd.coalesced_moves.load(Ordering::Relaxed);
                                     t.reliable_sent = iq_rd.reliable_sent.load(Ordering::Relaxed);
+                                }
+                                ctx_rd.request_repaint();
+                            }
+                        } else if let TMsg::Text(txt) = &msg {
+                            // Ordered clipboard readbacks reply on the control island itself.
+                            if let Ok(ControlMessage::ClipboardData { text }) =
+                                serde_json::from_str::<ControlMessage>(txt)
+                            {
+                                if let Ok(mut g) = clip_rd.lock() {
+                                    *g = Some(text);
                                 }
                                 ctx_rd.request_repaint();
                             }
@@ -1011,11 +1246,12 @@ async fn run_control_island_loop(
 }
 
 fn send_payload_via_legacy_text(tx: &mpsc::UnboundedSender<TMsg>, payload: BinaryInputPayload) {
-    let send_ev = |ev: InputEvent| {
-        if let Ok(txt) = serde_json::to_string(&ControlMessage::Input(ev)) {
+    let send_ctrl = |msg: ControlMessage| {
+        if let Ok(txt) = serde_json::to_string(&msg) {
             let _ = tx.send(TMsg::Text(txt));
         }
     };
+    let send_ev = |ev: InputEvent| send_ctrl(ControlMessage::Input(ev));
     match payload {
         BinaryInputPayload::MouseMoveAbs { x, y, display_id } => {
             send_ev(InputEvent::MouseMoveAbs { x, y, display_id });
@@ -1051,6 +1287,10 @@ fn send_payload_via_legacy_text(tx: &mpsc::UnboundedSender<TMsg>, payload: Binar
         }
         BinaryInputPayload::ImeToggle => send_ev(InputEvent::ImeToggle),
         BinaryInputPayload::Text { text } => send_ev(InputEvent::Text { text }),
+        BinaryInputPayload::ClipboardSet { text } => {
+            send_ctrl(ControlMessage::ClipboardSet { text })
+        }
+        BinaryInputPayload::ClipboardReadback => send_ctrl(ControlMessage::ClipboardGet),
     }
 }
 
@@ -1068,7 +1308,9 @@ async fn authenticate_viewer(
     }
 
     if code.trim().is_empty() {
-        bail!("첫 연결 또는 미등록 기기입니다. 10자리 페어링 코드를 입력하세요.");
+        bail!(t(
+            "이 기기는 상대 PC에 등록되어 있지 않습니다. 상대 PC에 표시된 10자리 코드를 입력하세요."
+        ));
     }
 
     let pair = submit_pair_request(client, base_url, store, code).await?;
@@ -1087,11 +1329,11 @@ async fn authenticate_viewer(
 
     for _ in 0..90 {
         if shutdown.load(Ordering::Relaxed) {
-            bail!("연결이 취소되었습니다.");
+            bail!(t("연결을 취소했습니다."));
         }
         tokio::time::sleep(Duration::from_millis(1500)).await;
         if shutdown.load(Ordering::Relaxed) {
-            bail!("연결이 취소되었습니다.");
+            bail!(t("연결을 취소했습니다."));
         }
         let st = poll_pair_status_once(client, base_url, &req_id).await?;
         if st.status == "approved" {
@@ -1099,7 +1341,31 @@ async fn authenticate_viewer(
         }
     }
 
-    bail!("호스트 승인 대기 시간이 초과되었습니다.")
+    bail!(t(
+        "상대 PC에서 승인하지 않아 연결을 끝냈습니다. 다시 연결하면 한 번 더 묻습니다."
+    ))
+}
+
+fn unreachable_phase(e: Unreachable, url: &str) -> ViewerPhase {
+    let reason = match e {
+        Unreachable::OtherCertificate => {
+            t("이 주소의 보안 인증서가 지난번과 다릅니다. 상대 PC에서 Link Anything을 새로 설치했다면 계속해도 됩니다. 그렇지 않다면 다른 컴퓨터가 대신 응답하는 것일 수 있습니다.")
+        }
+        Unreachable::NotEncrypted => {
+            t("지난번에는 암호화해서 연결했는데 지금은 암호화되지 않은 연결만 됩니다. 상대 PC에서 암호화 연결을 직접 껐다면 계속해도 됩니다. 그렇지 않다면 다른 컴퓨터가 대신 응답하는 것일 수 있습니다.")
+        }
+        Unreachable::NoAnswer(err) => {
+            return ViewerPhase::Error(tf!(
+                "{url}에 연결할 수 없습니다. 상대 PC에서 공유를 시작했는지, 같은 네트워크에 있는지 확인하세요. ({error})",
+                url = url,
+                error = err
+            ))
+        }
+    };
+    ViewerPhase::NotTrusted {
+        url: url.to_string(),
+        reason,
+    }
 }
 
 fn set_phase(phase: &Arc<Mutex<ViewerPhase>>, next: ViewerPhase, ctx: &egui::Context) {
@@ -1127,15 +1393,14 @@ impl VideoQueueHandle {
             if st.stopped {
                 return;
             }
-            if st.packets.len() >= MAX_VIDEO_QUEUE_LEN {
-                // Keep only the newest keyframe if present, else flush and request keyframe.
-                let latest_kf_pos = st.packets.iter().rposition(|p| is_keyframe_packet(p));
-                if let Some(pos) = latest_kf_pos {
-                    st.packets.drain(..pos);
-                } else {
-                    st.packets.clear();
-                    st.resync = true;
-                }
+            if is_keyframe_packet(&pkt) {
+                // Whatever was not decoded yet is outdated.
+                st.packets.clear();
+            } else if st.packets.len() >= MAX_VIDEO_QUEUE_LEN
+                && !st.packets.front().is_some_and(|p| is_keyframe_packet(p))
+            {
+                st.packets.clear();
+                st.resync = true;
             }
             st.packets.push_back(pkt);
         }
@@ -1233,7 +1498,7 @@ fn spawn_video_decoder_thread(
                         Ok(None) => None,
                         Err(e) => {
                             tracing::debug!("H.264 decode error ({e}); requesting keyframe");
-                            if last_kf_req.elapsed() >= Duration::from_millis(250) {
+                            if last_kf_req.elapsed() >= Duration::from_millis(150) {
                                 let _ = control_tx.send(ControlMessage::RequestKeyframe);
                                 last_kf_req = Instant::now();
                             }
@@ -1244,7 +1509,7 @@ fn spawn_video_decoder_thread(
                         Ok(img) => Some((VideoFrameData::Rgba(img), "tile", false)),
                         Err(e) => {
                             tracing::debug!("TileDelta decode resync ({e}); requesting keyframe");
-                            if last_kf_req.elapsed() >= Duration::from_millis(250) {
+                            if last_kf_req.elapsed() >= Duration::from_millis(150) {
                                 let _ = control_tx.send(ControlMessage::RequestKeyframe);
                                 last_kf_req = Instant::now();
                             }
@@ -1290,9 +1555,7 @@ fn decode_jpeg_frame(jpeg_bytes: &[u8]) -> Option<egui::ColorImage> {
 pub struct H264StreamDecoder {
     decoder: Option<OpenH264Decoder>,
     awaiting_keyframe: bool,
-    y_scratch: Vec<u8>,
-    u_scratch: Vec<u8>,
-    v_scratch: Vec<u8>,
+    color_space: YuvColorSpace,
 }
 
 impl Default for H264StreamDecoder {
@@ -1306,9 +1569,7 @@ impl H264StreamDecoder {
         Self {
             decoder: OpenH264Decoder::new().ok(),
             awaiting_keyframe: true,
-            y_scratch: Vec::new(),
-            u_scratch: Vec::new(),
-            v_scratch: Vec::new(),
+            color_space: YuvColorSpace::default(),
         }
     }
 
@@ -1343,27 +1604,28 @@ impl H264StreamDecoder {
             );
         }
         let dec = self.decoder.as_mut().expect("decoder initialized");
+        if is_keyframe {
+            // Hosts before 0.7 did not say it, and used BT.601.
+            self.color_space = match link_capture::h264_color::color_matrix(annex_b) {
+                Some(link_capture::h264_color::BT709) => YuvColorSpace::Bt709Limited,
+                Some(_) => YuvColorSpace::Bt601Limited,
+                None => self.color_space,
+            };
+        }
 
         match dec.decode(annex_b) {
             Ok(Some(yuv)) => {
                 let (w, h) = yuv.dimensions();
                 let (y_stride, uv_stride, _) = yuv.strides();
-                self.y_scratch.clear();
-                self.y_scratch.extend_from_slice(yuv.y());
-                self.u_scratch.clear();
-                self.u_scratch.extend_from_slice(yuv.u());
-                self.v_scratch.clear();
-                self.v_scratch.extend_from_slice(yuv.v());
-
                 let frame = YuvFrame {
                     width: w as u32,
                     height: h as u32,
                     y_stride,
                     uv_stride,
-                    y: self.y_scratch.clone(),
-                    u: self.u_scratch.clone(),
-                    v: self.v_scratch.clone(),
-                    color_space: YuvColorSpace::Bt601Limited,
+                    y: yuv.y().to_vec(),
+                    u: yuv.u().to_vec(),
+                    v: yuv.v().to_vec(),
+                    color_space: self.color_space,
                 };
                 Ok(Some((frame, hw_encoded)))
             }
@@ -1409,720 +1671,117 @@ impl TileDeltaDecoder {
     }
 
     pub fn decode_packet(&mut self, bin: &[u8]) -> Result<Arc<egui::ColorImage>> {
-        if bin.len() < 24 || bin[0] != 0x04 {
-            bail!("invalid 0x04 tile packet header");
+        if let Err(e) = self.apply(bin) {
+            self.last_seq = None;
+            return Err(e);
         }
-        let flags = bin[1];
-        let full_reset = (flags & 0x01) != 0;
-        let seq = u32::from_be_bytes(bin[2..6].try_into()?);
-        let base_seq = u32::from_be_bytes(bin[6..10].try_into()?);
-        let fb_w = u16::from_be_bytes(bin[10..12].try_into()?) as u32;
-        let fb_h = u16::from_be_bytes(bin[12..14].try_into()?) as u32;
-        let _ts_ms = u64::from_be_bytes(bin[14..22].try_into()?);
-        let tile_count = u16::from_be_bytes(bin[22..24].try_into()?) as usize;
-
-        if fb_w == 0 || fb_h == 0 {
-            bail!("empty tile framebuffer dimensions");
-        }
-        let expected_len = (fb_w as usize)
-            .checked_mul(fb_h as usize)
-            .and_then(|px| px.checked_mul(4))
-            .context("framebuffer overflow")?;
-
-        if !full_reset {
-            if self.last_seq != Some(base_seq) {
-                self.last_seq = None;
-                bail!(
-                    "tile delta base_seq mismatch: expected {:?}, got {}",
-                    self.last_seq,
-                    base_seq
-                );
-            }
-            if self.width != fb_w || self.height != fb_h || self.rgba.len() != expected_len {
-                self.last_seq = None;
-                bail!("tile delta dimensions changed without full_frame_reset");
-            }
-        } else {
-            self.width = fb_w;
-            self.height = fb_h;
-            self.rgba.resize(expected_len, 0);
-        }
-
-        let fb_stride = (fb_w as usize) * 4;
-        let mut cursor = 24usize;
-        for _ in 0..tile_count {
-            if cursor + 13 > bin.len() {
-                self.last_seq = None;
-                bail!("truncated tile header");
-            }
-            let tx = u16::from_be_bytes(bin[cursor..cursor + 2].try_into()?) as usize;
-            let ty = u16::from_be_bytes(bin[cursor + 2..cursor + 4].try_into()?) as usize;
-            let tw = u16::from_be_bytes(bin[cursor + 4..cursor + 6].try_into()?) as usize;
-            let th = u16::from_be_bytes(bin[cursor + 6..cursor + 8].try_into()?) as usize;
-            let codec = bin[cursor + 8];
-            let payload_len = u32::from_be_bytes(bin[cursor + 9..cursor + 13].try_into()?) as usize;
-            cursor += 13;
-
-            if cursor + payload_len > bin.len() {
-                self.last_seq = None;
-                bail!("truncated tile payload");
-            }
-            let payload = &bin[cursor..cursor + payload_len];
-            cursor += payload_len;
-
-            if tx + tw > fb_w as usize || ty + th > fb_h as usize {
-                self.last_seq = None;
-                bail!("tile out of framebuffer bounds");
-            }
-
-            let tile_rgba: std::borrow::Cow<'_, [u8]> = match codec {
-                0 => {
-                    let needed = tw * th * 4;
-                    if payload.len() < needed {
-                        self.last_seq = None;
-                        bail!("raw RGBA tile underflow");
-                    }
-                    std::borrow::Cow::Borrowed(&payload[..needed])
-                }
-                1 => {
-                    let img = image::load_from_memory_with_format(payload, image::ImageFormat::Png)
-                        .context("PNG tile decode failed")?;
-                    std::borrow::Cow::Owned(img.to_rgba8().into_raw())
-                }
-                2 => {
-                    let img =
-                        image::load_from_memory_with_format(payload, image::ImageFormat::Jpeg)
-                            .context("JPEG tile decode failed")?;
-                    std::borrow::Cow::Owned(img.to_rgba8().into_raw())
-                }
-                other => {
-                    self.last_seq = None;
-                    bail!("unsupported tile codec {other}");
-                }
-            };
-
-            let tile_stride = tw * 4;
-            if tile_rgba.len() < tile_stride * th {
-                self.last_seq = None;
-                bail!("decoded tile size mismatch");
-            }
-            for row in 0..th {
-                let src_off = row * tile_stride;
-                let dst_off = (ty + row) * fb_stride + tx * 4;
-                self.rgba[dst_off..dst_off + tile_stride]
-                    .copy_from_slice(&tile_rgba[src_off..src_off + tile_stride]);
-            }
-        }
-
-        self.last_seq = Some(seq);
-        Ok(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
-            [fb_w as usize, fb_h as usize],
+        Ok(Arc::new(egui::ColorImage::from_rgba_premultiplied(
+            [self.width as usize, self.height as usize],
             &self.rgba,
         )))
     }
-}
 
-pub async fn fetch_remote_displays(base_url: String, token: String) -> Result<Vec<DisplayInfo>> {
-    let client = build_http_client(15)?;
-    let resp = client
-        .get(format!("{base_url}/api/remote/displays"))
-        .bearer_auth(&token)
-        .send()
-        .await?;
-    parse_api_json(resp).await
-}
+    fn apply(&mut self, bin: &[u8]) -> Result<()> {
+        if bin.len() < 24 || bin[0] != 0x04 {
+            bail!("invalid 0x04 tile packet header");
+        }
+        let complete = (bin[1] & 0x01) != 0;
+        let seq = u32::from_be_bytes(bin[2..6].try_into()?);
+        let base_seq = u32::from_be_bytes(bin[6..10].try_into()?);
+        let width = u32::from(u16::from_be_bytes(bin[10..12].try_into()?));
+        let height = u32::from(u16::from_be_bytes(bin[12..14].try_into()?));
+        let count = u16::from_be_bytes(bin[22..24].try_into()?);
+        if width == 0 || height == 0 {
+            bail!("empty tile framebuffer dimensions");
+        }
+        if complete {
+            (self.width, self.height) = (width, height);
+            self.rgba.resize(width as usize * height as usize * 4, 0);
+        } else if self.last_seq != Some(base_seq) {
+            bail!(
+                "tile delta base_seq mismatch: expected {:?}, got {base_seq}",
+                self.last_seq
+            );
+        } else if (self.width, self.height) != (width, height) {
+            bail!("tile delta dimensions changed without full_frame_reset");
+        }
 
-pub async fn fetch_remote_roots(base_url: String, token: String) -> Result<Vec<String>> {
-    let client = build_http_client(15)?;
-    let resp = client
-        .get(format!("{base_url}/api/files/roots"))
-        .bearer_auth(&token)
-        .send()
-        .await?;
-    parse_api_json(resp).await
-}
+        let mut tiles = Vec::with_capacity(count.into());
+        let mut rest = &bin[24..];
+        for _ in 0..count {
+            if rest.len() < 13 {
+                bail!("truncated tile header");
+            }
+            let (header, after) = rest.split_at(13);
+            let at = |i: usize| usize::from(u16::from_be_bytes([header[i], header[i + 1]]));
+            let length = u32::from_be_bytes(header[9..13].try_into()?) as usize;
+            if after.len() < length {
+                bail!("truncated tile payload");
+            }
+            let (x, y, w, h) = (at(0), at(2), at(4), at(6));
+            if x + w > width as usize || y + h > height as usize {
+                bail!("tile out of framebuffer bounds");
+            }
+            let (payload, after) = after.split_at(length);
+            tiles.push((x, y, w, h, header[8], payload));
+            rest = after;
+        }
 
-pub async fn fetch_remote_dir(
-    base_url: String,
-    token: String,
-    path: Option<String>,
-    sort: Option<String>,
-    query: Option<String>,
-) -> Result<FileListResponse> {
-    let client = build_http_client(20)?;
-    let mut req = client
-        .get(format!("{base_url}/api/files/list"))
-        .bearer_auth(&token);
-    if let Some(p) = path.filter(|s| !s.is_empty()) {
-        req = req.query(&[("path", p)]);
+        let stride = width as usize * 4;
+        let decoded = link_capture::parallel::map(&tiles, |&(_, _, w, h, codec, payload)| {
+            decode_tile(codec, payload, w, h)
+        });
+        for (&(x, y, w, h, ..), content) in tiles.iter().zip(decoded) {
+            match content? {
+                TileContent::Pixels(pixels) => {
+                    for (row, pixels) in pixels.chunks_exact((w * 4).max(1)).enumerate() {
+                        let to = (y + row) * stride + x * 4;
+                        self.rgba[to..to + w * 4].copy_from_slice(pixels);
+                    }
+                }
+                TileContent::From(from_x, from_y) => {
+                    if from_x + w > width as usize || from_y + h > height as usize {
+                        bail!("tile moved from outside of the framebuffer");
+                    }
+                    let (from, to) = ((from_x * 4, from_y), (x * 4, y));
+                    copy_within(&mut self.rgba, stride, from, to, (w * 4, h));
+                }
+            }
+        }
+        self.last_seq = Some(seq);
+        Ok(())
     }
-    if let Some(s) = sort.filter(|s| !s.is_empty()) {
-        req = req.query(&[("sort", s)]);
-    }
-    if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
-        req = req.query(&[("q", q.trim().to_string())]);
-    }
-    let resp = req.send().await?;
-    parse_api_json(resp).await
 }
 
-pub async fn download_remote_file(
-    base_url: String,
-    token: String,
-    remote_path: String,
-    filename: String,
-) -> Result<PathBuf> {
-    let download_dir = default_home_dir().join("Downloads").join("link-anything");
-    download_remote_file_to_dir(
-        base_url,
-        token,
-        remote_path,
-        filename,
-        download_dir,
-        false,
-        |_| {},
-    )
-    .await
+enum TileContent {
+    Pixels(Vec<u8>),
+    /// What is shown at this column and row already.
+    From(usize, usize),
 }
 
-pub async fn download_remote_file_to_dir(
-    base_url: String,
-    token: String,
-    remote_path: String,
-    filename: String,
-    dest_dir: PathBuf,
-    overwrite: bool,
-    mut on_chunk: impl FnMut(u64),
-) -> Result<PathBuf> {
-    let client = build_http_client(3600)?;
-    let mut resp = client
-        .get(format!("{base_url}/api/files/download"))
-        .bearer_auth(&token)
-        .query(&[("path", remote_path)])
-        .send()
-        .await?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("Download failed ({status}): {body}");
-    }
-
-    tokio::fs::create_dir_all(&dest_dir).await?;
-    let safe_name = sanitize_download_name(&filename);
-    let target = if overwrite {
-        dest_dir.join(&safe_name)
-    } else {
-        unique_destination(&dest_dir, &safe_name)
+fn decode_tile(codec: u8, payload: &[u8], width: usize, height: usize) -> Result<TileContent> {
+    let format = match codec {
+        0 => {
+            let pixels = payload.get(..width * height * 4);
+            let pixels = pixels.context("raw RGBA tile underflow")?;
+            return Ok(TileContent::Pixels(pixels.to_vec()));
+        }
+        1 => image::ImageFormat::Png,
+        2 => image::ImageFormat::Jpeg,
+        3 => {
+            let [a, b, c, d] = payload.try_into().context("damaged tile")?;
+            let at = |high, low| usize::from(u16::from_be_bytes([high, low]));
+            return Ok(TileContent::From(at(a, b), at(c, d)));
+        }
+        other => bail!("unsupported tile codec {other}"),
     };
-
-    let mut file = tokio::fs::File::create(&target).await?;
-    use tokio::io::AsyncWriteExt;
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                if let Err(e) = file.write_all(&chunk).await {
-                    let _ = tokio::fs::remove_file(&target).await;
-                    return Err(e.into());
-                }
-                on_chunk(chunk.len() as u64);
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&target).await;
-                return Err(e.into());
-            }
-        }
+    let tile = image::load_from_memory_with_format(payload, format)
+        .context("tile decode failed")?
+        .into_rgba8();
+    if tile.dimensions() != (width as u32, height as u32) {
+        bail!("decoded tile size mismatch");
     }
-    file.flush().await?;
-    Ok(target)
-}
-
-pub async fn upload_remote_files(
-    base_url: String,
-    token: String,
-    dir: String,
-    files: Vec<(String, Vec<u8>)>,
-) -> Result<Vec<String>> {
-    if files.is_empty() {
-        return Ok(Vec::new());
-    }
-    let client = build_http_client(3600)?;
-    let mut form = reqwest::multipart::Form::new();
-    for (name, data) in files {
-        let part = reqwest::multipart::Part::bytes(data).file_name(name);
-        form = form.part("file", part);
-    }
-    let resp = client
-        .post(format!("{base_url}/api/files/upload"))
-        .bearer_auth(&token)
-        .query(&[("dir", dir)])
-        .multipart(form)
-        .send()
-        .await?;
-    let val: serde_json::Value = parse_api_json(resp).await?;
-    let uploaded = val["uploaded"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(uploaded)
-}
-
-pub async fn upload_local_file_streaming(
-    base_url: String,
-    token: String,
-    remote_dir: String,
-    local_path: PathBuf,
-) -> Result<(String, u64)> {
-    let filename = local_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "upload.bin".to_string());
-    let file = tokio::fs::File::open(&local_path).await?;
-    let len = file.metadata().await?.len();
-    let stream = tokio_util::io::ReaderStream::new(file);
-    let body = reqwest::Body::wrap_stream(stream);
-    let part = reqwest::multipart::Part::stream_with_length(body, len).file_name(filename.clone());
-    let form = reqwest::multipart::Form::new().part("file", part);
-
-    let client = build_http_client(3600)?;
-    let resp = client
-        .post(format!("{base_url}/api/files/upload"))
-        .bearer_auth(&token)
-        .query(&[("dir", remote_dir)])
-        .multipart(form)
-        .send()
-        .await?;
-    let _: serde_json::Value = parse_api_json(resp).await?;
-    Ok((filename, len))
-}
-
-pub async fn create_remote_folder_opts(
-    base_url: String,
-    token: String,
-    dir: String,
-    name: String,
-    exist_ok: bool,
-) -> Result<String> {
-    let client = build_http_client(15)?;
-    let resp = client
-        .post(format!("{base_url}/api/files/mkdir"))
-        .bearer_auth(&token)
-        .json(&json!({ "dir": dir, "name": name, "exist_ok": exist_ok }))
-        .send()
-        .await?;
-    let val: serde_json::Value = parse_api_json(resp).await?;
-    Ok(val["created"]
-        .as_str()
-        .map(str::to_string)
-        .unwrap_or_default())
-}
-
-pub async fn create_remote_folder(
-    base_url: String,
-    token: String,
-    dir: String,
-    name: String,
-) -> Result<()> {
-    create_remote_folder_opts(base_url, token, dir, name, false)
-        .await
-        .map(|_| ())
-}
-
-pub async fn transfer_local_to_remote(
-    base_url: String,
-    token: String,
-    items: Vec<super::file_commander::TransferSourceItem>,
-    remote_dest_dir: String,
-    progress_cb: impl Fn(super::file_commander::TransferProgress) + Send + Sync,
-) -> super::file_commander::TransferSummary {
-    use super::file_commander::{TransferDirection, TransferProgress, TransferSummary};
-    use std::collections::HashMap;
-
-    struct LocalFileTask {
-        local_path: PathBuf,
-        rel_dir: Vec<String>,
-        name: String,
-        size: u64,
-    }
-
-    let mut dirs_to_create: Vec<Vec<String>> = Vec::new();
-    let mut files_to_upload: Vec<LocalFileTask> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-    let mut total_bytes: u64 = 0;
-
-    fn walk_local(
-        path: &Path,
-        rel_dir: &[String],
-        depth: usize,
-        dirs_out: &mut Vec<Vec<String>>,
-        files_out: &mut Vec<LocalFileTask>,
-        total_bytes: &mut u64,
-        errors: &mut Vec<String>,
-    ) {
-        if depth > 32 {
-            errors.push(format!("최대 폴더 깊이 초과: {}", path.display()));
-            return;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            errors.push(format!("읽기 실패: {}", path.display()));
-            return;
-        };
-        if meta.file_type().is_symlink() {
-            return;
-        }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if name.is_empty() {
-            return;
-        }
-        if meta.is_dir() {
-            let mut next_rel = rel_dir.to_vec();
-            next_rel.push(name);
-            dirs_out.push(next_rel.clone());
-            match std::fs::read_dir(path) {
-                Ok(rd) => {
-                    for entry in rd.flatten() {
-                        walk_local(
-                            &entry.path(),
-                            &next_rel,
-                            depth + 1,
-                            dirs_out,
-                            files_out,
-                            total_bytes,
-                            errors,
-                        );
-                    }
-                }
-                Err(e) => errors.push(format!("폴더 열기 실패 ({}): {e}", path.display())),
-            }
-        } else if meta.is_file() {
-            let sz = meta.len();
-            *total_bytes = total_bytes.saturating_add(sz);
-            files_out.push(LocalFileTask {
-                local_path: path.to_path_buf(),
-                rel_dir: rel_dir.to_vec(),
-                name,
-                size: sz,
-            });
-        }
-    }
-
-    for item in &items {
-        walk_local(
-            Path::new(&item.path),
-            &[],
-            0,
-            &mut dirs_to_create,
-            &mut files_to_upload,
-            &mut total_bytes,
-            &mut errors,
-        );
-    }
-
-    let total_files = files_to_upload.len();
-    let mut remote_dir_map: HashMap<Vec<String>, String> = HashMap::new();
-    remote_dir_map.insert(Vec::new(), remote_dest_dir.clone());
-
-    let mut dirs_ok = 0usize;
-    let mut aborted_forbidden = false;
-
-    for rel in &dirs_to_create {
-        let Some((name, parent_rel)) = rel.split_last() else {
-            continue;
-        };
-        let Some(parent_remote) = remote_dir_map.get(parent_rel).cloned() else {
-            continue;
-        };
-        progress_cb(TransferProgress {
-            direction: TransferDirection::LocalToRemote,
-            total_files: total_files.max(1),
-            completed_files: 0,
-            bytes_done: 0,
-            bytes_total: total_bytes,
-            current_item: format!("폴더 생성: {name}"),
-        });
-        match create_remote_folder_opts(
-            base_url.clone(),
-            token.clone(),
-            parent_remote,
-            name.clone(),
-            true,
-        )
-        .await
-        {
-            Ok(created_path) if !created_path.is_empty() => {
-                remote_dir_map.insert(rel.clone(), created_path);
-                dirs_ok += 1;
-            }
-            Ok(_) => {
-                dirs_ok += 1;
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                let is_forbidden =
-                    msg.contains("File modification disabled by host") || msg.contains("403");
-                errors.push(msg);
-                if is_forbidden {
-                    aborted_forbidden = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    let mut files_ok = 0usize;
-    let mut bytes_done = 0u64;
-
-    if !aborted_forbidden {
-        for task in files_to_upload {
-            let Some(target_remote_dir) = remote_dir_map.get(&task.rel_dir).cloned() else {
-                continue;
-            };
-            progress_cb(TransferProgress {
-                direction: TransferDirection::LocalToRemote,
-                total_files: total_files.max(1),
-                completed_files: files_ok,
-                bytes_done,
-                bytes_total: total_bytes,
-                current_item: task.name.clone(),
-            });
-            match upload_local_file_streaming(
-                base_url.clone(),
-                token.clone(),
-                target_remote_dir,
-                task.local_path,
-            )
-            .await
-            {
-                Ok((_, sent)) => {
-                    files_ok += 1;
-                    bytes_done = bytes_done.saturating_add(sent.max(task.size));
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let is_forbidden =
-                        msg.contains("File modification disabled by host") || msg.contains("403");
-                    errors.push(format!("{}: {msg}", task.name));
-                    if is_forbidden {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    TransferSummary {
-        direction: TransferDirection::LocalToRemote,
-        files_ok,
-        dirs_ok,
-        bytes: bytes_done,
-        errors,
-        dest_dir: remote_dest_dir,
-    }
-}
-
-pub async fn transfer_remote_to_local(
-    base_url: String,
-    token: String,
-    items: Vec<super::file_commander::TransferSourceItem>,
-    local_dest_dir: PathBuf,
-    progress_cb: impl Fn(super::file_commander::TransferProgress) + Send + Sync,
-) -> super::file_commander::TransferSummary {
-    use super::file_commander::{TransferDirection, TransferProgress, TransferSummary};
-
-    struct RemoteFileTask {
-        remote_path: String,
-        filename: String,
-        target_dir: PathBuf,
-    }
-
-    let mut local_dirs: Vec<PathBuf> = Vec::new();
-    let mut files_to_download: Vec<RemoteFileTask> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-    let mut total_bytes: u64 = 0;
-
-    // BFS traversal of selected remote items (max depth 32)
-    let mut queue: Vec<(String, PathBuf, usize)> = Vec::new();
-    for item in items {
-        if item.is_dir {
-            let safe = sanitize_download_name(&item.name);
-            let sub = local_dest_dir.join(safe);
-            local_dirs.push(sub.clone());
-            queue.push((item.path, sub, 0));
-        } else {
-            files_to_download.push(RemoteFileTask {
-                remote_path: item.path,
-                filename: item.name,
-                target_dir: local_dest_dir.clone(),
-            });
-        }
-    }
-
-    while let Some((remote_dir, local_dir, depth)) = queue.pop() {
-        if depth > 32 {
-            errors.push(format!("최대 폴더 깊이 초과: {remote_dir}"));
-            continue;
-        }
-        match fetch_remote_dir(
-            base_url.clone(),
-            token.clone(),
-            Some(remote_dir.clone()),
-            None,
-            None,
-        )
-        .await
-        {
-            Ok(list) => {
-                for entry in list.entries {
-                    if entry.is_dir {
-                        let safe = sanitize_download_name(&entry.name);
-                        let sub = local_dir.join(safe);
-                        local_dirs.push(sub.clone());
-                        queue.push((entry.path, sub, depth + 1));
-                    } else {
-                        total_bytes = total_bytes.saturating_add(entry.size);
-                        files_to_download.push(RemoteFileTask {
-                            remote_path: entry.path,
-                            filename: entry.name,
-                            target_dir: local_dir.clone(),
-                        });
-                    }
-                }
-            }
-            Err(e) => errors.push(format!("원격 폴더 조회 실패 ({remote_dir}): {e}")),
-        }
-    }
-
-    let mut dirs_ok = 0usize;
-    for d in &local_dirs {
-        match tokio::fs::create_dir_all(d).await {
-            Ok(()) => dirs_ok += 1,
-            Err(e) => errors.push(format!("로컬 폴더 생성 실패 ({}): {e}", d.display())),
-        }
-    }
-
-    let total_files = files_to_download.len();
-    let mut files_ok = 0usize;
-    let mut bytes_done = 0u64;
-
-    for task in files_to_download {
-        let cur_name = task.filename.clone();
-        progress_cb(TransferProgress {
-            direction: TransferDirection::RemoteToLocal,
-            total_files: total_files.max(1),
-            completed_files: files_ok,
-            bytes_done,
-            bytes_total: total_bytes,
-            current_item: cur_name.clone(),
-        });
-
-        let base_bytes = bytes_done;
-        let mut file_bytes = 0u64;
-        match download_remote_file_to_dir(
-            base_url.clone(),
-            token.clone(),
-            task.remote_path,
-            task.filename,
-            task.target_dir,
-            false,
-            |chunk_len| {
-                file_bytes = file_bytes.saturating_add(chunk_len);
-                progress_cb(TransferProgress {
-                    direction: TransferDirection::RemoteToLocal,
-                    total_files: total_files.max(1),
-                    completed_files: files_ok,
-                    bytes_done: base_bytes.saturating_add(file_bytes),
-                    bytes_total: total_bytes.max(base_bytes.saturating_add(file_bytes)),
-                    current_item: cur_name.clone(),
-                });
-            },
-        )
-        .await
-        {
-            Ok(_) => {
-                files_ok += 1;
-                bytes_done = base_bytes.saturating_add(file_bytes);
-            }
-            Err(e) => errors.push(format!("{cur_name}: {e}")),
-        }
-    }
-
-    TransferSummary {
-        direction: TransferDirection::RemoteToLocal,
-        files_ok,
-        dirs_ok,
-        bytes: bytes_done,
-        errors,
-        dest_dir: local_dest_dir.to_string_lossy().into_owned(),
-    }
-}
-
-pub async fn rename_remote_item(
-    base_url: String,
-    token: String,
-    path: String,
-    new_name: String,
-) -> Result<()> {
-    let client = build_http_client(15)?;
-    let resp = client
-        .post(format!("{base_url}/api/files/rename"))
-        .bearer_auth(&token)
-        .json(&json!({ "path": path, "new_name": new_name }))
-        .send()
-        .await?;
-    let _: serde_json::Value = parse_api_json(resp).await?;
-    Ok(())
-}
-
-pub async fn delete_remote_item(base_url: String, token: String, path: String) -> Result<()> {
-    let client = build_http_client(15)?;
-    let resp = client
-        .delete(format!("{base_url}/api/files/item"))
-        .bearer_auth(&token)
-        .query(&[("path", path)])
-        .send()
-        .await?;
-    let _: serde_json::Value = parse_api_json(resp).await?;
-    Ok(())
-}
-
-fn sanitize_download_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| c != '/' && c != '\\' && c != '\0')
-        .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        "download.bin".to_string()
-    } else {
-        cleaned
-    }
-}
-
-fn unique_destination(dir: &Path, filename: &str) -> PathBuf {
-    let first = dir.join(filename);
-    if !first.exists() {
-        return first;
-    }
-    let p = Path::new(filename);
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
-    let ext = p.extension().and_then(|s| s.to_str());
-    for i in 1..10_000 {
-        let candidate_name = match ext {
-            Some(e) => format!("{stem} ({i}).{e}"),
-            None => format!("{stem} ({i})"),
-        };
-        let candidate = dir.join(candidate_name);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    first
+    Ok(TileContent::Pixels(tile.into_raw()))
 }
 
 pub fn modifiers_from_egui(m: &egui::Modifiers) -> KeyModifiers {
@@ -2226,7 +1885,9 @@ pub fn resolve_egui_key_code(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use link_capture::encoder::{OpenH264Encoder, TileDeltaEncoder};
+    use link_capture::encoder::{
+        AdaptiveH264Encoder, OpenH264Encoder, TileDeltaEncoder, VideoEncoder,
+    };
     use link_capture::{PixelFormat, RawFrame};
 
     #[test]
@@ -2244,19 +1905,6 @@ mod tests {
             "https://example.local:8443"
         );
         assert!(normalize_target_url("   ").is_err());
-    }
-
-    #[test]
-    fn alternate_scheme_url_swaps_http_and_https() {
-        assert_eq!(
-            alternate_scheme_url("http://100.64.0.20:8484").as_deref(),
-            Some("https://100.64.0.20:8484")
-        );
-        assert_eq!(
-            alternate_scheme_url("https://100.64.0.20:8484").as_deref(),
-            Some("http://100.64.0.20:8484")
-        );
-        assert_eq!(alternate_scheme_url("ws://100.64.0.20:8484"), None);
     }
 
     #[test]
@@ -2365,6 +2013,41 @@ mod tests {
     }
 
     #[test]
+    fn tile_delta_decoder_moves_what_was_scrolled() {
+        // Every row has another color.
+        let page = |scrolled: usize| RawFrame {
+            width: 640,
+            height: 512,
+            stride: 640 * 4,
+            format: PixelFormat::Rgba,
+            data: (scrolled..scrolled + 512)
+                .flat_map(|line| [(line * 7) as u8, (line / 8) as u8, 200, 255].repeat(640))
+                .collect(),
+            timestamp_ms: 100,
+        };
+        let mut enc = TileDeltaEncoder::new(80, 1920).with_moves(true);
+        let mut dec = TileDeltaDecoder::new();
+        let first = enc.encode(&page(300)).unwrap().expect("first page");
+        dec.decode_packet(&first.packet).expect("decode");
+        for scrolled in [310, 450, 449, 205] {
+            let page = page(scrolled);
+            let packet = enc.encode(&page).unwrap().expect("scrolled");
+            assert!(!packet.full_frame_reset);
+            assert_eq!(packet.packet[24 + 8], 3, "a move comes first");
+            let shown = dec.decode_packet(&packet.packet).expect("decode");
+            for (pixel, expected) in shown.pixels.iter().zip(page.data.as_chunks::<4>().0) {
+                let [r, g, b, _] = *expected;
+                assert_eq!(*pixel, egui::Color32::from_rgb(r, g, b));
+            }
+        }
+
+        // From below the picture.
+        let mut damaged = enc.encode(&page(215)).unwrap().expect("scrolled").packet;
+        damaged[24 + 13 + 2..24 + 13 + 4].copy_from_slice(&500u16.to_be_bytes());
+        assert!(dec.decode_packet(&damaged).is_err());
+    }
+
+    #[test]
     fn h264_stream_decoder_gates_delta_before_keyframe_and_decodes_yuv() {
         let mut enc = OpenH264Encoder::new(4000, 60, 1920).expect("encoder");
         let frame1 = RawFrame {
@@ -2419,6 +2102,70 @@ mod tests {
         assert_eq!((yuv2.width, yuv2.height), (128, 128));
     }
 
+    /// Encodes a picture of colored bars, decodes it like a viewer, and compares.
+    fn assert_colors_survive(enc: &mut dyn VideoEncoder, width: usize, height: usize) {
+        const COLORS: [[u8; 3]; 8] = [
+            [255, 255, 255],
+            [0, 255, 0],
+            [255, 0, 0],
+            [0, 0, 255],
+            [255, 0, 255],
+            [59, 130, 246],
+            [245, 158, 11],
+            [32, 33, 36],
+        ];
+        let bar = width / COLORS.len();
+        let row: Vec<u8> = COLORS
+            .iter()
+            .flat_map(|[r, g, b]| [*b, *g, *r, 255].repeat(bar))
+            .collect();
+        let frame = RawFrame {
+            width: width as u32,
+            height: height as u32,
+            stride: width as u32 * 4,
+            format: PixelFormat::Bgra,
+            data: row.repeat(height),
+            timestamp_ms: 1,
+        };
+        let mut dec = H264StreamDecoder::new();
+        let mut last = None;
+        for _ in 0..5 {
+            let encoded = enc.encode_h264(&frame).expect("encode");
+            let mut packet = vec![0x03, u8::from(encoded.is_keyframe)];
+            packet.resize(18, 0);
+            packet.extend(encoded.data);
+            last = dec.decode_packet(&packet).unwrap().or(last);
+        }
+        let (yuv, _) = last.expect("a picture");
+        assert_eq!(yuv.color_space, YuvColorSpace::Bt709Limited);
+        let picture = super::super::gl_video::yuv_to_color_image(&yuv);
+        let [width, height] = picture.size;
+        for (i, want) in COLORS.iter().enumerate() {
+            let middle = (2 * i + 1) * width / COLORS.len() / 2;
+            let got = picture.pixels[height / 2 * width + middle].to_array();
+            for (got, want) in got.iter().zip(want) {
+                assert!(got.abs_diff(*want) <= 6, "{want:?} became {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn colors_survive_h264() {
+        let mut enc = OpenH264Encoder::new(20_000, 60, 1920).expect("encoder");
+        assert_colors_survive(&mut enc, 512, 64);
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg and a hardware encoder"]
+    fn colors_survive_the_hardware_encoder() {
+        for (width, height) in [(1920, 1080), (2560, 1440)] {
+            let mut enc = AdaptiveH264Encoder::new(20_000, 60, 1920).expect("encoder");
+            assert_colors_survive(&mut enc, width, height);
+            assert!(enc.is_hardware());
+            println!("{} at {width}x{height}: right", enc.backend_name());
+        }
+    }
+
     #[test]
     fn build_viewer_hello_preserves_auto_and_explicit_transports() {
         for mode in [
@@ -2432,17 +2179,46 @@ mod tests {
                 ControlMessage::Hello {
                     supports_h264,
                     supports_tile,
+                    supports_tile_moves,
                     preferred_transport,
                     audio_only,
                     ..
                 } => {
                     assert!(supports_h264);
-                    assert!(supports_tile);
+                    assert!(supports_tile && supports_tile_moves);
                     assert!(!audio_only);
                     assert_eq!(preferred_transport, Some(mode));
                 }
                 other => panic!("expected Hello, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn classifies_and_formats_tls_close_notify_errors_cleanly() {
+        let eof_err = WsError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof",
+        ));
+        assert!(is_recoverable_ws_error(&eof_err));
+        let formatted = format_ws_stream_error(&eof_err);
+        assert!(
+            !formatted.contains("docs.rs/rustls"),
+            "should not leak raw rustls doc URL: {formatted}"
+        );
+        assert_eq!(formatted, connection_lost());
+
+        let reset_err = WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake);
+        assert!(is_recoverable_ws_error(&reset_err));
+
+        let conn_reset = WsError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset by peer",
+        ));
+        assert!(is_recoverable_ws_error(&conn_reset));
+
+        let non_recov = WsError::Utf8;
+        assert!(!is_recoverable_ws_error(&non_recov));
+        assert_ne!(format_ws_stream_error(&non_recov), connection_lost());
     }
 }

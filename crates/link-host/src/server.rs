@@ -1,10 +1,10 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
-use axum::middleware::from_fn_with_state;
+use axum::middleware::{from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -17,12 +17,15 @@ use serde_json::json;
 use tower_http::cors::CorsLayer;
 
 use crate::auth::{
-    extract_ip, formatted_code, require_auth_middleware, AuthManager, CodePayload, PairOutcome,
+    extract_ip, formatted_code, require_admin_middleware, require_auth_middleware,
+    require_controller_middleware, AuthContext, AuthManager, CodePayload, PairOutcome,
 };
 use crate::config::HostStore;
 use crate::discovery::discover_lan_hosts;
 use crate::files::{self, err, ApiErr};
+use crate::host_priority;
 use crate::rtc::{self, RemoteHub};
+use crate::stay_awake::{self, count_transfer, Transfers};
 use crate::video;
 
 #[derive(RustEmbed)]
@@ -34,16 +37,21 @@ pub struct AppState {
     pub store: Arc<HostStore>,
     pub auth: Arc<AuthManager>,
     pub remote: Arc<RemoteHub>,
+    transfers: Transfers,
 }
 
 impl AppState {
     pub fn new(store: Arc<HostStore>) -> Self {
         let auth = Arc::new(AuthManager::new(Arc::clone(&store)));
         let remote = Arc::new(RemoteHub::new(Arc::clone(&store)));
+        let transfers = Transfers::default();
+        host_priority::watch(&remote);
+        stay_awake::watch(&remote, transfers.clone());
         Self {
             store,
             auth,
             remote,
+            transfers,
         }
     }
 
@@ -53,46 +61,55 @@ impl AppState {
             store,
             auth,
             remote,
+            transfers: Transfers::default(),
         }
+    }
+
+    /// Forgets a device, invalidates its logins and closes whatever it has open.
+    pub fn revoke_device(&self, device_id: &str) -> bool {
+        let removed = self.auth.revoke_device(device_id);
+        self.remote.kick_device(device_id);
+        removed
+    }
+
+    /// Applies new permissions to the running host. Turning remote control off also ends the
+    /// screens that are already open and releases keys they hold down.
+    pub fn apply_permissions(&self, next: HostPermissions) -> anyhow::Result<()> {
+        let remote_off = !next.allow_remote;
+        self.store.config.write().expect("cfg lock").permissions = next;
+        if remote_off {
+            self.remote.kick_all_viewers();
+        }
+        self.store.save_config()
     }
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let upload_route = Router::new()
-        .route("/api/files/upload", post(files::upload_files))
-        .layer(axum::extract::DefaultBodyLimit::disable());
+    let transfer = from_fn_with_state(state.transfers.clone(), count_transfer);
 
-    let protected = Router::new()
-        .route("/api/host", get(get_host_info))
-        .route("/api/files/roots", get(files::get_roots))
-        .route("/api/files/list", get(files::list_dir))
-        .route("/api/files/download", get(files::download_file))
-        .route("/api/files/thumbnail", get(files::thumbnail))
-        .merge(upload_route)
+    // Changes files or copies the clipboard: not for view-only devices.
+    let controller_only = Router::new()
+        .route(
+            "/api/files/upload",
+            post(files::upload_files)
+                .layer(axum::extract::DefaultBodyLimit::disable())
+                .layer(transfer.clone()),
+        )
         .route("/api/files/mkdir", post(files::mkdir))
         .route("/api/files/rename", post(files::rename_item))
         .route("/api/files/item", delete(files::delete_item))
         .route(
             "/api/files/favorites",
-            get(files::get_favorites)
-                .post(files::add_favorite)
-                .delete(files::remove_favorite),
+            post(files::add_favorite).delete(files::remove_favorite),
         )
-        .route("/api/video/library", get(video::library))
-        .route("/api/video/stream", get(video::stream_video))
-        .route("/api/video/subtitles", get(video::get_subtitles))
-        .route("/api/video/subtitle", get(video::serve_subtitle_vtt))
-        .route(
-            "/api/video/resume",
-            get(video::get_resume).put(video::put_resume),
-        )
-        .route("/api/remote/displays", get(rtc::get_displays))
-        .route("/api/remote/ice-config", get(rtc::get_ice_config))
         .route(
             "/api/remote/clipboard",
             get(rtc::get_clipboard).post(rtc::set_clipboard),
         )
-        .route("/api/remote/sessions", get(rtc::get_remote_sessions))
+        .route_layer(from_fn(require_controller_middleware));
+
+    // Decides who may do what: see `require_admin_middleware`.
+    let admin_only = Router::new()
         .route("/api/remote/sessions/policy", post(rtc::set_remote_policy))
         .route(
             "/api/remote/sessions/:session_id/role",
@@ -102,17 +119,48 @@ pub fn build_router(state: AppState) -> Router {
             "/api/remote/sessions/:session_id",
             delete(rtc::kick_remote_session),
         )
-        .route("/api/remote/webrtc/offer", post(rtc::webrtc_offer))
-        .route("/ws/remote", get(rtc::ws_remote_handler))
-        .route("/ws/control", get(rtc::ws_control_handler))
-        .route("/api/devices", get(list_trusted_devices))
         .route("/api/devices/:id", delete(revoke_trusted_device))
         .route("/api/devices/pending", get(list_pending_approvals))
         .route("/api/devices/approve", post(approve_pending))
         .route("/api/devices/code", get(get_pairing_code))
         .route("/api/devices/rotate-code", post(rotate_pairing_code))
-        .route("/api/discovery/lan", get(scan_lan))
         .route("/api/settings/permissions", put(update_permissions))
+        .route_layer(from_fn_with_state(
+            Arc::clone(&state.store),
+            require_admin_middleware,
+        ));
+
+    let protected = Router::new()
+        .route("/api/host", get(get_host_info))
+        .route("/api/files/roots", get(files::get_roots))
+        .route("/api/files/list", get(files::list_dir))
+        .route(
+            "/api/files/download",
+            get(files::download_file).layer(transfer.clone()),
+        )
+        .route("/api/files/thumbnail", get(files::thumbnail))
+        .route("/api/files/favorites", get(files::get_favorites))
+        .route("/api/video/library", get(video::library))
+        .route(
+            "/api/video/stream",
+            get(video::stream_video).layer(transfer),
+        )
+        .route("/api/video/subtitles", get(video::get_subtitles))
+        .route("/api/video/subtitle", get(video::serve_subtitle_vtt))
+        .route(
+            "/api/video/resume",
+            get(video::get_resume).put(video::put_resume),
+        )
+        .route("/api/remote/displays", get(rtc::get_displays))
+        .route("/api/remote/ice-config", get(rtc::get_ice_config))
+        .route("/api/remote/sessions", get(rtc::get_remote_sessions))
+        .route("/api/remote/webrtc/offer", post(rtc::webrtc_offer))
+        .route("/ws/remote", get(rtc::ws_remote_handler))
+        .route("/ws/control", get(rtc::ws_control_handler))
+        .route("/api/devices", get(list_trusted_devices))
+        .route("/api/discovery/lan", get(scan_lan))
+        .merge(controller_only)
+        .merge(admin_only)
         .route_layer(from_fn_with_state(
             Arc::clone(&state.auth),
             require_auth_middleware,
@@ -165,6 +213,7 @@ async fn pair_handler(
     Json(req): Json<PairRequest>,
 ) -> Result<Json<PairResponse>, ApiErr> {
     let ip = extract_ip(&headers, peer.as_ref());
+    let view_only = is_view_only(&state, &req.device_id);
     let outcome = state
         .auth
         .pair_with_code(
@@ -182,7 +231,7 @@ async fn pair_handler(
             status: "approved".into(),
             token: Some(token),
             request_id: None,
-            host: Some(build_host_info(&state)),
+            host: Some(build_host_info(&state, view_only)),
         })),
         PairOutcome::Pending { request_id } => Ok(Json(PairResponse {
             status: "pending".into(),
@@ -211,7 +260,7 @@ async fn pair_status_handler(
             status: "approved".into(),
             token: Some(token),
             request_id: None,
-            host: Some(build_host_info(&state)),
+            host: Some(build_host_info(&state, false)),
         })),
         None => Ok(Json(PairResponse {
             status: "pending".into(),
@@ -257,11 +306,18 @@ async fn verify_handler(
         status: "approved".into(),
         token: Some(token),
         request_id: None,
-        host: Some(build_host_info(&state)),
+        host: Some(build_host_info(
+            &state,
+            is_view_only(&state, &req.device_id),
+        )),
     }))
 }
 
-fn build_host_info(state: &AppState) -> HostInfo {
+fn is_view_only(state: &AppState, device_id: &str) -> bool {
+    state.store.device_is_view_only(device_id).unwrap_or(false)
+}
+
+fn build_host_info(state: &AppState, view_only: bool) -> HostInfo {
     let cfg = state.store.config.read().expect("cfg lock").clone();
     HostInfo {
         host_id: state.store.identity.device_id.clone(),
@@ -271,11 +327,15 @@ fn build_host_info(state: &AppState) -> HostInfo {
         displays: state.remote.displays(),
         capabilities: state.remote.capabilities(),
         permissions: cfg.permissions,
+        view_only,
     }
 }
 
-async fn get_host_info(State(state): State<AppState>) -> Json<HostInfo> {
-    Json(build_host_info(&state))
+async fn get_host_info(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Json<HostInfo> {
+    Json(build_host_info(&state, ctx.view_only))
 }
 
 async fn list_trusted_devices(State(state): State<AppState>) -> Json<Vec<TrustedDevice>> {
@@ -293,7 +353,7 @@ async fn revoke_trusted_device(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
-    if state.auth.revoke_device(&id) {
+    if state.revoke_device(&id) {
         Ok(Json(json!({ "revoked": id })))
     } else {
         Err(err(StatusCode::NOT_FOUND, "Device not found"))
@@ -345,13 +405,11 @@ async fn scan_lan() -> Json<Vec<link_protocol::DiscoveredHost>> {
 async fn update_permissions(
     State(state): State<AppState>,
     Json(next): Json<HostPermissions>,
-) -> Json<HostPermissions> {
-    {
-        let mut cfg = state.store.config.write().expect("cfg lock");
-        cfg.permissions = next.clone();
-    }
-    let _ = state.store.save_config();
-    Json(next)
+) -> Result<Json<HostPermissions>, ApiErr> {
+    state
+        .apply_permissions(next.clone())
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(Json(next))
 }
 
 async fn serve_embedded_pwa(uri: Uri) -> Response {
@@ -399,51 +457,111 @@ pub fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
     o[0] == 100 && (64..=127).contains(&o[1])
 }
 
-pub fn collect_host_urls(port: u16, tls: bool) -> Vec<String> {
+/// The addresses at which other devices can open a host that listens on `bind`, the most useful first.
+/// The last one is for this computer itself.
+pub fn collect_host_urls(bind: SocketAddr, tls: bool) -> Vec<String> {
+    let interfaces = local_ip_address::list_afinet_netifas()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(name, ip)| match ip {
+            IpAddr::V4(ip) => Some((name, ip)),
+            IpAddr::V6(_) => None,
+        });
     let scheme = if tls { "https" } else { "http" };
-    let mut tailscale_ips = Vec::new();
-    let mut lan_ips = Vec::new();
-    let mut other_ips = Vec::new();
-
-    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
-        for (_, ip) in ifaces {
-            if let IpAddr::V4(v4) = ip {
-                if v4.is_loopback() || v4.is_link_local() {
-                    continue;
-                }
-                if is_tailscale_ipv4(v4) {
-                    if !tailscale_ips.contains(&v4) {
-                        tailscale_ips.push(v4);
-                    }
-                } else if v4.is_private() {
-                    if !lan_ips.contains(&v4) {
-                        lan_ips.push(v4);
-                    }
-                } else if !other_ips.contains(&v4) {
-                    other_ips.push(v4);
-                }
-            }
-        }
-    }
-
-    tailscale_ips.sort();
-    lan_ips.sort();
-    other_ips.sort();
-
-    let mut urls = Vec::new();
-    for ip in tailscale_ips.into_iter().chain(lan_ips).chain(other_ips) {
-        urls.push(format!("{scheme}://{ip}:{port}"));
-    }
-    urls.push(format!("{scheme}://127.0.0.1:{port}"));
-    urls
+    reachable_ips(bind.ip(), interfaces, main_ipv4())
+        .into_iter()
+        .map(|ip| format!("{scheme}://{}", SocketAddr::new(ip, bind.port())))
+        .collect()
 }
 
-pub fn print_host_banner(port: u16, tls: bool, code: &str, relay_url: Option<&str>) {
-    let urls = collect_host_urls(port, tls);
+/// The address this computer uses towards the internet. Connecting a UDP socket sends nothing.
+fn main_ipv4() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    let anywhere_outside = Ipv4Addr::new(192, 0, 2, 1);
+    socket.connect((anywhere_outside, 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
+}
+
+/// Networks that exist only inside this computer, for containers and virtual machines.
+fn is_internal_network(interface: &str) -> bool {
+    const PREFIXES: [&str; 17] = [
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "lxc",
+        "lxd",
+        "incus",
+        "podman",
+        "cni",
+        "flannel",
+        "cali",
+        "waydroid",
+        "vmnet",
+        "vboxnet",
+        "bridge1",
+        "virtualbox",
+        "vmware",
+    ];
+    let interface = interface.to_ascii_lowercase();
+    PREFIXES.iter().any(|p| interface.starts_with(p))
+}
+
+fn reachable_ips(
+    bind: IpAddr,
+    interfaces: impl IntoIterator<Item = (String, Ipv4Addr)>,
+    main: Option<Ipv4Addr>,
+) -> Vec<IpAddr> {
+    if !bind.is_unspecified() {
+        return vec![bind];
+    }
+    let mut ranked: Vec<(u8, Ipv4Addr)> = interfaces
+        .into_iter()
+        .filter(|(name, ip)| {
+            // An address in use towards the internet counts, whatever its network is called: with a
+            // virtual switch of Windows, or a bridge, that is how the computer is connected.
+            !ip.is_loopback()
+                && !ip.is_link_local()
+                && (Some(*ip) == main || !is_internal_network(name))
+        })
+        .map(|(_, ip)| {
+            let rank = if is_tailscale_ipv4(ip) {
+                0
+            } else if Some(ip) == main {
+                1
+            } else if ip.is_private() {
+                2
+            } else {
+                3
+            };
+            (rank, ip)
+        })
+        .collect();
+    ranked.sort();
+    ranked.dedup();
+    ranked
+        .into_iter()
+        .map(|(_, ip)| IpAddr::V4(ip))
+        .chain([IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        .collect()
+}
+
+/// Address for the QR code: scanning it opens the viewer and pairs with the one-time code.
+pub fn pairing_url(base: &str, code: &str) -> String {
+    let digits: String = code.chars().filter(char::is_ascii_digit).collect();
+    format!("{base}/#pair={digits}")
+}
+
+/// Prints how to connect: the pairing code, the addresses and a QR code to scan.
+pub fn print_host_banner(bind: SocketAddr, tls: bool, code: &str, relay_url: Option<&str>) {
+    let urls = collect_host_urls(bind, tls);
 
     println!("\n=======================================================");
     println!("  link-anything Host Active");
-    println!("  10-Digit Pairing Code : {code}");
+    println!("  10-Digit Pairing Code : {code}  (works once)");
     for u in &urls {
         println!("  Viewer URL            : {u}");
     }
@@ -452,25 +570,59 @@ pub fn print_host_banner(port: u16, tls: bool, code: &str, relay_url: Option<&st
     }
     println!("=======================================================\n");
 
-    if let Some(qr_target) = urls
+    let Some(base) = urls
         .iter()
         .find(|u| !u.contains("://127.0.0.1:"))
         .or_else(|| urls.first())
-    {
-        if let Ok(qr) = QrCode::new(qr_target.as_bytes()) {
-            let rendered = qr
-                .render::<unicode::Dense1x2>()
-                .dark_color(unicode::Dense1x2::Light)
-                .light_color(unicode::Dense1x2::Dark)
-                .build();
-            println!("{rendered}\n");
-        }
+    else {
+        return;
+    };
+    if let Ok(qr) = QrCode::new(pairing_url(base, code).as_bytes()) {
+        let rendered = qr
+            .render::<unicode::Dense1x2>()
+            .dark_color(unicode::Dense1x2::Light)
+            .light_color(unicode::Dense1x2::Dark)
+            .build();
+        println!("{rendered}");
+        println!("  Scan with the phone to connect and pair in one step.\n");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_that_other_devices_can_open_come_first() {
+        let v4 = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let interfaces = || {
+            [
+                ("lo", "127.0.0.1"),
+                ("docker0", "172.17.0.1"),
+                ("br-1f2e", "172.18.0.1"),
+                ("lxcbr0", "10.0.3.1"),
+                ("vEthernet (External)", "192.168.0.20"),
+                ("wg0", "10.8.0.2"),
+                ("tailscale0", "100.101.1.2"),
+                ("eth9", "169.254.3.4"),
+            ]
+            .map(|(name, ip)| (name.to_string(), v4(ip)))
+        };
+        let shown = |bind: &str, main: Option<&str>| -> Vec<String> {
+            reachable_ips(bind.parse().unwrap(), interfaces(), main.map(v4))
+                .iter()
+                .map(IpAddr::to_string)
+                .collect()
+        };
+        assert_eq!(
+            shown("0.0.0.0", Some("192.168.0.20")),
+            ["100.101.1.2", "192.168.0.20", "10.8.0.2", "127.0.0.1"]
+        );
+        // The bridge of a computer that is connected through it.
+        assert_eq!(shown("0.0.0.0", Some("10.0.3.1"))[1], "10.0.3.1");
+        assert_eq!(shown("127.0.0.1", None), ["127.0.0.1"]);
+        assert_eq!(shown("192.168.0.20", None), ["192.168.0.20"]);
+    }
     use axum::body::Body;
     use axum::http::Request;
     use futures_util::{SinkExt, StreamExt};
@@ -772,6 +924,32 @@ mod tests {
         );
         let ko_bytes = ko_res.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&ko_bytes[..], "안녕하세요 Link Anything".as_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_web_page_among_the_files_cannot_use_the_login() {
+        let (_cfg, root, state) = test_state();
+        let code = state.auth.current_code();
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+        for (name, policy) in [
+            ("invoice.html", Some("sandbox")),
+            ("logo.svg", Some("sandbox")),
+            // Browsers would not show it.
+            ("manual.pdf", None),
+        ] {
+            let file = root.path().join(name);
+            std::fs::write(&file, b"<script>fetch('/api/host')</script>").unwrap();
+            let path = url_encode_query(&file.to_string_lossy());
+            let request = Request::builder()
+                .uri(format!("/api/files/download?path={path}&token={token}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let sent = response.headers().get("content-security-policy");
+            assert_eq!(sent.map(|v| v.to_str().unwrap()), policy, "{name}");
+        }
     }
 
     #[tokio::test]
@@ -1100,7 +1278,7 @@ mod tests {
             Box::new(mock_inj),
         ));
         let state = AppState::with_remote(Arc::clone(&store), Arc::clone(&remote));
-        let code = state.auth.current_code();
+        let auth = Arc::clone(&state.auth);
         let app = build_router(state);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1113,7 +1291,7 @@ mod tests {
         let pair1: PairResponse = client
             .post(format!("http://{addr}/api/auth/pair"))
             .json(&json!({
-                "code": code,
+                "code": auth.current_code(),
                 "device_id": "ctrl-1",
                 "device_name": "Controller One",
                 "os": "linux"
@@ -1129,7 +1307,7 @@ mod tests {
         let pair2: PairResponse = client
             .post(format!("http://{addr}/api/auth/pair"))
             .json(&json!({
-                "code": code,
+                "code": auth.current_code(),
                 "device_id": "ctrl-2",
                 "device_name": "Controller Two",
                 "os": "web"
@@ -1163,6 +1341,7 @@ mod tests {
                 os: Some(OsKind::Linux),
                 supports_h264: true,
                 supports_tile: true,
+                supports_tile_moves: true,
                 preferred_transport: Some(TransportMode::WsH264),
                 audio_only: false,
             })
@@ -1181,6 +1360,7 @@ mod tests {
                 os: Some(OsKind::Web),
                 supports_h264: true,
                 supports_tile: true,
+                supports_tile_moves: true,
                 preferred_transport: Some(TransportMode::WsH264),
                 audio_only: false,
             })
@@ -1425,5 +1605,635 @@ mod tests {
         let _ = ws1.close(None).await;
         let _ = ws2.close(None).await;
         let _ = ws_aud.close(None).await;
+    }
+
+    #[tokio::test]
+    async fn wss_remote_clean_close_sends_tls_close_notify_without_unexpected_eof() {
+        let (_cfg, _root, state) = test_state();
+        let code = state.auth.current_code();
+        let known_hosts = Arc::clone(&state.store.known_hosts);
+        let remote_shutdown = Arc::clone(&state.remote);
+        let tls_cfg = crate::tls::load_or_create_tls_config(&state.store.config_dir)
+            .await
+            .expect("tls config");
+        let acceptor = crate::tls::build_tls_acceptor(tls_cfg);
+        let handle = axum_server::Handle::new();
+        let listen_handle = handle.clone();
+        let app = build_router(state);
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum_server::from_tcp(std_listener)
+                .acceptor(acceptor)
+                .handle(listen_handle)
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await;
+        });
+
+        let tls = known_hosts.tls_config(&format!("https://{addr}"));
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls.clone())
+            .build()
+            .unwrap();
+        let pair: PairResponse = client
+            .post(format!("https://{addr}/api/auth/pair"))
+            .json(&json!({
+                "code": code,
+                "device_id": "tls-e2e-viewer",
+                "device_name": "TLS Viewer",
+                "os": "windows"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = pair.token.unwrap();
+
+        let ws_url = format!("wss://{addr}/ws/remote?token={token}");
+        let connector = Some(tokio_tungstenite::Connector::Rustls(Arc::new(tls)));
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async_tls_with_config(&ws_url, None, true, connector)
+                .await
+                .expect("wss connect");
+
+        // Wait for at least one binary frame to prove active streaming over WSS.
+        let mut got_frame = false;
+        for _ in 0..10 {
+            let item = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .expect("frame timeout")
+                .expect("stream open")
+                .expect("valid ws frame");
+            if matches!(item, TMsg::Binary(_)) {
+                got_frame = true;
+                break;
+            }
+        }
+        assert!(got_frame, "expected binary frame over WSS");
+
+        // Trigger host shutdown: active WS session must close cleanly without TLS UnexpectedEof.
+        remote_shutdown.shutdown_all_sessions();
+        handle.graceful_shutdown(Some(std::time::Duration::from_millis(500)));
+
+        let mut saw_close = false;
+        for _ in 0..32 {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), ws.next()).await {
+                Ok(Some(Ok(TMsg::Close(_)))) => {
+                    saw_close = true;
+                }
+                Ok(Some(Ok(_))) => continue,
+                Ok(None) => break,
+                Ok(Some(Err(e))) => {
+                    panic!("expected clean TLS close without UnexpectedEof, got error: {e}");
+                }
+                Err(_) => panic!("timed out waiting for WSS close"),
+            }
+        }
+        assert!(
+            saw_close,
+            "expected explicit WebSocket Close frame before EOF"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_remote_rejects_with_403_when_allow_remote_disabled() {
+        let (_cfg, _root, state) = test_state();
+        {
+            let mut cfg = state.store.config.write().unwrap();
+            cfg.permissions.allow_remote = false;
+        }
+        let code = state.auth.current_code();
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let pair: PairResponse = client
+            .post(format!("http://{addr}/api/auth/pair"))
+            .json(&json!({
+                "code": code,
+                "device_id": "perm-viewer",
+                "device_name": "Perm",
+                "os": "windows"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = pair.token.unwrap();
+
+        for path in ["ws/remote", "ws/control"] {
+            let err = connect_async(format!("ws://{addr}/{path}?token={token}"))
+                .await
+                .expect_err("expected 403 rejection before upgrade");
+            match err {
+                tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                    assert_eq!(resp.status().as_u16(), 403, "path={path}");
+                }
+                other => panic!("expected HTTP 403 error for {path}, got {other:?}"),
+            }
+        }
+    }
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn upload(
+        app: &Router,
+        token: &str,
+        dir: &std::path::Path,
+        extra: &str,
+        name: &str,
+        content: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let body = format!(
+            "--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"{name}\"\r\n\r\n{content}\r\n--XX--\r\n"
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/files/upload?dir={}{extra}",
+                url_encode_query(&dir.to_string_lossy())
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "multipart/form-data; boundary=XX")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn view_only_devices_cannot_change_anything() {
+        let (_cfg, root, state) = test_state();
+        std::fs::write(root.path().join("a.txt"), "a").unwrap();
+        let code = state.auth.current_code();
+        let store = Arc::clone(&state.store);
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+        store.set_device_view_only("test-viewer-1", true);
+
+        let dir = root.path().to_string_lossy().into_owned();
+        let file = root.path().join("a.txt").to_string_lossy().into_owned();
+        let perms = serde_json::to_value(store.permissions()).unwrap();
+        for (method, uri, body) in [
+            (
+                "POST",
+                "/api/files/mkdir".to_string(),
+                Some(json!({"dir": dir, "name": "x"})),
+            ),
+            (
+                "POST",
+                "/api/files/rename".to_string(),
+                Some(json!({"path": file, "new_name": "b.txt"})),
+            ),
+            (
+                "DELETE",
+                format!("/api/files/item?path={}", url_encode_query(&file)),
+                None,
+            ),
+            ("GET", "/api/remote/clipboard".to_string(), None),
+            (
+                "POST",
+                "/api/remote/clipboard".to_string(),
+                Some(json!({"text": "x"})),
+            ),
+            ("PUT", "/api/settings/permissions".to_string(), Some(perms)),
+            ("GET", "/api/devices/code".to_string(), None),
+            ("GET", "/api/devices/pending".to_string(), None),
+            (
+                "POST",
+                "/api/remote/sessions/policy".to_string(),
+                Some(json!({"policy": "shared"})),
+            ),
+        ] {
+            let (status, _) = call(&app, method, &uri, &token, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        }
+        let (status, _) = upload(&app, &token, root.path(), "", "b.txt", "b").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(names_in(root.path()), ["a.txt"]);
+
+        // Watching and reading stay available.
+        let (status, _) = call(&app, "GET", "/api/files/roots", &token, None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_files_only_host_cannot_be_opened_up_remotely() {
+        let (_cfg, _root, state) = test_state();
+        state.store.config.write().unwrap().permissions.allow_remote = false;
+        let code = state.auth.current_code();
+        let admin = state.auth.issue_local_admin_token();
+        let store = Arc::clone(&state.store);
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+
+        let mut wanted = store.permissions();
+        wanted.allow_remote = true;
+        let wanted = serde_json::to_value(wanted).unwrap();
+        let uri = "/api/settings/permissions";
+        let (status, _) = call(&app, "PUT", uri, &token, Some(wanted.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!store.permissions().allow_remote);
+
+        // The host computer itself still can.
+        let (status, _) = call(&app, "PUT", uri, &admin, Some(wanted)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(store.permissions().allow_remote);
+    }
+
+    #[tokio::test]
+    async fn uploads_never_replace_a_file_unless_asked() {
+        let (_cfg, root, state) = test_state();
+        std::fs::write(root.path().join("note.txt"), "old").unwrap();
+        let code = state.auth.current_code();
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+        let read = |name: &str| std::fs::read_to_string(root.path().join(name)).unwrap();
+
+        let (status, body) = upload(&app, &token, root.path(), "", "note.txt", "new").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["uploaded"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("note (1).txt"));
+        assert_eq!(read("note.txt"), "old");
+        assert_eq!(read("note (1).txt"), "new");
+
+        let extra = "&on_conflict=overwrite";
+        let (status, _) = upload(&app, &token, root.path(), extra, "note.txt", "newer").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read("note.txt"), "newer");
+        assert_eq!(names_in(root.path()), ["note (1).txt", "note.txt"]);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_upload_leaves_the_old_file_and_no_leftovers() {
+        let (_cfg, root, state) = test_state();
+        std::fs::write(root.path().join("note.txt"), "old").unwrap();
+        let code = state.auth.current_code();
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+
+        // The closing boundary never arrives, as when the phone loses its connection.
+        let cut =
+            "--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"note.txt\"\r\n\r\npart";
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/files/upload?on_conflict=overwrite&dir={}",
+                url_encode_query(&root.path().to_string_lossy())
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "multipart/form-data; boundary=XX")
+            .body(Body::from(cut))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(names_in(root.path()), ["note.txt"]);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("note.txt")).unwrap(),
+            "old"
+        );
+    }
+
+    #[tokio::test]
+    async fn renaming_onto_an_existing_file_is_refused() {
+        let (_cfg, root, state) = test_state();
+        std::fs::write(root.path().join("a.txt"), "a").unwrap();
+        std::fs::write(root.path().join("b.txt"), "b").unwrap();
+        let code = state.auth.current_code();
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+        let a = root.path().join("a.txt").to_string_lossy().into_owned();
+        let rename = |to: &str| Some(json!({ "path": a, "new_name": to }));
+
+        let uri = "/api/files/rename";
+        let (status, _) = call(&app, "POST", uri, &token, rename("b.txt")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("b.txt")).unwrap(),
+            "b"
+        );
+        let (status, _) = call(&app, "POST", uri, &token, rename("c.txt")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names_in(root.path()), ["b.txt", "c.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_a_shared_folder_can_be_opened() {
+        use std::os::unix::fs::symlink;
+        let (_cfg, root, state) = test_state();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("photos")).unwrap();
+        symlink(root.path().join("photos"), root.path().join("inside")).unwrap();
+        symlink(outside.path(), root.path().join("outside")).unwrap();
+        let app = build_router(state.clone());
+        let token = pair_test_token(&app, &state.auth.current_code()).await;
+
+        let (status, list) = call(&app, "GET", "/api/files/list", &token, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let is_dir = |name: &str| {
+            let entries = list["entries"].as_array().unwrap();
+            let entry = entries.iter().find(|e| e["name"] == name).unwrap();
+            entry["is_dir"].as_bool().unwrap()
+        };
+        assert!(is_dir("photos") && is_dir("inside"));
+        assert!(!is_dir("outside"));
+    }
+
+    #[tokio::test]
+    async fn thumbnails_of_phone_photos_are_upright() {
+        let (_cfg, root, state) = test_state();
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(200, 100)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        // "Turn right by 90 degrees" as the only entry of an EXIF block.
+        let exif = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let mut photo = jpeg.into_inner();
+        photo.splice(2..2, exif.iter().copied());
+        let path = root.path().join("photo.jpg");
+        std::fs::write(&path, photo).unwrap();
+
+        let app = build_router(state.clone());
+        let token = pair_test_token(&app, &state.auth.current_code()).await;
+        let uri = format!(
+            "/api/files/thumbnail?path={}",
+            url_encode_query(&path.to_string_lossy())
+        );
+        let req = Request::builder()
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let thumb = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (128, 256));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deleting_or_renaming_a_link_leaves_its_target_alone() {
+        let (_cfg, root, state) = test_state();
+        let photos = root.path().join("photos");
+        std::fs::create_dir(&photos).unwrap();
+        std::fs::write(photos.join("1.jpg"), "x").unwrap();
+        std::os::unix::fs::symlink(&photos, root.path().join("link")).unwrap();
+        let code = state.auth.current_code();
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+
+        let link = root.path().join("link").to_string_lossy().into_owned();
+        let body = Some(json!({ "path": link, "new_name": "link2" }));
+        let (status, _) = call(&app, "POST", "/api/files/rename", &token, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names_in(root.path()), ["link2", "photos"]);
+
+        let link2 = root.path().join("link2").to_string_lossy().into_owned();
+        let uri = format!("/api/files/item?path={}", url_encode_query(&link2));
+        let (status, _) = call(&app, "DELETE", &uri, &token, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names_in(root.path()), ["photos"]);
+        assert_eq!(names_in(&photos), ["1.jpg"]);
+
+        // The shared folder itself stays.
+        let uri = format!(
+            "/api/files/item?path={}",
+            url_encode_query(&root.path().to_string_lossy())
+        );
+        let (status, _) = call(&app, "DELETE", &uri, &token, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    type Ws = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn serve(state: AppState) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    async fn pair_over_http(state: &AppState, addr: SocketAddr, device: &str) -> String {
+        let resp: serde_json::Value = reqwest::Client::new()
+            .post(format!("http://{addr}/api/auth/pair"))
+            .json(&json!({
+                "code": state.auth.current_code(),
+                "device_id": device,
+                "device_name": device,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        resp["token"].as_str().expect("token").to_string()
+    }
+
+    async fn open_ws(addr: SocketAddr, path: &str, token: &str) -> Ws {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        connect_async(format!("ws://{addr}{path}{sep}token={token}"))
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn say_hello(ws: &mut Ws) -> (String, link_protocol::InputRole) {
+        let hello = ControlMessage::Hello {
+            viewer_id: None,
+            device_name: None,
+            os: None,
+            supports_h264: false,
+            supports_tile: true,
+            supports_tile_moves: true,
+            preferred_transport: Some(link_protocol::TransportMode::WsTile),
+            audio_only: false,
+        };
+        ws.send(TMsg::Text(serde_json::to_string(&hello).unwrap()))
+            .await
+            .unwrap();
+        wait_for(ws, |m| match m {
+            ControlMessage::SessionState {
+                session_id, role, ..
+            } => Some((session_id, role)),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn wait_for<T>(ws: &mut Ws, pick: impl Fn(ControlMessage) -> Option<T>) -> T {
+        let search = async {
+            while let Some(Ok(msg)) = ws.next().await {
+                let TMsg::Text(txt) = msg else { continue };
+                if let Some(found) = serde_json::from_str(&txt).ok().and_then(&pick) {
+                    return found;
+                }
+            }
+            panic!("connection closed before the expected message");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), search)
+            .await
+            .expect("expected message did not arrive")
+    }
+
+    #[tokio::test]
+    async fn revoking_a_device_closes_its_screen_and_says_why() {
+        let (_cfg, _root, state) = test_state();
+        let addr = serve(state.clone()).await;
+        let token = pair_over_http(&state, addr, "phone").await;
+        let mut ws = open_ws(addr, "/ws/remote", &token).await;
+        say_hello(&mut ws).await;
+
+        assert!(state.revoke_device("phone"));
+        let reason = wait_for(&mut ws, |m| match m {
+            ControlMessage::SessionEnded { reason } => Some(reason),
+            _ => None,
+        })
+        .await;
+        assert_eq!(reason, link_protocol::SessionEndReason::Revoked);
+        assert!(state.remote.sessions_summary().viewers.is_empty());
+        assert!(
+            connect_async(format!("ws://{addr}/ws/remote?token={token}"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_view_only_device_stays_view_only_after_reconnecting() {
+        use link_protocol::InputRole;
+        let (_cfg, _root, state) = test_state();
+        let addr = serve(state.clone()).await;
+        let token = pair_over_http(&state, addr, "guest").await;
+        let mut ws = open_ws(addr, "/ws/remote", &token).await;
+        let (session_id, role) = say_hello(&mut ws).await;
+        assert_eq!(role, InputRole::Controller);
+        state
+            .remote
+            .set_viewer_role(&session_id, InputRole::ViewOnly, None)
+            .unwrap();
+        drop(ws);
+
+        let mut again = open_ws(addr, "/ws/remote", &token).await;
+        assert_eq!(say_hello(&mut again).await.1, InputRole::ViewOnly);
+    }
+
+    #[tokio::test]
+    async fn limiting_yourself_can_be_undone_and_ends_with_the_session() {
+        use link_protocol::InputRole;
+        let (_cfg, _root, state) = test_state();
+        let app = build_router(state.clone());
+        let addr = serve(state.clone()).await;
+        let token = pair_over_http(&state, addr, "phone").await;
+        let mut ws = open_ws(addr, "/ws/remote", &token).await;
+        let (session_id, _) = say_hello(&mut ws).await;
+
+        let route = format!("/api/remote/sessions/{session_id}/role");
+        for role in ["view_only", "controller", "view_only"] {
+            let body = Some(json!({ "role": role }));
+            let (status, summary) = call(&app, "POST", &route, &token, body).await;
+            assert_eq!(status, StatusCode::OK, "{role}");
+            assert_eq!(summary["viewers"][0]["role"], role);
+        }
+        drop(ws);
+
+        let mut again = open_ws(addr, "/ws/remote", &token).await;
+        assert_eq!(say_hello(&mut again).await.1, InputRole::Controller);
+    }
+
+    #[tokio::test]
+    async fn a_device_cannot_attach_its_input_to_another_devices_session() {
+        let (_cfg, _root, state) = test_state();
+        let addr = serve(state.clone()).await;
+        let owner = pair_over_http(&state, addr, "owner").await;
+        let guest = pair_over_http(&state, addr, "guest").await;
+        state.store.set_device_view_only("guest", true);
+        let mut owner_ws = open_ws(addr, "/ws/remote", &owner).await;
+        let (owner_session, _) = say_hello(&mut owner_ws).await;
+
+        let path = format!("/ws/control?session_id={owner_session}");
+        let mut guest_ws = open_ws(addr, &path, &guest).await;
+        let click = ControlMessage::Input(InputEvent::MouseMoveRel { dx: 1.0, dy: 1.0 });
+        guest_ws
+            .send(TMsg::Text(serde_json::to_string(&click).unwrap()))
+            .await
+            .unwrap();
+        // Answered after the input above was handled.
+        guest_ws
+            .send(TMsg::Text(
+                serde_json::to_string(&ControlMessage::Ping { ts: 7 }).unwrap(),
+            ))
+            .await
+            .unwrap();
+        wait_for(&mut guest_ws, |m| {
+            matches!(m, ControlMessage::Pong { ts: 7 }).then_some(())
+        })
+        .await;
+        assert_eq!(state.remote.injected_input_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_webrtc_offer_leaves_no_viewer_behind() {
+        let (_cfg, _root, state) = test_state();
+        let code = state.auth.current_code();
+        let remote = Arc::clone(&state.remote);
+        let app = build_router(state);
+        let token = pair_test_token(&app, &code).await;
+        for sdp in [
+            "nonsense",
+            "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n",
+        ] {
+            let body = Some(json!({ "sdp": sdp }));
+            let (status, _) = call(&app, "POST", "/api/remote/webrtc/offer", &token, body).await;
+            assert!(!status.is_success(), "{sdp:?}");
+            assert!(remote.sessions_summary().viewers.is_empty(), "{sdp:?}");
+        }
     }
 }

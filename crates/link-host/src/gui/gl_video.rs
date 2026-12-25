@@ -135,10 +135,7 @@ pub fn yuv_to_color_image(yuv: &YuvFrame) -> egui::ColorImage {
         }
     }
 
-    egui::ColorImage {
-        size: [w, h],
-        pixels,
-    }
+    egui::ColorImage::new([w, h], pixels)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +163,7 @@ struct GlYuvResources {
     supports_unpack_row_length: bool,
     pending_frame: Option<(u64, Arc<YuvFrame>)>,
     uploaded_seq: u64,
-    color_space_override: Option<YuvColorSpace>,
+    color_space: YuvColorSpace,
     repack_scratch: Vec<u8>,
     destroyed: bool,
 }
@@ -324,7 +321,7 @@ void main() {{
                 supports_unpack_row_length,
                 pending_frame: None,
                 uploaded_seq: 0,
-                color_space_override: None,
+                color_space: YuvColorSpace::Bt601Limited,
                 repack_scratch: Vec::new(),
                 destroyed: false,
             })
@@ -335,15 +332,12 @@ void main() {{
         if self.destroyed {
             return;
         }
-        let mut active_cs = YuvColorSpace::Bt601Limited;
         if let Some((seq, frame)) = self.pending_frame.take() {
-            active_cs = self.color_space_override.unwrap_or(frame.color_space);
+            self.color_space = frame.color_space;
             if seq != self.uploaded_seq && frame.width > 0 && frame.height > 0 {
                 self.upload_yuv_planes(&frame);
                 self.uploaded_seq = seq;
             }
-        } else if let Some(cs) = self.color_space_override {
-            active_cs = cs;
         }
 
         if self.tex_w == 0 || self.tex_h == 0 {
@@ -355,7 +349,7 @@ void main() {{
             self.gl.use_program(Some(self.program));
 
             if let Some(loc) = &self.u_color_matrix {
-                let mat = active_cs.gl_matrix_col_major();
+                let mat = self.color_space.gl_matrix_col_major();
                 self.gl.uniform_matrix_3_f32_slice(Some(loc), false, &mat);
             }
 
@@ -636,7 +630,6 @@ pub struct GlVideoRenderer {
     video_size: Option<[u32; 2]>,
     latest_yuv: Option<Arc<YuvFrame>>,
     latest_rgba: Option<Arc<egui::ColorImage>>,
-    color_space: YuvColorSpace,
     active_mode: ActiveRenderMode,
 }
 
@@ -651,22 +644,8 @@ impl GlVideoRenderer {
             video_size: None,
             latest_yuv: None,
             latest_rgba: None,
-            color_space: YuvColorSpace::Bt601Limited,
             active_mode: ActiveRenderMode::None,
         }
-    }
-
-    pub fn set_color_space(&mut self, cs: YuvColorSpace) {
-        self.color_space = cs;
-        if let Some(res) = &self.gl_resources {
-            if let Ok(mut g) = res.lock() {
-                g.color_space_override = Some(cs);
-            }
-        }
-    }
-
-    pub fn color_space(&self) -> YuvColorSpace {
-        self.color_space
     }
 
     pub fn video_size(&self) -> Option<[u32; 2]> {
@@ -712,7 +691,6 @@ impl GlVideoRenderer {
                     if let Some(res) = &self.gl_resources {
                         if let Ok(mut g) = res.lock() {
                             g.pending_frame = Some((seq, Arc::clone(yuv)));
-                            g.color_space_override = Some(self.color_space);
                         }
                     }
                     self.active_mode = ActiveRenderMode::GlYuvShader;
@@ -883,13 +861,10 @@ mod tests {
         assert_eq!(renderer.last_seq(), 1);
         assert_eq!(renderer.active_mode(), ActiveRenderMode::CpuTextureFallback);
 
-        let rgba = Arc::new(egui::ColorImage::new([8, 6], egui::Color32::RED));
+        let rgba = Arc::new(egui::ColorImage::filled([8, 6], egui::Color32::RED));
         renderer.update_frame(&ctx, 2, &VideoFrameData::Rgba(rgba));
         assert_eq!(renderer.video_size(), Some([8, 6]));
         assert_eq!(renderer.last_seq(), 2);
-
-        renderer.set_color_space(YuvColorSpace::Bt709Limited);
-        assert_eq!(renderer.color_space(), YuvColorSpace::Bt709Limited);
 
         renderer.reset();
         assert!(!renderer.has_frame());

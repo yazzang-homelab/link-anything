@@ -9,6 +9,7 @@ use link_protocol::{FileEntry, FileListResponse};
 
 use crate::config::default_home_dir;
 
+use super::i18n::{key, t, tf};
 use super::FileSortMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,13 +23,6 @@ impl PaneSide {
         match self {
             Self::Left => Self::Right,
             Self::Right => Self::Left,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Left => "로컬",
-            Self::Right => "원격",
         }
     }
 }
@@ -52,8 +46,8 @@ pub enum TransferDirection {
 impl TransferDirection {
     pub fn label(self) -> &'static str {
         match self {
-            Self::LocalToRemote => "로컬 → 원격",
-            Self::RemoteToLocal => "원격 → 로컬",
+            Self::LocalToRemote => t("보내는 중"),
+            Self::RemoteToLocal => t("받는 중"),
         }
     }
 }
@@ -483,11 +477,11 @@ pub fn local_roots() -> Vec<String> {
 pub fn list_local_dir(dir: &Path, sort: FileSortMode) -> Result<FileListResponse> {
     let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     if !canon.is_dir() {
-        bail!("폴더가 아닙니다: {}", canon.display());
+        bail!(tf!("폴더가 아닙니다: {path}", path = canon.display()));
     }
 
-    let read_dir =
-        fs::read_dir(&canon).with_context(|| format!("폴더 읽기 실패: {}", canon.display()))?;
+    let read_dir = fs::read_dir(&canon)
+        .with_context(|| tf!("폴더를 열지 못했습니다: {path}", path = canon.display()))?;
     let mut entries = Vec::new();
     for item in read_dir.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
@@ -583,7 +577,7 @@ pub fn validate_child_name(raw: &str) -> Result<&str> {
         || trimmed.contains('\\')
         || trimmed.contains('\0')
     {
-        bail!("올바르지 않은 파일/폴더 이름입니다.");
+        bail!(t("쓸 수 없는 이름입니다."));
     }
     Ok(trimmed)
 }
@@ -591,7 +585,8 @@ pub fn validate_child_name(raw: &str) -> Result<&str> {
 pub fn local_mkdir(dir: &Path, name: &str) -> Result<PathBuf> {
     let clean = validate_child_name(name)?;
     let dst = dir.join(clean);
-    fs::create_dir(&dst).with_context(|| format!("폴더 생성 실패: {}", dst.display()))?;
+    fs::create_dir(&dst)
+        .with_context(|| tf!("폴더를 만들지 못했습니다: {why}", why = dst.display()))?;
     Ok(dst)
 }
 
@@ -599,9 +594,10 @@ pub fn local_rename(path: &Path, new_name: &str) -> Result<PathBuf> {
     let clean = validate_child_name(new_name)?;
     let parent = path
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("루트 경로는 이름을 변경할 수 없습니다."))?;
+        .ok_or_else(|| anyhow::anyhow!(t("맨 위 폴더의 이름은 바꿀 수 없습니다.")))?;
     let dst = parent.join(clean);
-    fs::rename(path, &dst).with_context(|| format!("이름 변경 실패: {}", path.display()))?;
+    fs::rename(path, &dst)
+        .with_context(|| tf!("이름을 바꾸지 못했습니다: {why}", why = path.display()))?;
     Ok(dst)
 }
 
@@ -609,19 +605,25 @@ pub fn local_delete(paths: &[String]) -> Result<usize> {
     let mut removed = 0usize;
     for raw in paths {
         let p = Path::new(raw);
-        if p.is_dir() {
-            fs::remove_dir_all(p).with_context(|| format!("폴더 삭제 실패: {}", p.display()))?;
+        let deleted = if p.is_dir() {
+            fs::remove_dir_all(p)
         } else {
-            fs::remove_file(p).with_context(|| format!("파일 삭제 실패: {}", p.display()))?;
-        }
+            fs::remove_file(p)
+        };
+        deleted.with_context(|| tf!("삭제하지 못했습니다: {path}", path = p.display()))?;
         removed += 1;
     }
     Ok(removed)
 }
 
+/// Why nothing can be changed in the folders of the other computer.
+pub const REMOTE_READ_ONLY: &str = key(
+    "상대 PC가 파일 바꾸기를 허용하지 않습니다. 상대 PC의 '이 PC' 화면에서 '파일 바꾸기'를 켜 주세요.",
+);
+
 pub fn format_friendly_file_error(raw: &str) -> String {
     if raw.contains("File modification disabled by host") || raw.contains("403 Forbidden") {
-        return "원격 호스트에서 '파일 쓰기/업로드 허용'이 꺼져 있습니다. 원격 호스트 [호스트] 탭에서 활성화해 주세요.".to_string();
+        return t(REMOTE_READ_ONLY).to_string();
     }
     raw.to_string()
 }

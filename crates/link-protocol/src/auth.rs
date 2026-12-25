@@ -117,6 +117,18 @@ pub fn generate_challenge() -> String {
     B64.encode(bytes)
 }
 
+/// What a viewer signs so a host can accept its WebRTC offer from a relay. Covering the host id and
+/// the whole SDP (which carries the DTLS fingerprint) means the relay can neither reuse the offer
+/// for another host nor put itself in the middle.
+pub fn relay_offer_challenge(host_id: &str, sdp: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"link-anything relay offer v1\n");
+    hasher.update(host_id.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(sdp.as_bytes());
+    B64.encode(hasher.finalize())
+}
+
 /// Generates a 10-digit pairing code formatted as `XXXXX-XXXXX`.
 pub fn generate_pairing_code() -> String {
     let mut rng = OsRng;
