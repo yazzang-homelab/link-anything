@@ -208,6 +208,7 @@ const COPY = `
   const [w, h] = [source.videoWidth || source.width, source.videoHeight || source.height];
   const copy = Object.assign(document.createElement('canvas'), { width: w, height: h });
   const context = copy.getContext('2d');
+  context.imageSmoothingEnabled = false;
   context.drawImage(source, 0, 0);`;
 /** Its color at a place of the desktop. */
 const colorAt = (page, x, y) => page.ev(`(() => {${COPY}
@@ -486,20 +487,24 @@ await step('Two fingers scroll the PC, and the phone shows exactly the same pict
   // The caret of the note blinks, so the two pictures may be taken at different moments.
   const raw = { maxBuffer: 64 << 20 };
   let off = 0;
+  let worst = 0;
   const same = await until(async () => {
     const png = Buffer.from(await page.ev(`(() => {${COPY}
       return copy.toDataURL('image/png').split(',')[1]; })()`), 'base64');
     const pc = execFileSync('import', ['-window', 'root', '-depth', '8', 'rgb:-'], raw);
     const phone = execFileSync('convert', ['png:-', '-depth', '8', 'rgb:-'], { ...raw, input: png });
     must(phone.length === pc.length, `${phone.length / 3} pixels instead of ${pc.length / 3}`);
-    off = 0;
-    for (let i = 0; i < pc.length; i++) if (pc[i] !== phone[i]) off++;
+    off = worst = 0;
+    for (let i = 0; i < pc.length; i++) {
+      if (pc[i] !== phone[i]) off++;
+      worst = Math.max(worst, Math.abs(pc[i] - phone[i]));
+    }
     if (off) fs.writeFileSync(path.join(out, 'scrolled-phone.png'), png);
     return off === 0;
   }, 10000);
   shot('scrolled');
   console.log(`      ${pictures} pictures, ${moved} of them moved what was there`);
-  must(same, `${off} values differ from the screen of the PC`);
+  must(same, `${off} values differ from the screen of the PC, by up to ${worst}`);
   must(moved > 0, 'everything was sent again');
 });
 

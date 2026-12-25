@@ -802,6 +802,9 @@ export class RemoteStreamClient {
     this.showCanvas(frame.width, frame.height);
     const ctx = this.getCanvasCtx();
     if (!ctx) return;
+    // Some phones smooth even what is not scaled, by a few hundredths of a pixel. While scrolling, the
+    // same text is moved again and again, and would become blurred.
+    ctx.imageSmoothingEnabled = false;
     pictures.forEach((picture, i) => {
       if (picture.status !== 'fulfilled') return;
       const { x, y, w, h } = frame.tiles[i];
@@ -810,6 +813,8 @@ export class RemoteStreamClient {
       else if (value instanceof ImageBitmap) ctx.drawImage(value, x, y);
       else ctx.drawImage(ctx.canvas, value.fromX, value.fromY, w, h, x, y, w, h);
     });
+    // H.264 has fewer colors than pixels, and looks better with it.
+    ctx.imageSmoothingEnabled = true;
     this.lastDecodeMs = Math.round((performance.now() - frame.arrivedMs) * 10) / 10;
   }
 
