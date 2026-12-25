@@ -95,6 +95,7 @@ const onTop = () => /ResumedActivity[^\n]*? ([\w.]+)\/([\w.$]+)/.exec(sh('dumpsy
 const isOnTop = (activity) => Boolean(onTop()[1]?.endsWith(activity.split('.').pop()));
 /** Dialogs are windows of their own. */
 const windowsOf = (activity) => sh('dumpsys window windows').split('\n').filter((l) => /^\s*Window #/.test(l) && l.includes(activity)).length;
+const windowText = (activity) => must(sh('dumpsys window windows').split(/^\s*Window #/m).find((w) => w.split('\n')[0].includes(activity)), `no window of ${activity}`);
 const keyboardShown = () => /mInputShown=true/.test(sh('dumpsys input_method'));
 const open = (url, app = APP) => sh(`am start -W -a android.intent.action.VIEW -d 'linkanything://connect?url=${encodeURIComponent(url)}' ${app}`);
 /** What the launcher does when the icon of the app is tapped. */
@@ -306,11 +307,13 @@ let page;
 sh('settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0');
 sh('settings put system accelerometer_rotation 0; settings put system user_rotation 0');
 sh(`settings put global device_name '${PHONE_NAME}'; settings put global hide_error_dialogs 1; settings put secure show_ime_with_hard_keyboard 1`);
+// The phone explains full screen once, on top of everything.
+sh('settings put secure immersive_mode_confirmations confirmed');
 sh('logcat -c');
 adb('install', '-r', apk);
 
 await step('First start: says what to do, in three languages', async () => {
-  for (const [locale, pattern] of [['zh-CN', /第一次使用/], ['ko-KR', /처음 사용하시나요/], ['en-US', /First time here/]]) {
+  for (const [locale, pattern] of [['zh-CN', /第一次使用/], ['ko-KR', /처음 사용하시나요/], ['en-US', /First time here/i]]) {
     sh(`cmd locale set-app-locales ${APP} --locales ${locale}`);
     launch();
     await sees(pattern);
@@ -318,6 +321,7 @@ await step('First start: says what to do, in three languages', async () => {
     shot(`start-${locale}`);
   }
   await sees(/Scan QR code/);
+  must(!windowText(HOST_LIST).includes('LIGHT_STATUS_BARS'), 'the clock is dark on a dark screen');
   await tapOn(/Send the download link/);
   must(await until(() => !isOnTop(HOST_LIST), 8000), 'nothing to share with');
   await sleep(1500);
@@ -520,7 +524,7 @@ await step('Leaving: asks first; the list shows the PC by its name', async () =>
   page.close();
   await sees(new RegExp(PC_NAME));
   await sees(/· On/);
-  must(!/First time here/.test(texts()), 'still explains the first steps');
+  must(!/First time here/i.test(texts()), 'still explains the first steps');
   shot('list');
 });
 
