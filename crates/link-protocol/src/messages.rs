@@ -346,6 +346,9 @@ pub enum ControlMessage {
         supports_h264: bool,
         #[serde(default)]
         supports_tile: bool,
+        /// Whether tiles may tell the viewer to move a part of the picture.
+        #[serde(default)]
+        supports_tile_moves: bool,
         #[serde(default)]
         preferred_transport: Option<TransportMode>,
         #[serde(default)]
@@ -551,6 +554,7 @@ mod tests {
                 os: Some(OsKind::Linux),
                 supports_h264: true,
                 supports_tile: true,
+                supports_tile_moves: true,
                 preferred_transport: Some(TransportMode::WsH264),
                 audio_only: false,
             },
@@ -740,6 +744,7 @@ mod tests {
                 os: None,
                 supports_h264: false,
                 supports_tile: false,
+                supports_tile_moves: false,
                 preferred_transport: None,
                 audio_only: false,
             }

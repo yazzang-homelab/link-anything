@@ -1315,6 +1315,7 @@ mod tests {
                 os: Some(OsKind::Linux),
                 supports_h264: true,
                 supports_tile: true,
+                supports_tile_moves: true,
                 preferred_transport: Some(TransportMode::WsH264),
                 audio_only: false,
             })
@@ -1333,6 +1334,7 @@ mod tests {
                 os: Some(OsKind::Web),
                 supports_h264: true,
                 supports_tile: true,
+                supports_tile_moves: true,
                 preferred_transport: Some(TransportMode::WsH264),
                 audio_only: false,
             })
@@ -2064,6 +2066,7 @@ mod tests {
             os: None,
             supports_h264: false,
             supports_tile: true,
+            supports_tile_moves: true,
             preferred_transport: Some(link_protocol::TransportMode::WsTile),
             audio_only: false,
         };

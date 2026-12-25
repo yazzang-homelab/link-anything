@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use link_capture::scroll::copy_within;
 use link_protocol::{
     decode_binary_input_ack, encode_binary_input, ArbitrationPolicy, BinaryInputFrame,
     BinaryInputPayload, CaptureState, ControlMessage, DisplayInfo, HostInfo, HostSessionSummary,
@@ -556,6 +557,7 @@ pub fn build_viewer_hello(
         os: Some(OsKind::current_host()),
         supports_h264: true,
         supports_tile: true,
+        supports_tile_moves: true,
         preferred_transport: Some(preferred_transport),
         audio_only: false,
     }
@@ -1391,15 +1393,14 @@ impl VideoQueueHandle {
             if st.stopped {
                 return;
             }
-            if st.packets.len() >= MAX_VIDEO_QUEUE_LEN {
-                // Keep only the newest keyframe if present, else flush and request keyframe.
-                let latest_kf_pos = st.packets.iter().rposition(|p| is_keyframe_packet(p));
-                if let Some(pos) = latest_kf_pos {
-                    st.packets.drain(..pos);
-                } else {
-                    st.packets.clear();
-                    st.resync = true;
-                }
+            if is_keyframe_packet(&pkt) {
+                // Whatever was not decoded yet is outdated.
+                st.packets.clear();
+            } else if st.packets.len() >= MAX_VIDEO_QUEUE_LEN
+                && !st.packets.front().is_some_and(|p| is_keyframe_packet(p))
+            {
+                st.packets.clear();
+                st.resync = true;
             }
             st.packets.push_back(pkt);
         }
@@ -1670,117 +1671,117 @@ impl TileDeltaDecoder {
     }
 
     pub fn decode_packet(&mut self, bin: &[u8]) -> Result<Arc<egui::ColorImage>> {
-        if bin.len() < 24 || bin[0] != 0x04 {
-            bail!("invalid 0x04 tile packet header");
+        if let Err(e) = self.apply(bin) {
+            self.last_seq = None;
+            return Err(e);
         }
-        let flags = bin[1];
-        let full_reset = (flags & 0x01) != 0;
-        let seq = u32::from_be_bytes(bin[2..6].try_into()?);
-        let base_seq = u32::from_be_bytes(bin[6..10].try_into()?);
-        let fb_w = u16::from_be_bytes(bin[10..12].try_into()?) as u32;
-        let fb_h = u16::from_be_bytes(bin[12..14].try_into()?) as u32;
-        let _ts_ms = u64::from_be_bytes(bin[14..22].try_into()?);
-        let tile_count = u16::from_be_bytes(bin[22..24].try_into()?) as usize;
-
-        if fb_w == 0 || fb_h == 0 {
-            bail!("empty tile framebuffer dimensions");
-        }
-        let expected_len = (fb_w as usize)
-            .checked_mul(fb_h as usize)
-            .and_then(|px| px.checked_mul(4))
-            .context("framebuffer overflow")?;
-
-        if !full_reset {
-            if self.last_seq != Some(base_seq) {
-                self.last_seq = None;
-                bail!(
-                    "tile delta base_seq mismatch: expected {:?}, got {}",
-                    self.last_seq,
-                    base_seq
-                );
-            }
-            if self.width != fb_w || self.height != fb_h || self.rgba.len() != expected_len {
-                self.last_seq = None;
-                bail!("tile delta dimensions changed without full_frame_reset");
-            }
-        } else {
-            self.width = fb_w;
-            self.height = fb_h;
-            self.rgba.resize(expected_len, 0);
-        }
-
-        let fb_stride = (fb_w as usize) * 4;
-        let mut cursor = 24usize;
-        for _ in 0..tile_count {
-            if cursor + 13 > bin.len() {
-                self.last_seq = None;
-                bail!("truncated tile header");
-            }
-            let tx = u16::from_be_bytes(bin[cursor..cursor + 2].try_into()?) as usize;
-            let ty = u16::from_be_bytes(bin[cursor + 2..cursor + 4].try_into()?) as usize;
-            let tw = u16::from_be_bytes(bin[cursor + 4..cursor + 6].try_into()?) as usize;
-            let th = u16::from_be_bytes(bin[cursor + 6..cursor + 8].try_into()?) as usize;
-            let codec = bin[cursor + 8];
-            let payload_len = u32::from_be_bytes(bin[cursor + 9..cursor + 13].try_into()?) as usize;
-            cursor += 13;
-
-            if cursor + payload_len > bin.len() {
-                self.last_seq = None;
-                bail!("truncated tile payload");
-            }
-            let payload = &bin[cursor..cursor + payload_len];
-            cursor += payload_len;
-
-            if tx + tw > fb_w as usize || ty + th > fb_h as usize {
-                self.last_seq = None;
-                bail!("tile out of framebuffer bounds");
-            }
-
-            let tile_rgba: std::borrow::Cow<'_, [u8]> = match codec {
-                0 => {
-                    let needed = tw * th * 4;
-                    if payload.len() < needed {
-                        self.last_seq = None;
-                        bail!("raw RGBA tile underflow");
-                    }
-                    std::borrow::Cow::Borrowed(&payload[..needed])
-                }
-                1 => {
-                    let img = image::load_from_memory_with_format(payload, image::ImageFormat::Png)
-                        .context("PNG tile decode failed")?;
-                    std::borrow::Cow::Owned(img.to_rgba8().into_raw())
-                }
-                2 => {
-                    let img =
-                        image::load_from_memory_with_format(payload, image::ImageFormat::Jpeg)
-                            .context("JPEG tile decode failed")?;
-                    std::borrow::Cow::Owned(img.to_rgba8().into_raw())
-                }
-                other => {
-                    self.last_seq = None;
-                    bail!("unsupported tile codec {other}");
-                }
-            };
-
-            let tile_stride = tw * 4;
-            if tile_rgba.len() < tile_stride * th {
-                self.last_seq = None;
-                bail!("decoded tile size mismatch");
-            }
-            for row in 0..th {
-                let src_off = row * tile_stride;
-                let dst_off = (ty + row) * fb_stride + tx * 4;
-                self.rgba[dst_off..dst_off + tile_stride]
-                    .copy_from_slice(&tile_rgba[src_off..src_off + tile_stride]);
-            }
-        }
-
-        self.last_seq = Some(seq);
-        Ok(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
-            [fb_w as usize, fb_h as usize],
+        Ok(Arc::new(egui::ColorImage::from_rgba_premultiplied(
+            [self.width as usize, self.height as usize],
             &self.rgba,
         )))
     }
+
+    fn apply(&mut self, bin: &[u8]) -> Result<()> {
+        if bin.len() < 24 || bin[0] != 0x04 {
+            bail!("invalid 0x04 tile packet header");
+        }
+        let complete = (bin[1] & 0x01) != 0;
+        let seq = u32::from_be_bytes(bin[2..6].try_into()?);
+        let base_seq = u32::from_be_bytes(bin[6..10].try_into()?);
+        let width = u32::from(u16::from_be_bytes(bin[10..12].try_into()?));
+        let height = u32::from(u16::from_be_bytes(bin[12..14].try_into()?));
+        let count = u16::from_be_bytes(bin[22..24].try_into()?);
+        if width == 0 || height == 0 {
+            bail!("empty tile framebuffer dimensions");
+        }
+        if complete {
+            (self.width, self.height) = (width, height);
+            self.rgba.resize(width as usize * height as usize * 4, 0);
+        } else if self.last_seq != Some(base_seq) {
+            bail!(
+                "tile delta base_seq mismatch: expected {:?}, got {base_seq}",
+                self.last_seq
+            );
+        } else if (self.width, self.height) != (width, height) {
+            bail!("tile delta dimensions changed without full_frame_reset");
+        }
+
+        let mut tiles = Vec::with_capacity(count.into());
+        let mut rest = &bin[24..];
+        for _ in 0..count {
+            if rest.len() < 13 {
+                bail!("truncated tile header");
+            }
+            let (header, after) = rest.split_at(13);
+            let at = |i: usize| usize::from(u16::from_be_bytes([header[i], header[i + 1]]));
+            let length = u32::from_be_bytes(header[9..13].try_into()?) as usize;
+            if after.len() < length {
+                bail!("truncated tile payload");
+            }
+            let (x, y, w, h) = (at(0), at(2), at(4), at(6));
+            if x + w > width as usize || y + h > height as usize {
+                bail!("tile out of framebuffer bounds");
+            }
+            let (payload, after) = after.split_at(length);
+            tiles.push((x, y, w, h, header[8], payload));
+            rest = after;
+        }
+
+        let stride = width as usize * 4;
+        let decoded = link_capture::parallel::map(&tiles, |&(_, _, w, h, codec, payload)| {
+            decode_tile(codec, payload, w, h)
+        });
+        for (&(x, y, w, h, ..), content) in tiles.iter().zip(decoded) {
+            match content? {
+                TileContent::Pixels(pixels) => {
+                    for (row, pixels) in pixels.chunks_exact((w * 4).max(1)).enumerate() {
+                        let to = (y + row) * stride + x * 4;
+                        self.rgba[to..to + w * 4].copy_from_slice(pixels);
+                    }
+                }
+                TileContent::From(from_x, from_y) => {
+                    if from_x + w > width as usize || from_y + h > height as usize {
+                        bail!("tile moved from outside of the framebuffer");
+                    }
+                    let (from, to) = ((from_x * 4, from_y), (x * 4, y));
+                    copy_within(&mut self.rgba, stride, from, to, (w * 4, h));
+                }
+            }
+        }
+        self.last_seq = Some(seq);
+        Ok(())
+    }
+}
+
+enum TileContent {
+    Pixels(Vec<u8>),
+    /// What is shown at this column and row already.
+    From(usize, usize),
+}
+
+fn decode_tile(codec: u8, payload: &[u8], width: usize, height: usize) -> Result<TileContent> {
+    let format = match codec {
+        0 => {
+            let pixels = payload.get(..width * height * 4);
+            let pixels = pixels.context("raw RGBA tile underflow")?;
+            return Ok(TileContent::Pixels(pixels.to_vec()));
+        }
+        1 => image::ImageFormat::Png,
+        2 => image::ImageFormat::Jpeg,
+        3 => {
+            let [a, b, c, d] = payload.try_into().context("damaged tile")?;
+            let at = |high, low| usize::from(u16::from_be_bytes([high, low]));
+            return Ok(TileContent::From(at(a, b), at(c, d)));
+        }
+        other => bail!("unsupported tile codec {other}"),
+    };
+    let tile = image::load_from_memory_with_format(payload, format)
+        .context("tile decode failed")?
+        .into_rgba8();
+    if tile.dimensions() != (width as u32, height as u32) {
+        bail!("decoded tile size mismatch");
+    }
+    Ok(TileContent::Pixels(tile.into_raw()))
 }
 
 pub fn modifiers_from_egui(m: &egui::Modifiers) -> KeyModifiers {
@@ -2012,6 +2013,41 @@ mod tests {
     }
 
     #[test]
+    fn tile_delta_decoder_moves_what_was_scrolled() {
+        // Every row has another color.
+        let page = |scrolled: usize| RawFrame {
+            width: 640,
+            height: 512,
+            stride: 640 * 4,
+            format: PixelFormat::Rgba,
+            data: (scrolled..scrolled + 512)
+                .flat_map(|line| [(line * 7) as u8, (line / 8) as u8, 200, 255].repeat(640))
+                .collect(),
+            timestamp_ms: 100,
+        };
+        let mut enc = TileDeltaEncoder::new(80, 1920).with_moves(true);
+        let mut dec = TileDeltaDecoder::new();
+        let first = enc.encode(&page(300)).unwrap().expect("first page");
+        dec.decode_packet(&first.packet).expect("decode");
+        for scrolled in [310, 450, 449, 205] {
+            let page = page(scrolled);
+            let packet = enc.encode(&page).unwrap().expect("scrolled");
+            assert!(!packet.full_frame_reset);
+            assert_eq!(packet.packet[24 + 8], 3, "a move comes first");
+            let shown = dec.decode_packet(&packet.packet).expect("decode");
+            for (pixel, expected) in shown.pixels.iter().zip(page.data.as_chunks::<4>().0) {
+                let [r, g, b, _] = *expected;
+                assert_eq!(*pixel, egui::Color32::from_rgb(r, g, b));
+            }
+        }
+
+        // From below the picture.
+        let mut damaged = enc.encode(&page(215)).unwrap().expect("scrolled").packet;
+        damaged[24 + 13 + 2..24 + 13 + 4].copy_from_slice(&500u16.to_be_bytes());
+        assert!(dec.decode_packet(&damaged).is_err());
+    }
+
+    #[test]
     fn h264_stream_decoder_gates_delta_before_keyframe_and_decodes_yuv() {
         let mut enc = OpenH264Encoder::new(4000, 60, 1920).expect("encoder");
         let frame1 = RawFrame {
@@ -2143,12 +2179,13 @@ mod tests {
                 ControlMessage::Hello {
                     supports_h264,
                     supports_tile,
+                    supports_tile_moves,
                     preferred_transport,
                     audio_only,
                     ..
                 } => {
                     assert!(supports_h264);
-                    assert!(supports_tile);
+                    assert!(supports_tile && supports_tile_moves);
                     assert!(!audio_only);
                     assert_eq!(preferred_transport, Some(mode));
                 }

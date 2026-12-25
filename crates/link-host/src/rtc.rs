@@ -15,8 +15,8 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use link_capture::displays::select_display;
 use link_capture::encoder::{
-    probe_working_hw_encoder, quality_preset_spec, AdaptiveH264Encoder, JpegEncoder,
-    TileDeltaEncoder, VideoEncoder,
+    probe_working_hw_encoder, quality_preset_spec, AdaptiveH264Encoder, EncodedTileFrame,
+    JpegEncoder, TileDeltaEncoder, VideoEncoder,
 };
 use link_capture::{
     create_audio_capturer, create_capturer_with_progress, create_clipboard, create_input_injector,
@@ -55,10 +55,12 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 use webrtc::track::track_local::TrackLocal;
 
 use crate::auth::{AuthContext, AuthManager};
+use crate::codec_choice::CodecChoice;
 use crate::config::{now_unix_secs, HostStore};
 use crate::files::{err, ApiErr};
 use crate::host_priority;
 use crate::input_executor::{ClipboardReplyFn, ExecutorPayload, InputExecutor};
+use crate::refine_pace::RefinePace;
 use crate::server::AppState;
 use crate::video_backlog::{Pushed, VideoBacklog};
 use crate::video_budget::{BudgetAction, VideoBudgetGovernor};
@@ -163,6 +165,8 @@ struct EncoderKey {
     display_id: String,
     codec: CodecKind,
     bucket: QualityBucket,
+    /// Tiles may tell the viewers to move a part of the picture. Older ones cannot do that.
+    moves: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +207,16 @@ pub struct EncodedPacket {
     pub payload: EncodedPayload,
 }
 
+impl EncodedPacket {
+    /// It shows nothing new, only parts of the picture in better quality. No later packet needs it.
+    fn only_refines(&self) -> bool {
+        matches!(
+            self.payload,
+            EncodedPayload::Tile { seq, base_seq, full_frame_reset: false, .. } if seq == base_seq
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum HostHubEvent {
     DisplaysMigrated {
@@ -234,6 +248,7 @@ struct EncoderWorkerInner {
     /// Frames per second each subscription can take right now. The fastest one counts, so that a
     /// viewer on a slow link does not slow down the others.
     pacing: Mutex<HashMap<u64, u32>>,
+    refining: Mutex<RefinePace>,
     shutdown: AtomicBool,
 }
 
@@ -265,6 +280,12 @@ impl EncoderWorkerInner {
         }
     }
 
+    fn expect_refinement_to_arrive(&self) {
+        let viewers = self.pacing.lock().expect("pacing lock");
+        let mut pace = self.refining.lock().expect("refine lock");
+        pace.sent(viewers.keys().copied(), Instant::now());
+    }
+
     fn request_keyframe(&self, coordinator: &CoordinatorCore) {
         self.keyframe_needed.store(true, Ordering::Release);
         coordinator.mark_display_force_emit(&self.key.display_id);
@@ -289,12 +310,23 @@ impl EncoderSubscription {
             pacing.insert(self.display_sub_id, fps.clamp(5, 60));
         }
     }
+
+    /// The viewer has got everything that was sent before the last packet that only refines.
+    fn refinement_arrived(&self) {
+        let mut pace = self.worker.refining.lock().expect("refine lock");
+        pace.arrived(self.display_sub_id, Instant::now());
+        drop(pace);
+        self.worker.condvar.notify_one();
+    }
 }
 
 impl Drop for EncoderSubscription {
     fn drop(&mut self) {
         if let Ok(mut pacing) = self.worker.pacing.lock() {
             pacing.remove(&self.display_sub_id);
+        }
+        if let Ok(mut pace) = self.worker.refining.lock() {
+            pace.left(self.display_sub_id);
         }
         let prev = self.worker.subscriber_count.fetch_sub(1, Ordering::AcqRel);
         if prev <= 1 {
@@ -489,12 +521,23 @@ impl CoordinatorCore {
         codec: CodecKind,
         bucket: QualityBucket,
     ) -> EncoderSubscription {
+        self.subscribe_with(display_id, codec, bucket, false)
+    }
+
+    fn subscribe_with(
+        self: &Arc<Self>,
+        display_id: String,
+        codec: CodecKind,
+        bucket: QualityBucket,
+        moves: bool,
+    ) -> EncoderSubscription {
         self.ensure_capture_thread();
 
         let key = EncoderKey {
             display_id: display_id.clone(),
             codec,
             bucket,
+            moves: moves && codec == CodecKind::TileDelta,
         };
 
         let (worker, display_sub_id, cached_to_push, rx) = {
@@ -525,6 +568,7 @@ impl CoordinatorCore {
                     idle_since: Mutex::new(None),
                     keyframe_needed: AtomicBool::new(true),
                     pacing: Mutex::new(HashMap::new()),
+                    refining: Mutex::default(),
                     shutdown: AtomicBool::new(false),
                 });
                 st.workers.insert(key.clone(), Arc::clone(&w));
@@ -674,6 +718,23 @@ impl PacketClock {
     }
 }
 
+fn tile_packet(out: EncodedTileFrame, seq: u64, began: Instant) -> EncodedPacket {
+    EncodedPacket {
+        seq,
+        is_keyframe: out.full_frame_reset,
+        width: out.width,
+        height: out.height,
+        encode_ms: began.elapsed().as_secs_f32() * 1000.0,
+        backend: "tile-delta".into(),
+        payload: EncodedPayload::Tile {
+            packet: Bytes::from(out.packet),
+            seq: out.seq,
+            base_seq: out.base_seq,
+            full_frame_reset: out.full_frame_reset,
+        },
+    }
+}
+
 enum WorkerEncoder {
     H264(Box<dyn VideoEncoder>),
     Tile(Box<TileDeltaEncoder>),
@@ -690,7 +751,8 @@ impl WorkerEncoder {
                 b.max_edge,
             )?)),
             CodecKind::TileDelta => {
-                Self::Tile(Box::new(TileDeltaEncoder::new(b.jpeg_quality, b.max_edge)))
+                let enc = TileDeltaEncoder::new(b.jpeg_quality, b.max_edge);
+                Self::Tile(Box::new(enc.with_moves(key.moves)))
             }
             CodecKind::Jpeg => Self::Jpeg(JpegEncoder::new(b.jpeg_quality, b.max_edge)),
         })
@@ -709,6 +771,38 @@ impl WorkerEncoder {
             Self::H264(enc) => enc.frames_behind(),
             _ => 0,
         }
+    }
+
+    /// How long to rest after encoding took `spent`. Tiles keep many processors busy, but are not
+    /// worth more than a third of all.
+    fn rest_after(&self, spent: Duration) -> Duration {
+        match self {
+            Self::Tile(_) => spent.mul_f32(2.0 * link_capture::parallel::busy_share()),
+            Self::H264(_) | Self::Jpeg(_) => Duration::ZERO,
+        }
+    }
+
+    /// When [`Self::refine`] will have something to do.
+    fn refine_at(&self) -> Option<Instant> {
+        match self {
+            Self::Tile(enc) => enc.refine_at(),
+            Self::H264(_) | Self::Jpeg(_) => None,
+        }
+    }
+
+    /// Encodes up to `tiles` tiles again in better quality.
+    fn refine(
+        &mut self,
+        tiles: usize,
+        clock: &mut PacketClock,
+    ) -> Result<Option<EncodedPacket>, CaptureError> {
+        let Self::Tile(enc) = self else {
+            return Ok(None);
+        };
+        let t0 = Instant::now();
+        let (seq, timestamp_ms) = clock.next(0);
+        let refined = enc.refine(tiles, timestamp_ms)?;
+        Ok(refined.map(|out| tile_packet(out, seq, t0)))
     }
 
     /// `None` means that nothing changed on the screen.
@@ -750,20 +844,7 @@ impl WorkerEncoder {
                 else {
                     return Ok(None);
                 };
-                EncodedPacket {
-                    seq: clock.next(captured.timestamp_ms).0,
-                    is_keyframe: out.full_frame_reset,
-                    width: out.width,
-                    height: out.height,
-                    encode_ms: t0.elapsed().as_secs_f32() * 1000.0,
-                    backend: "tile-delta".into(),
-                    payload: EncodedPayload::Tile {
-                        packet: Bytes::from(out.packet),
-                        seq: out.seq,
-                        base_seq: out.base_seq,
-                        full_frame_reset: out.full_frame_reset,
-                    },
-                }
+                tile_packet(out, clock.next(captured.timestamp_ms).0, t0)
             }
             Self::Jpeg(enc) => {
                 let (jpeg, width, height) = enc.encode(&captured.frame)?;
@@ -822,7 +903,8 @@ fn encoder_worker_loop(
     mut enc: WorkerEncoder,
 ) {
     let mut clock = PacketClock::default();
-    let mut last_encoded_at: Option<Instant> = None;
+    // When the last frame was started, and how soon after that the next one may follow.
+    let mut last_began: Option<(Instant, Duration)> = None;
     // A frame that came too early at the current pace. It is encoded once its turn comes, or the
     // last change before a pause would never be seen.
     let mut held: Option<Arc<CapturedFrame>> = None;
@@ -843,14 +925,21 @@ fn encoder_worker_loop(
 
     while !stopping() {
         let now = Instant::now();
-        let turn = last_encoded_at.map_or(now, |t| t + worker.frame_gap());
-        let wait = if held.is_some() {
+        let turn = last_began.map_or(now, |(t, least)| t + worker.frame_gap().max(least));
+        let mut wait = if held.is_some() {
             turn.saturating_duration_since(now)
         } else if to_flush > 0 {
             FLUSH_AFTER
         } else {
             Duration::from_millis(250)
         };
+        let refine_at = enc.refine_at().filter(|_| {
+            let pace = worker.refining.lock().expect("refine lock");
+            pace.next(now).is_some()
+        });
+        if let Some(at) = refine_at {
+            wait = wait.min(at.saturating_duration_since(now));
+        }
         let next_frame = {
             let mut guard = worker.latest_raw.lock().expect("raw slot lock");
             if guard.is_none() && !wait.is_zero() {
@@ -886,6 +975,19 @@ fn encoder_worker_loop(
             continue;
         }
 
+        if next_frame.is_none() && refine_at.is_some_and(|at| at <= Instant::now()) {
+            let tiles = worker.refining.lock().expect("refine lock").next(now);
+            match enc.refine(tiles.unwrap_or_default(), &mut clock) {
+                Ok(Some(pkt)) => {
+                    worker.expect_refinement_to_arrive();
+                    publish(pkt);
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("refining tiles failed: {e}"),
+            }
+            continue;
+        }
+
         let frame = match (held.take(), next_frame) {
             (Some(old), Some(new)) => with_damage_of(&old, new),
             (Some(frame), None) | (None, Some(frame)) => frame,
@@ -908,6 +1010,7 @@ fn encoder_worker_loop(
             continue;
         }
 
+        let began = Instant::now();
         let encoded = if force_keyframe {
             enc.encode_keyframe(&frame, &mut clock, publish)
         } else {
@@ -926,7 +1029,8 @@ fn encoder_worker_loop(
                 worker.keyframe_needed.store(true, Ordering::Release);
             }
         }
-        last_encoded_at = Some(Instant::now());
+        let spent = began.elapsed();
+        last_began = Some((began, spent + enc.rest_after(spent)));
         to_flush = enc.frames_behind();
         last_frame = Some(frame);
     }
@@ -3730,6 +3834,74 @@ struct QueuedVideo {
     height: u32,
     encode_ms: f32,
     backend: String,
+    only_refines: bool,
+}
+
+/// Payload of the WebSocket ping behind a packet that only refines. The viewer's answer, which every
+/// browser gives by itself, tells that the packet has arrived.
+const ARRIVED: &[u8] = b"arrived";
+
+/// The picture for one viewer: where it comes from, and what has to come next.
+struct VideoFeed {
+    codec: CodecKind,
+    tile_moves: bool,
+    enabled: bool,
+    sub: Option<EncoderSubscription>,
+    /// Nothing is of use until a keyframe comes.
+    resync: bool,
+    last_tile_seq: Option<u32>,
+    last_keyframe_request: Instant,
+}
+
+impl VideoFeed {
+    const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(150);
+
+    /// Starts over with what the viewer chose and what the link takes right now.
+    fn restart(
+        &mut self,
+        hub: &RemoteHub,
+        display: &Mutex<String>,
+        quality: &Mutex<StreamQualitySettings>,
+        link: &VideoBudgetGovernor,
+    ) {
+        if !self.enabled {
+            self.sub = None;
+            return;
+        }
+        let display = display.lock().expect("disp lock").clone();
+        let quality = quality.lock().expect("qual lock").clone();
+        let mut bucket = quality.bucket_for(self.codec);
+        let auto = quality.preset == QualityPreset::Auto;
+        if auto {
+            bucket = link.effective_bucket(bucket);
+        }
+        // The first packet is a keyframe.
+        let coord = &hub.coord;
+        let sub = coord.subscribe_with(display, self.codec, bucket, self.tile_moves);
+        if auto {
+            sub.set_pacing_fps(link.target_fps());
+        }
+        self.sub = Some(sub);
+        self.resync = true;
+        self.last_tile_seq = None;
+        self.last_keyframe_request = Instant::now();
+    }
+
+    fn request_keyframe(&mut self) {
+        if self.last_keyframe_request.elapsed() < Self::KEYFRAME_COOLDOWN {
+            return;
+        }
+        if let Some(sub) = &self.sub {
+            sub.request_keyframe();
+        }
+        self.last_keyframe_request = Instant::now();
+    }
+
+    fn set_pacing_fps(&self, fps: u32) {
+        if let Some(sub) = &self.sub {
+            sub.set_pacing_fps(fps);
+        }
+    }
 }
 
 async fn recv_optional_pkt(
@@ -3864,26 +4036,32 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
     let quality = Arc::new(Mutex::new(StreamQualitySettings::default()));
     let pending_ping: Arc<Mutex<Option<(u64, Instant)>>> = Arc::new(Mutex::new(None));
 
-    let mut active_codec = CodecKind::Jpeg;
-    let mut video_enabled = true;
+    let mut feed = VideoFeed {
+        codec: CodecKind::Jpeg,
+        tile_moves: false,
+        enabled: true,
+        sub: None,
+        resync: false,
+        last_tile_seq: None,
+        last_keyframe_request: Instant::now() - Duration::from_secs(5),
+    };
+    // Only for viewers that can play both, if the PC has no hardware encoder.
+    let mut choice: Option<CodecChoice> = None;
     let mut audio_enabled = false;
     let mut audio_only_conn = false;
     let mut negotiated = false;
     let mut supports_h264 = false;
     let mut supports_tile = false;
     let mut first_frame_sent = false;
-    let mut resync_keyframe = false;
-    let mut last_tile_seq: Option<u32> = None;
+    // A ping has to follow what is queued now.
+    let mut ask_arrived = false;
     let mut backlog: VideoBacklog<QueuedVideo> = VideoBacklog::default();
     // Since when more than one packet has been waiting. One is a normal hand-over.
     let mut behind_since: Option<Instant> = None;
 
-    let mut video_sub: Option<EncoderSubscription> = None;
     let mut legacy_armed = true;
     let legacy_fallback = tokio::time::sleep(Duration::from_millis(200));
     tokio::pin!(legacy_fallback);
-    let mut last_kf_req = Instant::now() - Duration::from_secs(5);
-    const KF_REQ_COOLDOWN: Duration = Duration::from_millis(150);
 
     let audio_info = hub.subscribe_audio();
     let (audio_rate, audio_ch, mut audio_rx) = match audio_info {
@@ -3950,15 +4128,17 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                 os,
                                 supports_h264: h264_cap,
                                 supports_tile: tile_cap,
+                                supports_tile_moves,
                                 preferred_transport,
                                 audio_only,
                             } => {
                                 supports_h264 = h264_cap;
                                 supports_tile = tile_cap;
+                                feed.tile_moves = supports_tile_moves;
                                 if audio_only {
                                     audio_only_conn = true;
-                                    video_enabled = false;
-                                    video_sub = None;
+                                    feed.enabled = false;
+                                    feed.sub = None;
                                     hub.detach_session_as_audio_only(&session_id);
                                     continue;
                                 }
@@ -3970,13 +4150,20 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                 })
                                 .await
                                 .unwrap_or(false);
+                                let mode = preferred_transport.unwrap_or(TransportMode::Auto);
                                 let (new_vid, new_codec, transport_name) =
                                     resolve_ws_transport_with_hw(
-                                        preferred_transport.unwrap_or(TransportMode::Auto),
+                                        mode,
                                         supports_h264,
                                         supports_tile,
                                         has_hw_h264,
                                     );
+                                choice = may_change_codec(
+                                    mode,
+                                    supports_h264,
+                                    supports_tile,
+                                    has_hw_h264,
+                                );
                                 hub.update_session_hello(
                                     &session_id,
                                     viewer_id,
@@ -3984,24 +4171,13 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                     os,
                                     transport_name,
                                 );
-                                if new_vid != video_enabled
-                                    || new_codec != active_codec
-                                    || (new_vid && video_sub.is_none())
+                                if new_vid != feed.enabled
+                                    || new_codec != feed.codec
+                                    || (new_vid && feed.sub.is_none())
                                 {
-                                    video_enabled = new_vid;
-                                    active_codec = new_codec;
-                                    if video_enabled {
-                                        let d = selected_display.lock().expect("disp lock").clone();
-                                        let b = quality.lock().expect("qual lock").bucket_for(active_codec);
-                                        let sub = hub.coord.subscribe(d, active_codec, b);
-                                        sub.request_keyframe();
-                                        last_kf_req = Instant::now();
-                                        video_sub = Some(sub);
-                                        resync_keyframe = true;
-                                        last_tile_seq = None;
-                                    } else {
-                                        video_sub = None;
-                                    }
+                                    feed.enabled = new_vid;
+                                    feed.codec = new_codec;
+                                    feed.restart(&hub, &selected_display, &quality, &budget_gov);
                                 }
                                 if let Some(st) = hub.build_session_state(&session_id) {
                                     let _ = ctrl_tx.send(st);
@@ -4019,8 +4195,8 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                             ControlMessage::SwitchTransport { mode, audio_only } => {
                                 if audio_only {
                                     audio_only_conn = true;
-                                    video_enabled = false;
-                                    video_sub = None;
+                                    feed.enabled = false;
+                                    feed.sub = None;
                                     hub.detach_session_as_audio_only(&session_id);
                                     continue;
                                 }
@@ -4038,25 +4214,20 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                         supports_tile,
                                         has_hw_h264,
                                     );
+                                choice = may_change_codec(
+                                    mode,
+                                    supports_h264,
+                                    supports_tile,
+                                    has_hw_h264,
+                                );
                                 hub.update_session_transport(&session_id, transport_name, true);
-                                if new_vid != video_enabled
-                                    || new_codec != active_codec
-                                    || (new_vid && video_sub.is_none())
+                                if new_vid != feed.enabled
+                                    || new_codec != feed.codec
+                                    || (new_vid && feed.sub.is_none())
                                 {
-                                    video_enabled = new_vid;
-                                    active_codec = new_codec;
-                                    if video_enabled {
-                                        let d = selected_display.lock().expect("disp lock").clone();
-                                        let b = quality.lock().expect("qual lock").bucket_for(active_codec);
-                                        let sub = hub.coord.subscribe(d, active_codec, b);
-                                        sub.request_keyframe();
-                                        last_kf_req = Instant::now();
-                                        video_sub = Some(sub);
-                                        resync_keyframe = true;
-                                        last_tile_seq = None;
-                                    } else {
-                                        video_sub = None;
-                                    }
+                                    feed.enabled = new_vid;
+                                    feed.codec = new_codec;
+                                    feed.restart(&hub, &selected_display, &quality, &budget_gov);
                                 }
                                 if let Some(st) = hub.build_session_state(&session_id) {
                                     let _ = ctrl_tx.send(st);
@@ -4085,54 +4256,26 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                             .unwrap_or(false);
                                         if is_auto {
                                             match budget_gov.on_rtt_sample(rtt_ms, Instant::now()) {
-                                                BudgetAction::BucketChanged if video_enabled => {
-                                                    let d = selected_display
-                                                        .lock()
-                                                        .expect("disp lock")
-                                                        .clone();
-                                                    let base_b = quality
-                                                        .lock()
-                                                        .expect("qual lock")
-                                                        .bucket_for(active_codec);
-                                                    let eff_b = budget_gov.effective_bucket(base_b);
-                                                    let sub = hub.coord.subscribe(
-                                                        d,
-                                                        active_codec,
-                                                        eff_b,
-                                                    );
-                                                    sub.set_pacing_fps(budget_gov.target_fps());
-                                                    video_sub = Some(sub);
-                                                    resync_keyframe = true;
-                                                    last_tile_seq = None;
+                                                BudgetAction::BucketChanged => feed.restart(
+                                                    &hub,
+                                                    &selected_display,
+                                                    &quality,
+                                                    &budget_gov,
+                                                ),
+                                                BudgetAction::PacingAdjusted => {
+                                                    feed.set_pacing_fps(budget_gov.target_fps());
                                                 }
-                                                BudgetAction::PacingAdjusted if video_enabled => {
-                                                    if let Some(sub) = &video_sub {
-                                                        sub.set_pacing_fps(budget_gov.target_fps());
-                                                    }
-                                                }
-                                                _ => {}
+                                                BudgetAction::None => {}
                                             }
                                         }
                                     }
                                 }
-                                if outcome.resubscribe && video_enabled {
-                                    let d = selected_display.lock().expect("disp lock").clone();
-                                    let q = quality.lock().expect("qual lock").clone();
-                                    budget_gov.set_base_fps(q.fps);
-                                    let mut b = q.bucket_for(active_codec);
-                                    let is_auto = q.preset == QualityPreset::Auto;
-                                    if is_auto {
-                                        b = budget_gov.effective_bucket(b);
-                                    }
-                                    let sub = hub.coord.subscribe(d, active_codec, b);
-                                    if is_auto {
-                                        sub.set_pacing_fps(budget_gov.target_fps());
-                                    }
-                                    video_sub = Some(sub);
-                                    resync_keyframe = true;
-                                    last_tile_seq = None;
+                                if outcome.resubscribe && feed.enabled {
+                                    let fps = quality.lock().expect("qual lock").fps;
+                                    budget_gov.set_base_fps(fps);
+                                    feed.restart(&hub, &selected_display, &quality, &budget_gov);
                                 } else if outcome.request_keyframe {
-                                    if let Some(sub) = &video_sub {
+                                    if let Some(sub) = &feed.sub {
                                         sub.request_keyframe();
                                     }
                                 }
@@ -4144,6 +4287,11 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                         tracing::warn!(session_id = %session_id, error = %e, "ws/remote stream read error");
                         break;
                     }
+                    Some(Ok(Message::Pong(data))) if data == ARRIVED => {
+                        if let Some(sub) = &feed.sub {
+                            sub.refinement_arrived();
+                        }
+                    }
                     Some(Ok(Message::Ping(_)))
                     | Some(Ok(Message::Pong(_)))
                     | Some(Ok(Message::Binary(_))) => {}
@@ -4151,13 +4299,8 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
             }
             _ = &mut legacy_fallback, if legacy_armed => {
                 legacy_armed = false;
-                if !negotiated && video_enabled && video_sub.is_none() {
-                    let d = selected_display.lock().expect("disp lock").clone();
-                    let b = quality.lock().expect("qual lock").bucket_for(active_codec);
-                    let sub = hub.coord.subscribe(d, active_codec, b);
-                    sub.request_keyframe();
-                    last_kf_req = Instant::now();
-                    video_sub = Some(sub);
+                if !negotiated && feed.sub.is_none() {
+                    feed.restart(&hub, &selected_display, &quality, &budget_gov);
                 }
             }
             ev_res = hub_events.recv() => {
@@ -4179,11 +4322,8 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                         if negotiated {
                             let _ = ctrl_tx.send(ControlMessage::DisplaysUpdated { displays });
                         }
-                        if need_migrate && video_enabled {
-                            let b = quality.lock().expect("qual lock").bucket_for(active_codec);
-                            video_sub = Some(hub.coord.subscribe(fallback.id.clone(), active_codec, b));
-                            resync_keyframe = true;
-                            last_tile_seq = None;
+                        if need_migrate && feed.enabled {
+                            feed.restart(&hub, &selected_display, &quality, &budget_gov);
                             if negotiated {
                                 let _ = ctrl_tx.send(ControlMessage::DisplaySelected {
                                     id: fallback.id,
@@ -4195,19 +4335,23 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                     }
                 }
             }
-            permit = video_tx.reserve(), if !backlog.is_empty() => {
+            permit = video_tx.reserve(), if ask_arrived || !backlog.is_empty() => {
                 let Ok(permit) = permit else { break };
-                if !video_enabled {
+                if !feed.enabled {
                     backlog.discard();
+                    ask_arrived = false;
                     continue;
                 }
-                if let Some(v) = backlog.pop() {
+                if backlog.is_empty() {
+                    ask_arrived = false;
+                    permit.send(Message::Ping(ARRIVED.to_vec()));
+                } else if let Some(v) = backlog.pop() {
                     if backlog.len() < 2 {
                         behind_since = None;
                     }
                     first_frame_sent = true;
                     bytes_sent += v.payload.len() as u64;
-                    frames += 1;
+                    frames += u64::from(!v.only_refines);
                     last_w = v.width;
                     last_h = v.height;
                     last_encode_ms = v.encode_ms;
@@ -4215,20 +4359,23 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                     permit.send(Message::Binary(v.payload));
                 }
             }
-            maybe_pkt = recv_optional_pkt(&mut video_sub) => {
+            maybe_pkt = recv_optional_pkt(&mut feed.sub) => {
                 match maybe_pkt {
                     Some(Ok(pkt)) => {
-                        if resync_keyframe {
-                            if !pkt.is_keyframe {
-                                if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
-                                    if let Some(sub) = &video_sub {
-                                        sub.request_keyframe();
-                                    }
-                                    last_kf_req = Instant::now();
-                                }
+                        let only_refines = pkt.only_refines();
+                        if only_refines {
+                            ask_arrived = true;
+                            // It does no harm to miss it, but it must not hold up anything.
+                            if feed.resync || !backlog.is_empty() {
                                 continue;
                             }
-                            resync_keyframe = false;
+                        }
+                        if feed.resync {
+                            if !pkt.is_keyframe {
+                                feed.request_keyframe();
+                                continue;
+                            }
+                            feed.resync = false;
                         }
 
                         let binary_msg = match &pkt.payload {
@@ -4240,16 +4387,12 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                 seq,
                                 base_seq,
                                 full_frame_reset,
+                                ..
                             } => {
-                                if !*full_frame_reset && last_tile_seq != Some(*base_seq) {
-                                    resync_keyframe = true;
+                                if !*full_frame_reset && feed.last_tile_seq != Some(*base_seq) {
+                                    feed.resync = true;
                                     dropped_frames = dropped_frames.saturating_add(1);
-                                    if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
-                                        if let Some(sub) = &video_sub {
-                                            sub.request_keyframe();
-                                        }
-                                        last_kf_req = Instant::now();
-                                    }
+                                    feed.request_keyframe();
                                     None
                                 } else {
                                     Some((packet.to_vec(), Some(*seq)))
@@ -4273,62 +4416,58 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
                                 height: pkt.height,
                                 encode_ms: pkt.encode_ms,
                                 backend: pkt.backend.clone(),
+                                only_refines,
                             };
                             let pushed = backlog.push(queued, len, pkt.is_keyframe);
-                            dropped_frames = dropped_frames.saturating_add(backlog.take_dropped());
+                            let skipped = backlog.take_dropped();
+                            dropped_frames = dropped_frames.saturating_add(skipped);
                             if pushed == Pushed::Overflow {
-                                resync_keyframe = true;
+                                feed.resync = true;
                             } else if next_tile_seq.is_some() {
-                                last_tile_seq = next_tile_seq;
+                                feed.last_tile_seq = next_tile_seq;
                             }
                             if backlog.len() >= 2 {
                                 behind_since.get_or_insert_with(Instant::now);
                             }
-                            let congested = pushed == Pushed::Overflow
+                            // Complete pictures never queue up; the newest replaces the others.
+                            let congested = skipped > 0
                                 || behind_since.is_some_and(|t| t.elapsed() >= CONGESTED_AFTER);
+                            let now = Instant::now();
+                            let better_as_h264 = choice.as_mut().is_some_and(|c| {
+                                let bytes = match &pkt.payload {
+                                    EncodedPayload::Tile { packet, .. } => packet.len(),
+                                    _ => 0,
+                                };
+                                (congested && c.on_congestion(now)) || c.on_tiles(bytes, now)
+                            });
+                            if better_as_h264 {
+                                feed.codec = CodecKind::H264;
+                                feed.restart(&hub, &selected_display, &quality, &budget_gov);
+                                continue;
+                            }
                             if congested && is_auto_preset {
-                                match budget_gov.on_video_drop(Instant::now()) {
+                                match budget_gov.on_video_drop(now) {
                                     BudgetAction::BucketChanged => {
-                                        let d = selected_display.lock().expect("disp lock").clone();
-                                        let base_b = quality
-                                            .lock()
-                                            .expect("qual lock")
-                                            .bucket_for(active_codec);
-                                        let eff_b = budget_gov.effective_bucket(base_b);
-                                        let sub = hub.coord.subscribe(d, active_codec, eff_b);
-                                        sub.set_pacing_fps(budget_gov.target_fps());
-                                        video_sub = Some(sub);
-                                        resync_keyframe = true;
-                                        last_tile_seq = None;
+                                        feed.restart(&hub, &selected_display, &quality, &budget_gov);
                                     }
                                     BudgetAction::PacingAdjusted => {
-                                        if let Some(sub) = &video_sub {
-                                            sub.set_pacing_fps(budget_gov.target_fps());
-                                        }
+                                        feed.set_pacing_fps(budget_gov.target_fps());
                                     }
                                     BudgetAction::None => {}
                                 }
                             }
-                            if pushed == Pushed::Overflow && last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
-                                if let Some(sub) = &video_sub {
-                                    sub.request_keyframe();
-                                }
-                                last_kf_req = Instant::now();
+                            if pushed == Pushed::Overflow {
+                                feed.request_keyframe();
                             }
                         }
                     }
                     Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                         dropped_frames = dropped_frames.saturating_add(skipped);
-                        resync_keyframe = true;
-                        if last_kf_req.elapsed() >= KF_REQ_COOLDOWN {
-                            if let Some(sub) = &video_sub {
-                                sub.request_keyframe();
-                            }
-                            last_kf_req = Instant::now();
-                        }
+                        feed.resync = true;
+                        feed.request_keyframe();
                     }
                     Some(Err(broadcast::error::RecvError::Closed)) => {
-                        video_sub = None;
+                        feed.sub = None;
                     }
                     None => {}
                 }
@@ -4353,19 +4492,23 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
             _ = stats_interval.tick() => {
                 // A request can get lost in the cooldown, and a still screen sends nothing that would
                 // trigger another one.
-                if resync_keyframe && last_kf_req.elapsed() >= Duration::from_millis(500) {
-                    if let Some(sub) = &video_sub {
-                        sub.request_keyframe();
-                        last_kf_req = Instant::now();
-                    }
+                if feed.resync && feed.last_keyframe_request.elapsed() >= Duration::from_millis(500) {
+                    feed.request_keyframe();
+                }
+                let secs = last_stats.elapsed().as_secs_f32().max(0.1);
+                let better_as_tiles = choice
+                    .as_mut()
+                    .is_some_and(|c| c.on_traffic(bytes_sent as f32 / secs, Instant::now()));
+                if better_as_tiles {
+                    feed.codec = CodecKind::TileDelta;
+                    feed.restart(&hub, &selected_display, &quality, &budget_gov);
                 }
                 if !audio_only_conn && first_frame_sent {
-                    let secs = last_stats.elapsed().as_secs_f32().max(0.1);
                     let fps = frames as f32 / secs;
                     let bitrate_kbps = ((bytes_sent * 8) as f32 / (secs * 1000.0)) as u32;
                     hub.update_session_telemetry(&session_id, fps, bitrate_kbps, dropped_frames);
                     if frames > 0 {
-                        let (transport_str, codec_str) = match (video_enabled, active_codec) {
+                        let (transport_str, codec_str) = match (feed.enabled, feed.codec) {
                             (false, _) => ("webrtc", "h264"),
                             (true, CodecKind::H264) => ("ws-h264", "h264"),
                             (true, CodecKind::TileDelta) => ("ws-tile", "tile"),
@@ -4401,7 +4544,7 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
         }
     }
 
-    drop(video_sub);
+    drop(feed);
     stopped.store(true, Ordering::SeqCst);
     hub.unregister_session(&session_id);
     drop(ws_raw_tx);
@@ -4417,6 +4560,17 @@ async fn handle_ws_remote(socket: WebSocket, state: AppState, auth_ctx: Option<A
         }
     })
     .await;
+}
+
+/// Whether the codec may follow what is on the screen; see [`CodecChoice`].
+fn may_change_codec(
+    mode: TransportMode,
+    supports_h264: bool,
+    supports_tile: bool,
+    has_hw_h264: bool,
+) -> Option<CodecChoice> {
+    let both = supports_h264 && supports_tile && !has_hw_h264;
+    (mode == TransportMode::Auto && both).then(CodecChoice::default)
 }
 
 fn resolve_ws_transport_with_hw(
@@ -5197,6 +5351,7 @@ mod tests {
                     bitrate_kbps: 6000,
                     jpeg_quality: 0,
                 },
+                moves: false,
             },
             latest_raw: Mutex::new(None),
             condvar: Condvar::new(),
@@ -5205,6 +5360,7 @@ mod tests {
             idle_since: Mutex::new(None),
             keyframe_needed: AtomicBool::new(false),
             pacing: Mutex::default(),
+            refining: Mutex::default(),
             shutdown: AtomicBool::new(false),
         });
         let (coord, w) = (Arc::clone(&hub.coord), Arc::clone(&worker));

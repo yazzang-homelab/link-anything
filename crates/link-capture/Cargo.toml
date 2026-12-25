@@ -10,6 +10,7 @@ description = "Cross-platform screen capture, video encoding, audio capture, inp
 
 [dependencies]
 image.workspace = true
+jpeg-encoder.workspace = true
 link-protocol = { path = "../link-protocol" }
 openh264.workspace = true
 thiserror.workspace = true

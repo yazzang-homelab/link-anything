@@ -56,7 +56,8 @@ impl<T> VideoBacklog<T> {
             return Pushed::Queued;
         }
         let budget = self.last_keyframe_bytes.max(MIN_BUDGET_BYTES);
-        if self.delta_bytes + bytes > budget || self.queue.len() >= MAX_PACKETS {
+        let too_much = self.delta_bytes + bytes > budget || self.queue.len() >= MAX_PACKETS;
+        if too_much && !self.queue.is_empty() {
             self.discard();
             self.dropped += 1;
             return Pushed::Overflow;

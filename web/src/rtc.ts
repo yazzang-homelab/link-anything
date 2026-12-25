@@ -101,6 +101,30 @@ export async function isWebCodecsH264Supported(): Promise<boolean> {
   }
 }
 
+/** So many small changes may wait to be decoded. With more, one complete picture is quicker. */
+const MAX_TILE_FRAMES = 6;
+
+interface Tile {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  codec: number;
+  payload: Uint8Array<ArrayBuffer>;
+}
+
+/** A picture, or what the canvas shows somewhere else already. */
+type TilePicture = ImageBitmap | ImageData | { fromX: number; fromY: number };
+
+interface TileFrame {
+  width: number;
+  height: number;
+  /** Everything before it is of no more use. */
+  complete: boolean;
+  tiles: Tile[];
+  arrivedMs: number;
+}
+
 export class RemoteStreamClient {
   private ws: WebSocket | null = null;
   private controlWs: WebSocket | null = null;
@@ -150,11 +174,14 @@ export class RemoteStreamClient {
   /** Chrome takes this as an order: without a hardware decoder it refuses, instead of using another. */
   private acceleration: HardwareAcceleration = 'prefer-hardware';
 
-  // Dirty-tile (0x04) state — direct zero-blit bounded compositor
+  // Tiles (0x04)
   private lastTileSeq: number | null = null;
-  private tileQueue: Promise<void> = Promise.resolve();
-  private tileEpoch = 0;
-  private pendingTileFrames = 0;
+  /** Not decoded yet; the first one may be in work. */
+  private tileFrames: TileFrame[] = [];
+  private tilesDecoding = false;
+
+  /** The host may change between H.264 and tiles. Pictures of the other kind that come late are old. */
+  private newestPicture: 'h264' | 'tiles' | null = null;
 
   // MJPEG (0x01) busy guard to avoid decoding stale backlogged frames
   private mjpegDecoding = false;
@@ -166,6 +193,8 @@ export class RemoteStreamClient {
   ) {
     videoEl.addEventListener('resize', this.onVideoFrame);
     videoEl.addEventListener('playing', this.onVideoFrame);
+    // If the graphics driver starts over, the canvas is empty, and tiles only bring what changed.
+    canvasEl.oncontextrestored = () => this.requestKeyframeThrottled();
   }
 
   private readonly onVideoFrame = (): void => {
@@ -413,6 +442,7 @@ export class RemoteStreamClient {
       os: detectClientOs(),
       supports_h264: audioOnly ? false : this.webCodecsSupported,
       supports_tile: audioOnly ? false : true,
+      supports_tile_moves: audioOnly ? false : true,
       preferred_transport: preferredTransport,
       audio_only: audioOnly,
     });
@@ -638,6 +668,7 @@ export class RemoteStreamClient {
         data: annexB,
       });
       this.lastH264FeedMs = performance.now();
+      this.newestPicture = 'h264';
       decoder.decode(chunk);
       this.lastH264Seq = seq;
     } catch {
@@ -650,7 +681,7 @@ export class RemoteStreamClient {
       this.videoDecoder = new VideoDecoder({
         output: (frame) => {
           try {
-            if (this.closed || gen !== this.connGen) return;
+            if (this.closed || gen !== this.connGen || this.newestPicture !== 'h264') return;
             this.showCanvas(frame.displayWidth, frame.displayHeight);
             this.getCanvasCtx()?.drawImage(frame, 0, 0);
             if (this.lastH264FeedMs > 0) {
@@ -714,127 +745,72 @@ export class RemoteStreamClient {
   }
 
   private handleTileDeltaFrame(buf: ArrayBuffer, view: DataView, gen: number): void {
-    const flags = view.getUint8(1);
-    const isFullReset = (flags & 0x01) !== 0;
+    const complete = (view.getUint8(1) & 0x01) !== 0;
     const seq = view.getUint32(2, false);
     const baseSeq = view.getUint32(6, false);
-    const fbW = view.getUint16(10, false);
-    const fbH = view.getUint16(12, false);
-    const tileCount = view.getUint16(22, false);
+    const width = view.getUint16(10, false);
+    const height = view.getUint16(12, false);
+    if (width === 0 || height === 0) return;
 
-    if (fbW === 0 || fbH === 0) return;
-
-    if (!isFullReset && (this.lastTileSeq === null || baseSeq !== this.lastTileSeq)) {
-      this.lastTileSeq = null;
-      this.requestKeyframeThrottled();
+    const tiles = complete || baseSeq === this.lastTileSeq ? parseTiles(buf, view) : null;
+    if (!tiles || (!complete && this.tileFrames.length >= MAX_TILE_FRAMES)) {
+      this.tilesLost();
       return;
     }
     this.lastTileSeq = seq;
+    this.newestPicture = 'tiles';
+    // The frame in work is finished in any case. Otherwise a device that takes longer to decode than
+    // new pictures take to arrive would never show any.
+    if (complete) this.tileFrames.length = 0;
+    this.tileFrames.push({ width, height, complete, tiles, arrivedMs: performance.now() });
+    if (!this.tilesDecoding) void this.decodeTiles(gen);
+  }
 
-    if (tileCount === 0 && !isFullReset) return;
+  private tilesLost(): void {
+    this.lastTileSeq = null;
+    this.requestKeyframeThrottled();
+  }
 
-    interface ParsedTile {
-      x: number;
-      y: number;
-      w: number;
-      h: number;
-      codec: number;
-      payload: Uint8Array;
-    }
-
-    const tiles: ParsedTile[] = [];
-    let offset = 24;
-    for (let i = 0; i < tileCount; i++) {
-      if (offset + 13 > buf.byteLength) {
-        this.lastTileSeq = null;
-        this.requestKeyframeThrottled();
-        return;
-      }
-      const x = view.getUint16(offset, false);
-      const y = view.getUint16(offset + 2, false);
-      const w = view.getUint16(offset + 4, false);
-      const h = view.getUint16(offset + 6, false);
-      const codec = view.getUint8(offset + 8);
-      const payloadLen = view.getUint32(offset + 9, false);
-      offset += 13;
-      if (offset + payloadLen > buf.byteLength) {
-        this.lastTileSeq = null;
-        this.requestKeyframeThrottled();
-        return;
-      }
-      const payload = new Uint8Array(buf, offset, payloadLen);
-      tiles.push({ x, y, w, h, codec, payload });
-      offset += payloadLen;
-    }
-
-    if (isFullReset) {
-      this.tileEpoch++;
-    } else if (this.pendingTileFrames > 4) {
-      this.lastTileSeq = null;
-      this.requestKeyframeThrottled();
-      return;
-    }
-
-    const frameEpoch = this.tileEpoch;
-    const t0 = performance.now();
-    this.pendingTileFrames++;
-
-    this.tileQueue = this.tileQueue
-      .then(async () => {
-        if (this.closed || gen !== this.connGen || frameEpoch !== this.tileEpoch) return;
-
-        const decodedBitmaps = await Promise.all(
-          tiles.map(async (tile) => {
-            if (tile.codec === 1 || tile.codec === 2) {
-              const mime = tile.codec === 1 ? 'image/png' : 'image/jpeg';
-              const bmp = await createImageBitmap(
-                new Blob([tile.payload.slice()], { type: mime }),
-              );
-              return bmp;
-            }
-            return null;
-          }),
-        );
-
-        try {
-          if (this.closed || gen !== this.connGen || frameEpoch !== this.tileEpoch) return;
-          this.showCanvas(fbW, fbH);
-          const ctx = this.getCanvasCtx();
-          if (!ctx) return;
-
-          if (isFullReset && tiles.length === 0) {
-            ctx.clearRect(0, 0, fbW, fbH);
-          }
-
-          for (let i = 0; i < tiles.length; i++) {
-            const tile = tiles[i];
-            const bmp = decodedBitmaps[i];
-            if (tile.codec === 0) {
-              const expected = tile.w * tile.h * 4;
-              if (tile.w > 0 && tile.h > 0 && tile.payload.byteLength >= expected) {
-                const rgba = new Uint8ClampedArray(expected);
-                rgba.set(tile.payload.subarray(0, expected));
-                const imgData = new ImageData(rgba, tile.w, tile.h);
-                ctx.putImageData(imgData, tile.x, tile.y);
-              }
-            } else if (bmp) {
-              ctx.drawImage(bmp, tile.x, tile.y);
-            }
-          }
-          this.lastDecodeMs = Math.round((performance.now() - t0) * 10) / 10;
-        } finally {
-          for (const bmp of decodedBitmaps) {
-            bmp?.close();
+  private async decodeTiles(gen: number): Promise<void> {
+    this.tilesDecoding = true;
+    try {
+      for (let frame = this.tileFrames.shift(); frame; frame = this.tileFrames.shift()) {
+        const pictures = await Promise.allSettled(frame.tiles.map(decodeTile));
+        const current = !this.closed && gen === this.connGen;
+        if (current && pictures.some((p) => p.status === 'rejected')) {
+          this.tilesLost();
+        } else if (current && this.newestPicture === 'tiles') {
+          this.paintTiles(frame, pictures);
+        }
+        for (const picture of pictures) {
+          if (picture.status === 'fulfilled' && picture.value instanceof ImageBitmap) {
+            picture.value.close();
           }
         }
-      })
-      .catch(() => {
-        this.lastTileSeq = null;
-        this.requestKeyframeThrottled();
-      })
-      .finally(() => {
-        this.pendingTileFrames = Math.max(0, this.pendingTileFrames - 1);
-      });
+        if (!current) return;
+      }
+    } finally {
+      // After a new connection, somebody else is at work already.
+      if (gen === this.connGen) this.tilesDecoding = false;
+    }
+  }
+
+  private paintTiles(
+    frame: TileFrame,
+    pictures: PromiseSettledResult<TilePicture>[],
+  ): void {
+    this.showCanvas(frame.width, frame.height);
+    const ctx = this.getCanvasCtx();
+    if (!ctx) return;
+    pictures.forEach((picture, i) => {
+      if (picture.status !== 'fulfilled') return;
+      const { x, y, w, h } = frame.tiles[i];
+      const { value } = picture;
+      if (value instanceof ImageData) ctx.putImageData(value, x, y);
+      else if (value instanceof ImageBitmap) ctx.drawImage(value, x, y);
+      else ctx.drawImage(ctx.canvas, value.fromX, value.fromY, w, h, x, y, w, h);
+    });
+    this.lastDecodeMs = Math.round((performance.now() - frame.arrivedMs) * 10) / 10;
   }
 
   /** Prepares the canvas for a picture of this size that is painted right after. */
@@ -1253,10 +1229,10 @@ export class RemoteStreamClient {
     this.h264FallbackTriggered = false;
     this.closeVideoDecoder();
     this.lastTileSeq = null;
+    this.tileFrames = [];
+    this.tilesDecoding = false;
+    this.newestPicture = null;
     this.mjpegDecoding = false;
-    this.tileEpoch++;
-    this.pendingTileFrames = 0;
-    this.tileQueue = Promise.resolve();
   }
 
   disconnect(): void {
@@ -1301,6 +1277,37 @@ export class RemoteStreamClient {
     }
     this.resetCodecs();
   }
+}
+
+/** The tiles of a packet, or null if it is damaged. */
+function parseTiles(buf: ArrayBuffer, view: DataView): Tile[] | null {
+  const tiles: Tile[] = [];
+  let at = 24;
+  for (let i = view.getUint16(22, false); i > 0; i--) {
+    if (at + 13 > buf.byteLength) return null;
+    const length = view.getUint32(at + 9, false);
+    if (at + 13 + length > buf.byteLength) return null;
+    tiles.push({
+      x: view.getUint16(at, false),
+      y: view.getUint16(at + 2, false),
+      w: view.getUint16(at + 4, false),
+      h: view.getUint16(at + 6, false),
+      codec: view.getUint8(at + 8),
+      payload: new Uint8Array(buf, at + 13, length),
+    });
+    at += 13 + length;
+  }
+  return tiles;
+}
+
+async function decodeTile({ codec, payload, w, h }: Tile): Promise<TilePicture> {
+  if (codec === 0) return new ImageData(new Uint8ClampedArray(payload.slice(0, w * h * 4)), w, h);
+  if (codec === 3) {
+    const from = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    return { fromX: from.getUint16(0, false), fromY: from.getUint16(2, false) };
+  }
+  const type = codec === 1 ? 'image/png' : 'image/jpeg';
+  return createImageBitmap(new Blob([payload], { type }));
 }
 
 function extractAvcCodecFromAnnexB(data: Uint8Array): string | null {

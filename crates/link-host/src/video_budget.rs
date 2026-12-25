@@ -15,6 +15,8 @@ const BITRATE_TIERS: [f32; 4] = [1.0, 0.60, 0.35, 0.20];
 /// Frame rate the encoder plans with per tier. Fixed, because the bucket outlives the moment of
 /// congestion: taking the paced rate of that moment would cap the stream for good.
 const FPS_TIERS: [f32; 4] = [1.0, 0.75, 0.50, 0.34];
+/// What a tier takes off the JPEG quality.
+const JPEG_TIERS: [u8; 4] = [0, 12, 24, 32];
 /// One large picture on a slow link delays many packets at once; that is one sign of congestion.
 const MIN_TIME_BETWEEN_CUTS: Duration = Duration::from_millis(500);
 const SUSTAINED_CONGESTION_FOR_BUCKET: Duration = Duration::from_secs(3);
@@ -198,7 +200,10 @@ impl VideoBudgetGovernor {
             fps: ((base.fps as f32 * FPS_TIERS[self.tier_idx]).round() as u32).clamp(5, base.fps),
             max_edge,
             bitrate_kbps,
-            jpeg_quality: base.jpeg_quality,
+            jpeg_quality: match base.jpeg_quality {
+                0 => 0,
+                quality => quality.saturating_sub(JPEG_TIERS[self.tier_idx]).max(35),
+            },
         }
     }
 }

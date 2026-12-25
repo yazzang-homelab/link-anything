@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -8,9 +8,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use image::codecs::jpeg::JpegEncoder as ImgJpegEncoder;
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ColorType, ImageEncoder};
 use link_protocol::QualityPreset;
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, RateControlMode,
@@ -20,7 +17,12 @@ use openh264::formats::YUVSource;
 use openh264::OpenH264API;
 
 use crate::h264_color::describe_colors;
-use crate::{CaptureError, DirtyRect, PixelFormat, RawFrame};
+use crate::{scale, tiles, CaptureError, DirtyRect, PixelFormat, RawFrame};
+
+pub use crate::tiles::{
+    EncodedTileFrame, TileDeltaEncoder, TILE_CODEC_JPEG, TILE_CODEC_PNG, TILE_CODEC_RAW_RGBA,
+    TILE_DELTA_MAGIC, TILE_FLAG_FULL_FRAME_RESET, TILE_SIZE,
+};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -168,6 +170,7 @@ pub struct OpenH264Encoder {
     bitrate_bps: u32,
     max_fps: f32,
     max_edge: u32,
+    small: RawFrame,
     yuv_raw_scratch: ReusableI420Buffer,
     yuv_valid_dims: Option<(u32, u32)>,
     yuv_valid_format: Option<PixelFormat>,
@@ -186,6 +189,7 @@ impl OpenH264Encoder {
             bitrate_bps,
             max_fps: clamped_fps,
             max_edge: max_edge.clamp(64, 3840),
+            small: RawFrame::default(),
             yuv_raw_scratch: ReusableI420Buffer::new(),
             yuv_valid_dims: None,
             yuv_valid_format: None,
@@ -273,11 +277,30 @@ impl OpenH264Encoder {
             return Err(CaptureError::Encoder("frame too small".into()));
         }
 
-        let (target_w, target_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
+        let size = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
+        if size == (frame.width, frame.height) {
+            return self.encode_unscaled(frame, dirty_rects);
+        }
+        let mut small = std::mem::take(&mut self.small);
+        let result =
+            scale::shrink(frame, size, &mut small).and_then(|()| self.encode_unscaled(&small, &[]));
+        self.small = small;
+        result
+    }
+
+    fn encode_unscaled(
+        &mut self,
+        frame: &RawFrame,
+        dirty_rects: &[DirtyRect],
+    ) -> Result<EncodedH264Frame, CaptureError> {
+        let (target_w, target_h) = (frame.width, frame.height);
+        let stride = (frame.stride as usize).max(target_w as usize * 4);
+        if frame.data.len() < (target_h as usize - 1) * stride + target_w as usize * 4 {
+            return Err(CaptureError::Encoder("truncated frame buffer".into()));
+        }
         self.yuv_raw_scratch
             .ensure_dims(target_w as usize, target_h as usize);
 
-        let is_1to1 = frame.width == target_w && frame.height == target_h;
         let cache_valid = self.yuv_valid_dims == Some((target_w, target_h))
             && self.yuv_valid_format == Some(frame.format);
 
@@ -293,10 +316,8 @@ impl OpenH264Encoder {
             })
             .sum();
 
-        let can_incremental = cache_valid
-            && is_1to1
-            && !dirty_rects.is_empty()
-            && dirty_area.saturating_mul(2) < screen_area;
+        let can_incremental =
+            cache_valid && !dirty_rects.is_empty() && dirty_area.saturating_mul(2) < screen_area;
 
         if can_incremental {
             for &r in dirty_rects {
@@ -318,7 +339,7 @@ impl OpenH264Encoder {
                 }
             }
         } else {
-            fill_yuv_from_frame(frame, target_w, target_h, &mut self.yuv_raw_scratch);
+            fill_yuv_from_frame(frame, &mut self.yuv_raw_scratch);
             self.yuv_valid_dims = Some((target_w, target_h));
             self.yuv_valid_format = Some(frame.format);
         }
@@ -1539,816 +1560,11 @@ pub fn ensure_sps_pps_before_idr(
     (out, has_idr)
 }
 
-/// Wire packet magic for `0x04` Dirty-Tile Delta Frame.
-pub const TILE_DELTA_MAGIC: u8 = 0x04;
-pub const TILE_FLAG_FULL_FRAME_RESET: u8 = 0x01;
-pub const TILE_CODEC_RAW_RGBA: u8 = 0;
-pub const TILE_CODEC_PNG: u8 = 1;
-pub const TILE_CODEC_JPEG: u8 = 2;
-pub const TILE_SIZE: u32 = 64;
-
-/// Result of encoding a frame with `TileDeltaEncoder`.
-#[derive(Debug, Clone)]
-pub struct EncodedTileFrame {
-    pub packet: Vec<u8>,
-    pub seq: u32,
-    pub base_seq: u32,
-    pub width: u32,
-    pub height: u32,
-    pub tile_count: u16,
-    pub full_frame_reset: bool,
-}
-
-/// Dirty-tile delta encoder producing `0x04` binary packets (`64x64` tiles, lossless PNG for UI
-/// edits, JPEG for full-screen motion, zero bytes on unchanged frames).
-pub struct TileDeltaEncoder {
-    max_edge: u32,
-    jpeg_quality: u8,
-    seq: u32,
-    prev_w: u32,
-    prev_h: u32,
-    prev_format: Option<PixelFormat>,
-    prev_stride: usize,
-    prev_native: Vec<u8>,
-    curr_rgba: Vec<u8>,
-    tile_rgba_scratch: Vec<u8>,
-    tile_payload_scratch: Vec<u8>,
-    rgb_scratch: Vec<u8>,
-    tile_seen_scratch: Vec<bool>,
-    force_reset: bool,
-}
-
-impl TileDeltaEncoder {
-    pub fn new(jpeg_quality: u8, max_edge: u32) -> Self {
-        Self {
-            max_edge: max_edge.clamp(240, 3840),
-            jpeg_quality: jpeg_quality.clamp(25, 95),
-            seq: 0,
-            prev_w: 0,
-            prev_h: 0,
-            prev_format: None,
-            prev_stride: 0,
-            prev_native: Vec::new(),
-            curr_rgba: Vec::new(),
-            tile_rgba_scratch: Vec::with_capacity((TILE_SIZE * TILE_SIZE * 4) as usize),
-            tile_payload_scratch: Vec::with_capacity(32_768),
-            rgb_scratch: Vec::new(),
-            tile_seen_scratch: Vec::new(),
-            force_reset: true,
-        }
-    }
-
-    pub fn reconfigure(&mut self, jpeg_quality: u8, max_edge: u32) {
-        self.jpeg_quality = jpeg_quality.clamp(25, 95);
-        self.max_edge = max_edge.clamp(240, 3840);
-    }
-
-    pub fn force_keyframe(&mut self) {
-        self.force_reset = true;
-    }
-
-    /// Encodes `frame` into a `0x04` wire packet. Returns `Ok(None)` if the frame is pixel-identical
-    /// to the previous encoded frame and no full reset was requested.
-    pub fn encode(&mut self, frame: &RawFrame) -> Result<Option<EncodedTileFrame>, CaptureError> {
-        self.encode_with_damage(frame, &[])
-    }
-
-    /// Encodes `frame` into a `0x04` wire packet using optional `dirty_rects` hints (`&[]` = full scan).
-    pub fn encode_with_damage(
-        &mut self,
-        frame: &RawFrame,
-        dirty_rects: &[DirtyRect],
-    ) -> Result<Option<EncodedTileFrame>, CaptureError> {
-        if frame.width == 0 || frame.height == 0 {
-            return Err(CaptureError::Encoder("empty frame".into()));
-        }
-
-        let (fb_w, fb_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
-        let is_1to1 = frame.width == fb_w && frame.height == fb_h;
-        let tight_stride = fb_w as usize * 4;
-        let expected_len = tight_stride * fb_h as usize;
-
-        let (src_data, src_stride, src_format): (&[u8], usize, PixelFormat) = if is_1to1 {
-            let s_stride = (frame.stride as usize).max(tight_stride);
-            let req = (fb_h as usize)
-                .saturating_sub(1)
-                .saturating_mul(s_stride)
-                .saturating_add(tight_stride);
-            if frame.data.len() < req {
-                return Err(CaptureError::Encoder("truncated frame buffer".into()));
-            }
-            (&frame.data, s_stride, frame.format)
-        } else {
-            convert_frame_to_rgba(frame, fb_w, fb_h, &mut self.curr_rgba);
-            (&self.curr_rgba, tight_stride, PixelFormat::Rgba)
-        };
-
-        let dim_changed = fb_w != self.prev_w
-            || fb_h != self.prev_h
-            || self.prev_format != Some(src_format)
-            || self.prev_stride != tight_stride
-            || self.prev_native.len() != expected_len;
-        let is_reset = self.force_reset || dim_changed || self.seq == 0;
-
-        if !is_reset {
-            let cols = fb_w.div_ceil(TILE_SIZE);
-            let rows = fb_h.div_ceil(TILE_SIZE);
-            let total_tiles = (cols * rows) as usize;
-            let mut dirty_tiles: Vec<(u32, u32, u32, u32)> = Vec::new();
-
-            if is_1to1 && !dirty_rects.is_empty() {
-                self.tile_seen_scratch.clear();
-                self.tile_seen_scratch.resize(total_tiles, false);
-                for &r in dirty_rects {
-                    let rx0 = r.x.min(fb_w);
-                    let ry0 = r.y.min(fb_h);
-                    let rx1 = r.x.saturating_add(r.width).min(fb_w);
-                    let ry1 = r.y.saturating_add(r.height).min(fb_h);
-                    if rx1 <= rx0 || ry1 <= ry0 {
-                        continue;
-                    }
-                    let tx0 = rx0 / TILE_SIZE;
-                    let tx1 = (rx1 - 1) / TILE_SIZE;
-                    let ty0 = ry0 / TILE_SIZE;
-                    let ty1 = (ry1 - 1) / TILE_SIZE;
-                    for ty in ty0..=ty1 {
-                        let y0 = ty * TILE_SIZE;
-                        let th = TILE_SIZE.min(fb_h - y0);
-                        for tx in tx0..=tx1 {
-                            let idx = (ty * cols + tx) as usize;
-                            if self.tile_seen_scratch[idx] {
-                                continue;
-                            }
-                            self.tile_seen_scratch[idx] = true;
-                            let x0 = tx * TILE_SIZE;
-                            let tw = TILE_SIZE.min(fb_w - x0);
-                            if tile_differs_u64_strided(
-                                &self.prev_native,
-                                tight_stride,
-                                src_data,
-                                src_stride,
-                                x0 as usize,
-                                y0 as usize,
-                                tw as usize,
-                                th as usize,
-                            ) {
-                                dirty_tiles.push((x0, y0, tw, th));
-                            }
-                        }
-                    }
-                }
-            } else {
-                for ty in 0..rows {
-                    let y0 = ty * TILE_SIZE;
-                    let th = TILE_SIZE.min(fb_h - y0);
-                    for tx in 0..cols {
-                        let x0 = tx * TILE_SIZE;
-                        let tw = TILE_SIZE.min(fb_w - x0);
-                        if tile_differs_u64_strided(
-                            &self.prev_native,
-                            tight_stride,
-                            src_data,
-                            src_stride,
-                            x0 as usize,
-                            y0 as usize,
-                            tw as usize,
-                            th as usize,
-                        ) {
-                            dirty_tiles.push((x0, y0, tw, th));
-                        }
-                    }
-                }
-            }
-
-            if dirty_tiles.is_empty() {
-                return Ok(None);
-            }
-
-            // If >60% of tiles changed, emit a single full-frame reset tile for fast motion.
-            if dirty_tiles.len() * 100 > total_tiles * 60 {
-                copy_native_to_tight(
-                    src_data,
-                    src_stride,
-                    fb_w as usize,
-                    fb_h as usize,
-                    &mut self.prev_native,
-                );
-                self.prev_w = fb_w;
-                self.prev_h = fb_h;
-                self.prev_format = Some(src_format);
-                self.prev_stride = tight_stride;
-
-                let base_seq = self.seq;
-                self.seq = self.seq.wrapping_add(1).max(1);
-                let packet = self.encode_full_frame_packet_native(
-                    fb_w,
-                    fb_h,
-                    frame.timestamp_ms,
-                    base_seq,
-                    TILE_CODEC_JPEG,
-                    src_format,
-                )?;
-                return Ok(Some(EncodedTileFrame {
-                    packet,
-                    seq: self.seq,
-                    base_seq,
-                    width: fb_w,
-                    height: fb_h,
-                    tile_count: 1,
-                    full_frame_reset: true,
-                }));
-            }
-
-            let base_seq = self.seq;
-            self.seq = self.seq.wrapping_add(1).max(1);
-            let tile_count = dirty_tiles.len().min(u16::MAX as usize) as u16;
-            let active_tiles = &dirty_tiles[..tile_count as usize];
-
-            // Update only dirty tiles in `prev_native`.
-            for &(x0, y0, tw, th) in active_tiles {
-                copy_native_tile(
-                    src_data,
-                    src_stride,
-                    &mut self.prev_native,
-                    tight_stride,
-                    x0 as usize,
-                    y0 as usize,
-                    tw as usize,
-                    th as usize,
-                );
-            }
-
-            let mut packet = Vec::with_capacity(24 + active_tiles.len() * 1024);
-            write_tile_header(
-                &mut packet,
-                0,
-                self.seq,
-                base_seq,
-                fb_w as u16,
-                fb_h as u16,
-                frame.timestamp_ms,
-                tile_count,
-            );
-
-            if active_tiles.len() >= 4 {
-                let n_threads = 4.min(active_tiles.len());
-                let chunk_size = active_tiles.len().div_ceil(n_threads);
-                let prev_ref = &self.prev_native;
-                let chunk_results: Vec<_> = std::thread::scope(|s| {
-                    let handles: Vec<_> = active_tiles
-                        .chunks(chunk_size)
-                        .map(|chunk| {
-                            s.spawn(move || {
-                                let mut rgba_scratch =
-                                    Vec::with_capacity((TILE_SIZE * TILE_SIZE * 4) as usize);
-                                let mut png_scratch = Vec::with_capacity(32_768);
-                                let mut out = Vec::with_capacity(chunk.len());
-                                for &(x0, y0, tw, th) in chunk {
-                                    let codec = encode_single_tile_native(
-                                        prev_ref,
-                                        tight_stride,
-                                        src_format,
-                                        x0,
-                                        y0,
-                                        tw,
-                                        th,
-                                        &mut rgba_scratch,
-                                        &mut png_scratch,
-                                    )?;
-                                    let payload = if codec == TILE_CODEC_RAW_RGBA {
-                                        rgba_scratch.clone()
-                                    } else {
-                                        png_scratch.clone()
-                                    };
-                                    out.push((
-                                        x0 as u16, y0 as u16, tw as u16, th as u16, codec, payload,
-                                    ));
-                                }
-                                Ok(out)
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| {
-                            h.join().unwrap_or_else(|_| {
-                                Err(CaptureError::Encoder("tile worker panicked".into()))
-                            })
-                        })
-                        .collect()
-                });
-
-                for res in chunk_results {
-                    for (x, y, w, h, codec, payload) in res? {
-                        write_tile_record(&mut packet, x, y, w, h, codec, &payload);
-                    }
-                }
-            } else {
-                for &(x0, y0, tw, th) in active_tiles {
-                    let codec = encode_single_tile_native(
-                        &self.prev_native,
-                        tight_stride,
-                        src_format,
-                        x0,
-                        y0,
-                        tw,
-                        th,
-                        &mut self.tile_rgba_scratch,
-                        &mut self.tile_payload_scratch,
-                    )?;
-                    let payload: &[u8] = if codec == TILE_CODEC_RAW_RGBA {
-                        &self.tile_rgba_scratch
-                    } else {
-                        &self.tile_payload_scratch
-                    };
-                    write_tile_record(
-                        &mut packet,
-                        x0 as u16,
-                        y0 as u16,
-                        tw as u16,
-                        th as u16,
-                        codec,
-                        payload,
-                    );
-                }
-            }
-
-            return Ok(Some(EncodedTileFrame {
-                packet,
-                seq: self.seq,
-                base_seq,
-                width: fb_w,
-                height: fb_h,
-                tile_count,
-                full_frame_reset: false,
-            }));
-        }
-
-        // Full-frame reset on initial frame, resolution/format change, or keyframe request.
-        copy_native_to_tight(
-            src_data,
-            src_stride,
-            fb_w as usize,
-            fb_h as usize,
-            &mut self.prev_native,
-        );
-        self.prev_w = fb_w;
-        self.prev_h = fb_h;
-        self.prev_format = Some(src_format);
-        self.prev_stride = tight_stride;
-
-        let base_seq = self.seq;
-        self.seq = self.seq.wrapping_add(1).max(1);
-        self.force_reset = false;
-        let preferred_codec =
-            if estimate_is_photographic(&self.prev_native, fb_w, fb_h, tight_stride) {
-                TILE_CODEC_JPEG
-            } else {
-                TILE_CODEC_PNG
-            };
-        let packet = self.encode_full_frame_packet_native(
-            fb_w,
-            fb_h,
-            frame.timestamp_ms,
-            base_seq,
-            preferred_codec,
-            src_format,
-        )?;
-
-        Ok(Some(EncodedTileFrame {
-            packet,
-            seq: self.seq,
-            base_seq,
-            width: fb_w,
-            height: fb_h,
-            tile_count: 1,
-            full_frame_reset: true,
-        }))
-    }
-
-    fn encode_full_frame_packet_native(
-        &mut self,
-        fb_w: u32,
-        fb_h: u32,
-        timestamp_ms: u64,
-        base_seq: u32,
-        preferred_codec: u8,
-        src_format: PixelFormat,
-    ) -> Result<Vec<u8>, CaptureError> {
-        self.tile_payload_scratch.clear();
-        let mut use_jpeg = preferred_codec == TILE_CODEC_JPEG;
-        if !use_jpeg {
-            if src_format == PixelFormat::Rgba {
-                // Ensure alpha=255 in curr_rgba if needed, or swizzle from prev_native.
-                swizzle_native_to_rgba(&self.prev_native, src_format, &mut self.curr_rgba);
-            } else {
-                swizzle_native_to_rgba(&self.prev_native, src_format, &mut self.curr_rgba);
-            }
-            PngEncoder::new_with_quality(
-                &mut self.tile_payload_scratch,
-                CompressionType::Fast,
-                FilterType::Sub,
-            )
-            .write_image(&self.curr_rgba, fb_w, fb_h, ColorType::Rgba8.into())
-            .map_err(|e| CaptureError::Encoder(e.to_string()))?;
-            // Real photographic/video desktops can produce 2-4 MB lossless PNGs that choke
-            // Tailscale/Wi-Fi links; fall back to crisp JPEG when full-frame PNG exceeds 1.2 MB.
-            if self.tile_payload_scratch.len() > 1_200_000 {
-                self.tile_payload_scratch.clear();
-                use_jpeg = true;
-            }
-        }
-        let codec = if use_jpeg {
-            fill_rgb_from_native(&self.prev_native, src_format, &mut self.rgb_scratch);
-            let mut cur = Cursor::new(&mut self.tile_payload_scratch);
-            ImgJpegEncoder::new_with_quality(&mut cur, self.jpeg_quality.max(86))
-                .write_image(&self.rgb_scratch, fb_w, fb_h, ColorType::Rgb8.into())
-                .map_err(|e| CaptureError::Encoder(e.to_string()))?;
-            TILE_CODEC_JPEG
-        } else {
-            TILE_CODEC_PNG
-        };
-
-        let mut packet = Vec::with_capacity(24 + 13 + self.tile_payload_scratch.len());
-        write_tile_header(
-            &mut packet,
-            TILE_FLAG_FULL_FRAME_RESET,
-            self.seq,
-            base_seq,
-            fb_w as u16,
-            fb_h as u16,
-            timestamp_ms,
-            1,
-        );
-        write_tile_record(
-            &mut packet,
-            0,
-            0,
-            fb_w as u16,
-            fb_h as u16,
-            codec,
-            &self.tile_payload_scratch,
-        );
-        Ok(packet)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_tile_header(
-    out: &mut Vec<u8>,
-    flags: u8,
-    seq: u32,
-    base_seq: u32,
-    fb_w: u16,
-    fb_h: u16,
-    ts_ms: u64,
-    tile_count: u16,
-) {
-    out.push(TILE_DELTA_MAGIC);
-    out.push(flags);
-    out.extend_from_slice(&seq.to_be_bytes());
-    out.extend_from_slice(&base_seq.to_be_bytes());
-    out.extend_from_slice(&fb_w.to_be_bytes());
-    out.extend_from_slice(&fb_h.to_be_bytes());
-    out.extend_from_slice(&ts_ms.to_be_bytes());
-    out.extend_from_slice(&tile_count.to_be_bytes());
-}
-
-fn write_tile_record(out: &mut Vec<u8>, x: u16, y: u16, w: u16, h: u16, codec: u8, payload: &[u8]) {
-    out.extend_from_slice(&x.to_be_bytes());
-    out.extend_from_slice(&y.to_be_bytes());
-    out.extend_from_slice(&w.to_be_bytes());
-    out.extend_from_slice(&h.to_be_bytes());
-    out.push(codec);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload);
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn tile_differs_u64_strided(
-    prev: &[u8],
-    prev_stride: usize,
-    curr: &[u8],
-    curr_stride: usize,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
-) -> bool {
-    let row_bytes = tw * 4;
-    let x_off = x0 * 4;
-    for dy in 0..th {
-        let p_off = (y0 + dy) * prev_stride + x_off;
-        let c_off = (y0 + dy) * curr_stride + x_off;
-        let a = &prev[p_off..p_off + row_bytes];
-        let b = &curr[c_off..c_off + row_bytes];
-        let (ca, ra) = a.as_chunks::<8>();
-        let (cb, rb) = b.as_chunks::<8>();
-        for (wa, wb) in ca.iter().zip(cb.iter()) {
-            let ua = u64::from_ne_bytes(*wa);
-            let ub = u64::from_ne_bytes(*wb);
-            if ua != ub {
-                return true;
-            }
-        }
-        if ra != rb {
-            return true;
-        }
-    }
-    false
-}
-
-fn copy_native_to_tight(src: &[u8], src_stride: usize, w: usize, h: usize, dst: &mut Vec<u8>) {
-    let row_bytes = w * 4;
-    dst.resize(row_bytes * h, 0);
-    if src_stride == row_bytes && src.len() >= row_bytes * h {
-        dst.copy_from_slice(&src[..row_bytes * h]);
-        return;
-    }
-    for y in 0..h {
-        let s_off = y * src_stride;
-        let d_off = y * row_bytes;
-        dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn copy_native_tile(
-    src: &[u8],
-    src_stride: usize,
-    dst: &mut [u8],
-    dst_stride: usize,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
-) {
-    let row_bytes = tw * 4;
-    let x_off = x0 * 4;
-    for dy in 0..th {
-        let s_off = (y0 + dy) * src_stride + x_off;
-        let d_off = (y0 + dy) * dst_stride + x_off;
-        dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_native_tile_as_rgba(
-    native: &[u8],
-    native_stride: usize,
-    format: PixelFormat,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
-    out: &mut Vec<u8>,
-) {
-    let row_bytes = tw * 4;
-    out.resize(row_bytes * th, 0);
-    let is_bgra = format == PixelFormat::Bgra;
-    let x_off = x0 * 4;
-    for dy in 0..th {
-        let src_off = (y0 + dy) * native_stride + x_off;
-        let dst_off = dy * row_bytes;
-        let src_row = &native[src_off..src_off + row_bytes];
-        let dst_row = &mut out[dst_off..dst_off + row_bytes];
-        if is_bgra {
-            for (s, d) in src_row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_row.as_chunks_mut::<4>().0)
-            {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
-            }
-        } else {
-            for (s, d) in src_row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_row.as_chunks_mut::<4>().0)
-            {
-                d[0] = s[0];
-                d[1] = s[1];
-                d[2] = s[2];
-                d[3] = 255;
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_single_tile_native(
-    native: &[u8],
-    native_stride: usize,
-    format: PixelFormat,
-    x0: u32,
-    y0: u32,
-    tw: u32,
-    th: u32,
-    rgba_scratch: &mut Vec<u8>,
-    png_scratch: &mut Vec<u8>,
-) -> Result<u8, CaptureError> {
-    extract_native_tile_as_rgba(
-        native,
-        native_stride,
-        format,
-        x0 as usize,
-        y0 as usize,
-        tw as usize,
-        th as usize,
-        rgba_scratch,
-    );
-    png_scratch.clear();
-    PngEncoder::new_with_quality(&mut *png_scratch, CompressionType::Fast, FilterType::Sub)
-        .write_image(rgba_scratch, tw, th, ColorType::Rgba8.into())
-        .map_err(|e| CaptureError::Encoder(e.to_string()))?;
-    if rgba_scratch.len() <= png_scratch.len() {
-        Ok(TILE_CODEC_RAW_RGBA)
-    } else {
-        Ok(TILE_CODEC_PNG)
-    }
-}
-
-fn swizzle_native_to_rgba(native: &[u8], format: PixelFormat, out: &mut Vec<u8>) {
-    out.resize(native.len(), 0);
-    let is_bgra = format == PixelFormat::Bgra;
-    if is_bgra {
-        for (s, d) in native
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(out.as_chunks_mut::<4>().0)
-        {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = 255;
-        }
-    } else {
-        for (s, d) in native
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(out.as_chunks_mut::<4>().0)
-        {
-            d[0] = s[0];
-            d[1] = s[1];
-            d[2] = s[2];
-            d[3] = 255;
-        }
-    }
-}
-
-fn fill_rgb_from_native(native: &[u8], format: PixelFormat, rgb: &mut Vec<u8>) {
-    let px_count = native.len() / 4;
-    rgb.clear();
-    rgb.reserve(px_count * 3);
-    if format == PixelFormat::Bgra {
-        for px in native.as_chunks::<4>().0 {
-            rgb.push(px[2]);
-            rgb.push(px[1]);
-            rgb.push(px[0]);
-        }
-    } else {
-        for px in native.as_chunks::<4>().0 {
-            rgb.push(px[0]);
-            rgb.push(px[1]);
-            rgb.push(px[2]);
-        }
-    }
-}
-
-/// Samples ~2048 horizontal adjacent pixel pairs to classify photographic/noisy screens
-/// (`flat_ratio < 0.30`) vs clean UI screens (`flat_ratio >= 0.30`).
-fn estimate_is_photographic(data: &[u8], w: u32, h: u32, stride: usize) -> bool {
-    if w < 2 || h == 0 {
-        return false;
-    }
-    const TARGET_SAMPLES: usize = 2048;
-    let rows_to_sample = (h as usize).min(64);
-    let cols_per_row = (TARGET_SAMPLES / rows_to_sample)
-        .max(1)
-        .min((w - 1) as usize);
-    let step_y = ((h as usize) / rows_to_sample).max(1);
-    let step_x = (((w - 1) as usize) / cols_per_row).max(1);
-
-    let mut flat = 0usize;
-    let mut total = 0usize;
-    let mut y = 0usize;
-    while y < h as usize {
-        let row_off = y * stride;
-        let mut x = 0usize;
-        while x + 1 < w as usize {
-            let p0 = row_off + x * 4;
-            let p1 = p0 + 4;
-            if p1 + 3 < data.len() {
-                if data[p0] == data[p1]
-                    && data[p0 + 1] == data[p1 + 1]
-                    && data[p0 + 2] == data[p1 + 2]
-                {
-                    flat += 1;
-                }
-                total += 1;
-            }
-            x += step_x;
-        }
-        y += step_y;
-    }
-    if total == 0 {
-        return false;
-    }
-    (flat as f32 / total as f32) < 0.30
-}
-
-fn convert_frame_to_rgba(frame: &RawFrame, dst_w: u32, dst_h: u32, out: &mut Vec<u8>) {
-    let w = dst_w as usize;
-    let h = dst_h as usize;
-    let src_w = frame.width as usize;
-    let src_h = frame.height as usize;
-    let stride = (frame.stride as usize).max(src_w * 4);
-    let is_bgra = frame.format == PixelFormat::Bgra;
-    out.resize(w * h * 4, 0);
-
-    if src_w == w && src_h == h {
-        let row_bytes = w * 4;
-        for y in 0..h {
-            let src_off = y * stride;
-            let dst_off = y * row_bytes;
-            if src_off + row_bytes > frame.data.len() {
-                break;
-            }
-            let src_row = &frame.data[src_off..src_off + row_bytes];
-            let dst_row = &mut out[dst_off..dst_off + row_bytes];
-            if is_bgra {
-                for (s, d) in src_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<4>().0)
-                {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = 255;
-                }
-            } else {
-                for (s, d) in src_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<4>().0)
-                {
-                    d[0] = s[0];
-                    d[1] = s[1];
-                    d[2] = s[2];
-                    d[3] = 255;
-                }
-            }
-        }
-        return;
-    }
-
-    let step_x = (src_w << 16) / w.max(1);
-    let step_y = (src_h << 16) / h.max(1);
-    let mut sy_fp = 0usize;
-    for dy in 0..h {
-        let sy = (sy_fp >> 16).min(src_h.saturating_sub(1));
-        sy_fp += step_y;
-        let row_off = sy * stride;
-        let dst_row = &mut out[dy * w * 4..(dy + 1) * w * 4];
-        let mut sx_fp = 0usize;
-        for dpx in dst_row.as_chunks_mut::<4>().0 {
-            let sx = (sx_fp >> 16).min(src_w.saturating_sub(1));
-            sx_fp += step_x;
-            let p = row_off + sx * 4;
-            if p + 3 < frame.data.len() {
-                if is_bgra {
-                    dpx[0] = frame.data[p + 2];
-                    dpx[1] = frame.data[p + 1];
-                    dpx[2] = frame.data[p];
-                    dpx[3] = 255;
-                } else {
-                    dpx[0] = frame.data[p];
-                    dpx[1] = frame.data[p + 1];
-                    dpx[2] = frame.data[p + 2];
-                    dpx[3] = 255;
-                }
-            }
-        }
-    }
-}
-
-/// Adaptive JPEG encoder used for WebSocket fallback streaming and thumbnails.
+/// Encodes whole pictures as JPEG, for viewers that can do nothing else.
 pub struct JpegEncoder {
     quality: u8,
     max_edge: u32,
-    rgb_scratch: Vec<u8>,
-    jpeg_scratch: Vec<u8>,
+    small: RawFrame,
 }
 
 impl JpegEncoder {
@@ -2356,8 +1572,7 @@ impl JpegEncoder {
         Self {
             quality: quality.clamp(25, 95),
             max_edge: max_edge.clamp(240, 3840),
-            rgb_scratch: Vec::new(),
-            jpeg_scratch: Vec::new(),
+            small: RawFrame::default(),
         }
     }
 
@@ -2371,91 +1586,21 @@ impl JpegEncoder {
         if frame.width == 0 || frame.height == 0 {
             return Err(CaptureError::Encoder("empty frame".into()));
         }
-        let (target_w, target_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
-        let w = target_w as usize;
-        let h = target_h as usize;
-        let needed = w * h * 3;
-        self.rgb_scratch.resize(needed, 0);
-
-        let src_w = frame.width as usize;
-        let src_h = frame.height as usize;
-        let stride = (frame.stride as usize).max(src_w * 4);
-        let is_bgra = frame.format == PixelFormat::Bgra;
-
-        if src_w == w && src_h == h {
-            let row_bytes = src_w * 4;
-            for y in 0..h {
-                let row_off = y * stride;
-                if row_off + row_bytes > frame.data.len() {
-                    break;
-                }
-                let src_row = &frame.data[row_off..row_off + row_bytes];
-                let dst_row = &mut self.rgb_scratch[y * w * 3..(y + 1) * w * 3];
-                if is_bgra {
-                    for (s, d) in src_row
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(dst_row.as_chunks_mut::<3>().0)
-                    {
-                        d[0] = s[2];
-                        d[1] = s[1];
-                        d[2] = s[0];
-                    }
-                } else {
-                    for (s, d) in src_row
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(dst_row.as_chunks_mut::<3>().0)
-                    {
-                        d[0] = s[0];
-                        d[1] = s[1];
-                        d[2] = s[2];
-                    }
-                }
-            }
+        let size = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
+        let without_padding = frame.stride == frame.width * 4;
+        let frame = if size == (frame.width, frame.height) && without_padding {
+            frame
         } else {
-            let step_x = (src_w << 16) / w.max(1);
-            let step_y = (src_h << 16) / h.max(1);
-            let mut sy_fp = 0usize;
-            for dy in 0..h {
-                let sy = (sy_fp >> 16).min(src_h.saturating_sub(1));
-                sy_fp += step_y;
-                let row_off = sy * stride;
-                let dst_row = &mut self.rgb_scratch[dy * w * 3..(dy + 1) * w * 3];
-                let mut sx_fp = 0usize;
-                for d in dst_row.as_chunks_mut::<3>().0 {
-                    let sx = (sx_fp >> 16).min(src_w.saturating_sub(1));
-                    sx_fp += step_x;
-                    let p = row_off + sx * 4;
-                    if p + 3 < frame.data.len() {
-                        if is_bgra {
-                            d[0] = frame.data[p + 2];
-                            d[1] = frame.data[p + 1];
-                            d[2] = frame.data[p];
-                        } else {
-                            d[0] = frame.data[p];
-                            d[1] = frame.data[p + 1];
-                            d[2] = frame.data[p + 2];
-                        }
-                    }
-                }
-            }
-        }
-
-        self.jpeg_scratch.clear();
-        let mut cursor = Cursor::new(&mut self.jpeg_scratch);
-        ImgJpegEncoder::new_with_quality(&mut cursor, self.quality)
-            .write_image(
-                &self.rgb_scratch,
-                target_w,
-                target_h,
-                ColorType::Rgb8.into(),
-            )
-            .map_err(|e| CaptureError::Encoder(e.to_string()))?;
-
-        Ok((self.jpeg_scratch.clone(), target_w, target_h))
+            scale::shrink(frame, size, &mut self.small)?;
+            &self.small
+        };
+        let colors = match frame.format {
+            PixelFormat::Bgra => jpeg_encoder::ColorType::Bgra,
+            PixelFormat::Rgba => jpeg_encoder::ColorType::Rgba,
+        };
+        let half = jpeg_encoder::SamplingFactor::F_2_2;
+        let jpeg = tiles::encode_jpeg(&frame.data, colors, size, self.quality, half)?;
+        Ok((jpeg, size.0, size.1))
     }
 }
 
@@ -2608,138 +1753,63 @@ fn fill_yuv_rect_1to1(
     );
 }
 
-/// Converts BGRA/RGBA frame directly into a pre-sized `ReusableI420Buffer` with zero allocation.
-fn fill_yuv_from_frame(frame: &RawFrame, dst_w: u32, dst_h: u32, yuv: &mut ReusableI420Buffer) {
-    let w = dst_w as usize;
-    let h = dst_h as usize;
-    let stride = (frame.stride as usize).max((frame.width as usize) * 4);
+/// Converts a frame to I420. `yuv` already has its size, which is even, and the data is complete.
+fn fill_yuv_from_frame(frame: &RawFrame, yuv: &mut ReusableI420Buffer) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let stride = (frame.stride as usize).max(w * 4);
     let is_bgra = frame.format == PixelFormat::Bgra;
-    let src_w = frame.width as usize;
-    let src_h = frame.height as usize;
 
     let y_len = w * h;
     let uv_len = y_len / 4;
     let (y_plane, uv_planes) = yuv.raw.split_at_mut(y_len);
     let (u_plane, v_plane) = uv_planes.split_at_mut(uv_len);
 
-    if src_w == w && src_h == h && frame.data.len() >= (h.saturating_sub(1)) * stride + w * 4 {
-        let half_w = w / 2;
-        let total_py = h / 2;
-        if h >= 540 && total_py >= 4 {
-            let n_bands = 4;
-            let band_py = total_py.div_ceil(n_bands);
-            let mut y_rem = y_plane;
-            let mut u_rem = u_plane;
-            let mut v_rem = v_plane;
-            let frame_data = &frame.data;
-            std::thread::scope(|s| {
-                for b in 0..n_bands {
-                    let py_start = b * band_py;
-                    if py_start >= total_py {
-                        break;
-                    }
-                    let py_end = ((b + 1) * band_py).min(total_py);
-                    let rows_py = py_end - py_start;
-                    let (y_band, y_rest) = y_rem.split_at_mut(rows_py * 2 * w);
-                    let (u_band, u_rest) = u_rem.split_at_mut(rows_py * half_w);
-                    let (v_band, v_rest) = v_rem.split_at_mut(rows_py * half_w);
-                    y_rem = y_rest;
-                    u_rem = u_rest;
-                    v_rem = v_rest;
-                    s.spawn(move || {
-                        fill_yuv_1to1_band(
-                            frame_data, stride, is_bgra, w, py_start, py_end, 0, half_w, y_band,
-                            u_band, v_band,
-                        );
-                    });
-                }
-            });
-        } else {
-            fill_yuv_1to1_band(
-                &frame.data,
-                stride,
-                is_bgra,
-                w,
-                0,
-                total_py,
-                0,
-                half_w,
-                y_plane,
-                u_plane,
-                v_plane,
-            );
-        }
-        return;
-    }
-
-    // 16.16 fixed-point scaling path
-    let step_x = (src_w << 16) / w.max(1);
-    let step_y = (src_h << 16) / h.max(1);
     let half_w = w / 2;
-    let mut sy_fp = 0usize;
-
-    for dy in 0..h {
-        let sy = (sy_fp >> 16).min(src_h.saturating_sub(1));
-        sy_fp += step_y;
-        let row_off = sy * stride;
-        let y_row = &mut y_plane[dy * w..(dy + 1) * w];
-        let mut sx_fp = 0usize;
-
-        if (dy & 1) == 0 {
-            let py = dy / 2;
-            let u_row = &mut u_plane[py * half_w..(py + 1) * half_w];
-            let v_row = &mut v_plane[py * half_w..(py + 1) * half_w];
-            for dx in 0..w {
-                let sx = (sx_fp >> 16).min(src_w.saturating_sub(1));
-                sx_fp += step_x;
-                let p = row_off + sx * 4;
-                if p + 3 >= frame.data.len() {
-                    continue;
+    let total_py = h / 2;
+    if h >= 540 && total_py >= 4 {
+        let n_bands = 4;
+        let band_py = total_py.div_ceil(n_bands);
+        let mut y_rem = y_plane;
+        let mut u_rem = u_plane;
+        let mut v_rem = v_plane;
+        let frame_data = &frame.data;
+        std::thread::scope(|s| {
+            for b in 0..n_bands {
+                let py_start = b * band_py;
+                if py_start >= total_py {
+                    break;
                 }
-                let (r, g, b) = if is_bgra {
-                    (
-                        frame.data[p + 2] as i32,
-                        frame.data[p + 1] as i32,
-                        frame.data[p] as i32,
-                    )
-                } else {
-                    (
-                        frame.data[p] as i32,
-                        frame.data[p + 1] as i32,
-                        frame.data[p + 2] as i32,
-                    )
-                };
-                y_row[dx] = rgb_to_y(r, g, b);
-                if (dx & 1) == 0 {
-                    let (u, v) = rgb_to_uv(r, g, b);
-                    u_row[dx / 2] = u;
-                    v_row[dx / 2] = v;
-                }
+                let py_end = ((b + 1) * band_py).min(total_py);
+                let rows_py = py_end - py_start;
+                let (y_band, y_rest) = y_rem.split_at_mut(rows_py * 2 * w);
+                let (u_band, u_rest) = u_rem.split_at_mut(rows_py * half_w);
+                let (v_band, v_rest) = v_rem.split_at_mut(rows_py * half_w);
+                y_rem = y_rest;
+                u_rem = u_rest;
+                v_rem = v_rest;
+                s.spawn(move || {
+                    fill_yuv_1to1_band(
+                        frame_data, stride, is_bgra, w, py_start, py_end, 0, half_w, y_band,
+                        u_band, v_band,
+                    );
+                });
             }
-        } else {
-            for y_out in y_row.iter_mut() {
-                let sx = (sx_fp >> 16).min(src_w.saturating_sub(1));
-                sx_fp += step_x;
-                let p = row_off + sx * 4;
-                if p + 3 >= frame.data.len() {
-                    continue;
-                }
-                let (r, g, b) = if is_bgra {
-                    (
-                        frame.data[p + 2] as i32,
-                        frame.data[p + 1] as i32,
-                        frame.data[p] as i32,
-                    )
-                } else {
-                    (
-                        frame.data[p] as i32,
-                        frame.data[p + 1] as i32,
-                        frame.data[p + 2] as i32,
-                    )
-                };
-                *y_out = rgb_to_y(r, g, b);
-            }
-        }
+        });
+    } else {
+        fill_yuv_1to1_band(
+            &frame.data,
+            stride,
+            is_bgra,
+            w,
+            0,
+            total_py,
+            0,
+            half_w,
+            y_plane,
+            u_plane,
+            v_plane,
+        );
     }
 }
 
@@ -3178,32 +2248,6 @@ mod tests {
     }
 
     #[test]
-    fn convert_frame_to_rgba_forces_alpha_255_on_rgba_input() {
-        // 1:1 path with RGBX (alpha byte = 0x00)
-        let frame_1to1 = RawFrame {
-            width: 4,
-            height: 2,
-            stride: 16,
-            format: PixelFormat::Rgba,
-            data: [10, 20, 30, 0].repeat(8),
-            timestamp_ms: 1,
-        };
-        let mut out = Vec::new();
-        convert_frame_to_rgba(&frame_1to1, 4, 2, &mut out);
-        assert_eq!(out.len(), 32);
-        for px in out.as_chunks::<4>().0 {
-            assert_eq!(px, &[10, 20, 30, 255]);
-        }
-
-        // Scaled path with RGBX (alpha byte = 0x00)
-        convert_frame_to_rgba(&frame_1to1, 2, 2, &mut out);
-        assert_eq!(out.len(), 16);
-        for px in out.as_chunks::<4>().0 {
-            assert_eq!(px, &[10, 20, 30, 255]);
-        }
-    }
-
-    #[test]
     fn annex_b_stream_reassembles_4kb_chunks_and_split_start_codes() {
         let aud1 = [0u8, 0, 0, 1, 0x09, 0x10];
         let sps = [0u8, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F];
@@ -3590,7 +2634,7 @@ mod tests {
         };
         let mut inc = ReusableI420Buffer::new();
         inc.ensure_dims(w as usize, h as usize);
-        fill_yuv_from_frame(&base, w, h, &mut inc);
+        fill_yuv_from_frame(&base, &mut inc);
 
         // Mutate an odd-aligned rectangle [17..99, 23..111]
         for y in 23..111usize {
@@ -3617,7 +2661,7 @@ mod tests {
 
         let mut full = ReusableI420Buffer::new();
         full.ensure_dims(w as usize, h as usize);
-        fill_yuv_from_frame(&base, w, h, &mut full);
+        fill_yuv_from_frame(&base, &mut full);
 
         assert_eq!(inc.raw, full.raw);
 
@@ -3630,53 +2674,5 @@ mod tests {
         assert!(!pkt.data.is_empty());
         assert_eq!(pkt.width, w);
         assert_eq!(pkt.height, h);
-    }
-
-    #[test]
-    fn tile_delta_photographic_full_reset_skips_png_for_jpeg() {
-        let w = 256u32;
-        let h = 256u32;
-        let mut photo_data = vec![0u8; (w * h * 4) as usize];
-        let mut state: u32 = 0x1234_5678;
-        for px in photo_data.as_chunks_mut::<4>().0 {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            px[0] = (state >> 16) as u8;
-            px[1] = (state >> 8) as u8;
-            px[2] = state as u8;
-            px[3] = 255;
-        }
-        let photo_frame = RawFrame {
-            width: w,
-            height: h,
-            stride: w * 4,
-            format: PixelFormat::Bgra,
-            data: photo_data,
-            timestamp_ms: 1,
-        };
-        let mut enc = TileDeltaEncoder::new(86, 1920);
-        let pkt = enc
-            .encode_with_damage(&photo_frame, &[])
-            .expect("encode photo")
-            .expect("full reset packet");
-        assert!(pkt.full_frame_reset);
-        // Header (24 bytes) + record header (x:2, y:2, w:2, h:2, codec:1) -> codec at index 32
-        assert_eq!(pkt.packet[32], TILE_CODEC_JPEG);
-
-        // Clean solid UI frame should still choose lossless PNG.
-        let ui_frame = RawFrame {
-            width: w,
-            height: h,
-            stride: w * 4,
-            format: PixelFormat::Bgra,
-            data: vec![200u8; (w * h * 4) as usize],
-            timestamp_ms: 2,
-        };
-        enc.force_keyframe();
-        let ui_pkt = enc
-            .encode_with_damage(&ui_frame, &[])
-            .expect("encode ui")
-            .expect("ui reset packet");
-        assert!(ui_pkt.full_frame_reset);
-        assert_eq!(ui_pkt.packet[32], TILE_CODEC_PNG);
     }
 }

@@ -767,6 +767,7 @@ async fn perf_benchmark_20x_latency_and_quality() {
                 os: Some(OsKind::Linux),
                 supports_h264: false,
                 supports_tile: true,
+                supports_tile_moves: true,
                 preferred_transport: Some(TransportMode::WsTile),
                 audio_only: false,
             })
@@ -844,6 +845,7 @@ async fn perf_benchmark_20x_latency_and_quality() {
                 os: Some(OsKind::Linux),
                 supports_h264: true,
                 supports_tile: true,
+                supports_tile_moves: true,
                 preferred_transport: Some(TransportMode::WsH264),
                 audio_only: false,
             })
@@ -1131,6 +1133,7 @@ async fn multi_controller_shared_fanout_and_arbitration() {
             os: Some(OsKind::Linux),
             supports_h264: true,
             supports_tile: true,
+            supports_tile_moves: true,
             preferred_transport: Some(TransportMode::WsH264),
             audio_only: false,
         })
@@ -1171,6 +1174,7 @@ async fn multi_controller_shared_fanout_and_arbitration() {
             os: Some(OsKind::Web),
             supports_h264: true,
             supports_tile: true,
+            supports_tile_moves: true,
             preferred_transport: Some(TransportMode::WsH264),
             audio_only: false,
         })
@@ -1790,6 +1794,7 @@ async fn multi_display_switching_and_input_coords() {
             os: Some(OsKind::Linux),
             supports_h264: true,
             supports_tile: true,
+            supports_tile_moves: true,
             preferred_transport: Some(TransportMode::WsTile),
             audio_only: false,
         })

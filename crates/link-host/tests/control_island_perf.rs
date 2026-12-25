@@ -96,6 +96,7 @@ async fn control_island_survives_video_stall_with_sub_5ms_host_exec() {
         os: Some(OsKind::Linux),
         supports_h264: true,
         supports_tile: true,
+        supports_tile_moves: true,
         preferred_transport: Some(TransportMode::WsH264),
         audio_only: false,
     };
@@ -337,6 +338,7 @@ async fn inject_input_async_never_blocks_tokio_on_injector_stall_and_all_7_binar
         os: Some(OsKind::Linux),
         supports_h264: true,
         supports_tile: true,
+        supports_tile_moves: true,
         preferred_transport: Some(TransportMode::WsTile),
         audio_only: false,
     };

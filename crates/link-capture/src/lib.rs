@@ -10,8 +10,12 @@ pub mod keep_awake;
 #[cfg(any(target_os = "macos", test))]
 mod mac_input;
 mod motion;
+pub mod parallel;
 #[cfg(any(target_os = "windows", test))]
 mod rotation;
+mod scale;
+pub mod scroll;
+mod tiles;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
