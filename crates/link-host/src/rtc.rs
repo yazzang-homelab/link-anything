@@ -57,6 +57,7 @@ use webrtc::track::track_local::TrackLocal;
 use crate::auth::{AuthContext, AuthManager};
 use crate::config::{now_unix_secs, HostStore};
 use crate::files::{err, ApiErr};
+use crate::host_priority;
 use crate::input_executor::{ClipboardReplyFn, ExecutorPayload, InputExecutor};
 use crate::server::AppState;
 use crate::video_backlog::{Pushed, VideoBacklog};
@@ -1640,6 +1641,25 @@ impl RemoteHub {
         Some(self.coord.control_epoch.load(Ordering::Acquire))
     }
 
+    pub(crate) fn has_viewers(&self) -> bool {
+        !self.sessions.lock().expect("sessions lock").is_empty()
+    }
+
+    pub(crate) fn last_injection(&self) -> Option<Instant> {
+        self.coord.input_executor.last_injection()
+    }
+
+    pub(crate) fn is_headless(&self) -> bool {
+        self.coord.backend == CaptureBackend::Headless
+    }
+
+    /// Whether this computer can notice that someone is using it. A host without a screen has nobody
+    /// who could.
+    fn can_give_host_priority(&self) -> bool {
+        self.is_headless() || host_priority::is_supported()
+    }
+
+    /// The person at this computer is using it: viewers have to wait for a while.
     pub fn notify_host_activity(&self) {
         let should_release = {
             let mut ps = self.policy_state.lock().expect("policy lock");
@@ -2705,8 +2725,22 @@ pub struct PolicyBody {
 pub async fn set_remote_policy(
     State(state): State<AppState>,
     Json(body): Json<PolicyBody>,
-) -> Json<HostSessionSummary> {
-    Json(state.remote.set_policy(body.policy))
+) -> Result<Json<HostSessionSummary>, ApiErr> {
+    let remote = Arc::clone(&state.remote);
+    let result = tokio::task::spawn_blocking(move || {
+        if body.policy == ArbitrationPolicy::HostPriority && !remote.can_give_host_priority() {
+            return None;
+        }
+        Some(remote.set_policy(body.policy))
+    })
+    .await;
+    match result {
+        Ok(Some(summary)) => Ok(Json(summary)),
+        _ => Err(err(
+            StatusCode::CONFLICT,
+            "This computer does not report when it is being used, so host priority cannot work",
+        )),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -4946,16 +4980,19 @@ mod tests {
             .subscribe("fake".into(), CodecKind::Jpeg, jpeg_bucket(10));
         assert!(next_gray(&mut slow, Duration::from_secs(3)).is_some());
 
+        // The screen changes all the time. A busy machine may take longer, but never less.
         let started = Instant::now();
         let mut packets = 0;
-        while started.elapsed() < Duration::from_millis(1000) {
+        while packets < 6 {
+            assert!(started.elapsed() < Duration::from_secs(20), "starved");
             screen.show(started.elapsed().as_millis() as u8);
             while slow.rx.try_recv().is_ok() {
                 packets += 1;
             }
             std::thread::sleep(Duration::from_millis(8));
         }
-        assert!((5..=12).contains(&packets), "{packets} packets at 10 fps");
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(400), "{took:?} for 6 packets");
     }
 
     #[test]

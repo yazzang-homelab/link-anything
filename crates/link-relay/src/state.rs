@@ -306,3 +306,41 @@ impl RelayState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_room_cannot_be_taken_over_and_stays_while_its_host_pings() {
+        const CODE: &str = "1234567890";
+        let state = RelayState::new(RelayConfig {
+            room_ttl: Duration::from_secs(1),
+            ..RelayConfig::default()
+        });
+        let register = |host: &str| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let res = state.register_host(CODE, host.into(), "n".into(), "k".into(), tx);
+            (res.is_ok(), rx)
+        };
+        let let_time_pass = || {
+            let mut rooms = state.rooms.lock().unwrap();
+            rooms.get_mut(CODE).unwrap().last_activity -= Duration::from_secs(2);
+        };
+        let (ok, first_rx) = register("host-1");
+        assert!(ok);
+        assert!(!register("host-2").0);
+
+        let_time_pass();
+        state.touch(CODE);
+        state.cleanup_expired();
+        assert_eq!(state.room_count(), 1);
+
+        drop(first_rx);
+        let (ok, _second_rx) = register("host-2");
+        assert!(ok, "a dead host frees its code");
+        let_time_pass();
+        state.cleanup_expired();
+        assert_eq!(state.room_count(), 0);
+    }
+}

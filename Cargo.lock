@@ -2576,6 +2576,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "wayland-client",
+ "wayland-protocols",
  "windows",
  "windows-sys 0.59.0",
  "x11rb",

@@ -1,6 +1,7 @@
 //! Cross-platform screen capture, video encoding, audio loopback capture,
 //! input injection, and clipboard abstraction for `link-anything`.
 
+pub mod activity;
 pub mod displays;
 pub mod encoder;
 pub mod headless;

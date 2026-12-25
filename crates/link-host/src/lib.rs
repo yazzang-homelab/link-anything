@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod files;
 #[cfg(feature = "gui")]
 pub mod gui;
+pub mod host_priority;
 pub mod input_executor;
 pub mod local_admin;
 pub mod rtc;

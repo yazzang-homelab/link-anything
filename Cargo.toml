@@ -57,5 +57,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 webrtc = "0.12"
 winit = { version = "0.30.12", default-features = false }
-x11rb = { version = "0.13", features = ["randr", "shm", "xtest"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+x11rb = { version = "0.13", features = ["randr", "screensaver", "shm", "xtest"] }
 zbus = { version = "4", default-features = false, features = ["tokio"] }

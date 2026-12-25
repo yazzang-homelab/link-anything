@@ -336,17 +336,14 @@ impl LinkAnythingApp {
                 .read()
                 .map(|c| c.arbitration_policy)
                 .unwrap_or_default();
-            if segmented_control(
-                ui,
-                pal,
-                "host_arb_policy",
-                &mut policy,
-                &[
-                    (ArbitrationPolicy::Shared, "공유 (Shared)"),
-                    (ArbitrationPolicy::HostPriority, "호스트 우선"),
-                    (ArbitrationPolicy::SingleLock, "단일 잠금"),
-                ],
-            ) {
+            let mut choices = vec![
+                (ArbitrationPolicy::Shared, "공유 (Shared)"),
+                (ArbitrationPolicy::SingleLock, "단일 잠금"),
+            ];
+            if crate::host_priority::is_supported() {
+                choices.insert(1, (ArbitrationPolicy::HostPriority, "호스트 우선"));
+            }
+            if segmented_control(ui, pal, "host_arb_policy", &mut policy, &choices) {
                 if let Ok(mut cfg) = self.store.config.write() {
                     cfg.arbitration_policy = policy;
                 }

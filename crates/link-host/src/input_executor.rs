@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use link_capture::{ClipboardProvider, InputInjector};
+use link_capture::{CaptureError, ClipboardProvider, InputInjector};
 use link_protocol::{
     BinaryInputAck, DisplayInfo, InputEvent, KeyModifiers, MouseBtn, INPUT_ACK_DENIED,
     INPUT_ACK_FAILED, INPUT_ACK_INJECTED,
@@ -229,8 +229,31 @@ pub struct InputExecutor {
     coalesced_moves: Arc<AtomicU64>,
     dropped_reliable: Arc<AtomicU64>,
     injected_count: Arc<AtomicU64>,
+    last_injection: Arc<Mutex<Option<Instant>>>,
     shutdown_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+/// Notes when input was last passed to the system.
+struct TimedInjector {
+    inner: Box<dyn InputInjector>,
+    last_injection: Arc<Mutex<Option<Instant>>>,
+}
+
+impl InputInjector for TimedInjector {
+    fn inject(&mut self, event: &InputEvent) -> Result<(), CaptureError> {
+        let result = self.inner.inject(event);
+        *self.last_injection.lock().expect("injection time lock") = Some(Instant::now());
+        result
+    }
+
+    fn update_displays(&mut self, displays: &[DisplayInfo]) {
+        self.inner.update_displays(displays);
+    }
+
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
 }
 
 impl InputExecutor {
@@ -255,6 +278,11 @@ impl InputExecutor {
         let shared_bg = Arc::clone(&shared);
         let epoch_bg = Arc::clone(&control_epoch);
         let injected_bg = Arc::clone(&injected_count);
+        let last_injection = Arc::default();
+        let injector = Box::new(TimedInjector {
+            inner: injector,
+            last_injection: Arc::clone(&last_injection),
+        });
         let worker = std::thread::Builder::new()
             .name("link-input-island".into())
             .spawn(move || {
@@ -268,9 +296,14 @@ impl InputExecutor {
             coalesced_moves,
             dropped_reliable,
             injected_count,
+            last_injection,
             shutdown_flag,
             worker,
         }
+    }
+
+    pub fn last_injection(&self) -> Option<Instant> {
+        *self.last_injection.lock().expect("injection time lock")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -640,7 +673,6 @@ fn execute_reliable_payload(
 mod tests {
     use super::*;
     use link_capture::headless::MemoryClipboard;
-    use link_capture::CaptureError;
 
     /// Blocks on the first event until told to go on, so that a test can fill the queue behind it.
     struct GatedInjector {

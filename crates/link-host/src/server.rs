@@ -23,6 +23,7 @@ use crate::auth::{
 use crate::config::HostStore;
 use crate::discovery::discover_lan_hosts;
 use crate::files::{self, err, ApiErr};
+use crate::host_priority;
 use crate::rtc::{self, RemoteHub};
 use crate::video;
 
@@ -41,6 +42,7 @@ impl AppState {
     pub fn new(store: Arc<HostStore>) -> Self {
         let auth = Arc::new(AuthManager::new(Arc::clone(&store)));
         let remote = Arc::new(RemoteHub::new(Arc::clone(&store)));
+        host_priority::watch(&remote);
         Self {
             store,
             auth,
@@ -1826,7 +1828,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_link_to_a_shared_folder_can_be_opened() {
         use std::os::unix::fs::symlink;
@@ -1881,6 +1882,7 @@ mod tests {
         assert_eq!((thumb.width(), thumb.height()), (128, 256));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn deleting_or_renaming_a_link_leaves_its_target_alone() {
         let (_cfg, root, state) = test_state();

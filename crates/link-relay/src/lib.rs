@@ -443,29 +443,4 @@ mod tests {
         );
         assert_eq!(ip(&["nonsense"], "127.0.0.1:1000"), "127.0.0.1");
     }
-
-    #[test]
-    fn a_room_cannot_be_taken_over_and_stays_while_its_host_pings() {
-        let state = RelayState::new(RelayConfig {
-            room_ttl: std::time::Duration::from_millis(80),
-            ..RelayConfig::default()
-        });
-        let register = |host: &str| {
-            let (tx, rx) = mpsc::unbounded_channel();
-            let res = state.register_host("1234567890", host.into(), "n".into(), "k".into(), tx);
-            (res.is_ok(), rx)
-        };
-        let (ok, first_rx) = register("host-1");
-        assert!(ok);
-        assert!(!register("host-2").0);
-
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        state.touch("1234567890");
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        state.cleanup_expired();
-        assert_eq!(state.room_count(), 1);
-
-        drop(first_rx);
-        assert!(register("host-2").0, "a dead host frees its code");
-    }
 }
