@@ -1,6 +1,7 @@
 name: android
 
-# Pushes / PRs touching the Android app: unit tests + lint + debug APK (no secrets involved).
+# Pushes / PRs touching the Android app: unit tests + lint + debug APK, then the app is used on an
+# emulator (no secrets involved).
 # Manual runs (workflow_dispatch) additionally build the signed release AAB + APK with the upload key
 # and can upload the AAB to a Google Play track. Secrets are only ever read by the manual-only job.
 #
@@ -22,6 +23,8 @@ on:
     paths:
       - "mobile/android/**"
       - ".github/workflows/android.yml"
+      # What the app shows after connecting.
+      - "web/src/**"
   workflow_dispatch:
     inputs:
       play_track:
@@ -75,7 +78,7 @@ jobs:
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v4
       - name: Test, lint, assemble
-        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintRelease :app:assembleDebug
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintRelease :app:assembleDebug :app:assembleRelease
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -88,6 +91,63 @@ jobs:
         with:
           name: link-anything-debug-apk
           path: mobile/android/app/build/outputs/apk/debug/*.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: link-anything-unsigned-release-apk
+          path: mobile/android/app/build/outputs/apk/release/*.apk
+          retention-days: 3
+
+  emulator:
+    name: Use the app on an emulator
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the host
+        run: cargo build --release -p link-host --no-default-features
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: link-anything-*-apk
+          merge-multiple: true
+          path: ${{ runner.temp }}/apk
+      - name: Sign the release build with a key for this run only
+        working-directory: ${{ runner.temp }}/apk
+        run: |
+          keytool -genkeypair -keystore ../test.p12 -storepass password -alias test -keyalg RSA -dname CN=test
+          signer=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$signer" sign --ks ../test.p12 --ks-pass pass:password --out app-release.apk app-release-unsigned.apk
+      - name: Start the emulator
+        env:
+          IMAGE: system-images;android-35;google_apis;x86_64
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          yes | sdkmanager --install emulator platform-tools "$IMAGE" > /dev/null
+          echo no | avdmanager create avd --name phone --package "$IMAGE" --device pixel_7
+          mkdir -p emulator
+          "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -gpu swiftshader_indirect -no-snapshot \
+            -no-audio -no-boot-anim -camera-back emulated -memory 4096 -cores 3 > emulator/emulator.log 2>&1 &
+          timeout 600 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
+          adb shell 'getprop ro.build.fingerprint; dumpsys webviewupdate | grep "Current WebView package"'
+      - name: Use the app
+        run: |
+          sudo hostname studio-pc
+          sudo apt-get install -y --no-install-recommends python3-tk fonts-dejavu-core > /dev/null
+          Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp > /dev/null 2>&1 &
+          DISPLAY=:99 node mobile/android/tools/emulator/check.mjs "$RUNNER_TEMP/apk/app-debug.apk" \
+            "$RUNNER_TEMP/apk/app-release.apk" target/release/link-anything emulator
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator
+          path: emulator
+          if-no-files-found: ignore
 
   release:
     name: Signed release (AAB + APK)

@@ -1,51 +1,58 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Link Anything</string>
-    <string name="tagline">适用于您所有设备的远程桌面、文件与视频。无需云端，无需账号。</string>
+    <string name="tagline">在本机上使用您的电脑：屏幕、文件和视频。无需云端，无需账号。</string>
 
-    <string name="connect_title">连接到主机</string>
-    <string name="connect_hint">IP 或 URL — 例如 192.168.0.10</string>
+    <string name="setup_title">第一次使用？</string>
+    <string name="setup_step_1">1. 在电脑上安装 Link Anything 并点击“开始共享”。Windows、macOS 和 Linux 均可免费使用。</string>
+    <string name="setup_step_2">2. 用本机扫描电脑窗口中的二维码。</string>
+    <string name="setup_step_3">3. 在电脑上批准本机，之后即可直接连接。</string>
+    <string name="setup_share">将下载链接发送到电脑</string>
+    <string name="pc_version">电脑版</string>
+    <string name="connect_title">连接电脑</string>
+    <string name="connect_or">或输入地址</string>
+    <string name="connect_hint">例如 192.168.0.10</string>
     <string name="connect_button">连接</string>
     <string name="scan_qr">扫描二维码</string>
-    <string name="connect_help">连接后，使用主机上显示的 10 位配对码完成配对。</string>
+    <string name="connect_help">二维码和地址显示在电脑的 Link Anything 窗口中。</string>
 
-    <string name="section_lan">当前网络</string>
-    <string name="section_recent">最近的主机</string>
-    <string name="lan_scanning">正在搜索 Link Anything 主机…</string>
-    <string name="lan_empty">尚未找到主机。请在同一 Wi-Fi 中启动主机，或在上方输入其地址（局域网或 Tailscale IP）。</string>
-    <string name="recent_empty">您连接过的主机会显示在这里。</string>
+    <string name="section_lan">同一网络中的电脑</string>
+    <string name="section_recent">最近连接的电脑</string>
+    <string name="lan_scanning">正在查找电脑…</string>
+    <string name="lan_empty">尚未找到电脑。请确认电脑在同一 Wi-Fi 中，并已在 Link Anything 中开始共享。使用 Tailscale 时，请扫描二维码或输入地址。</string>
+    <string name="recent_empty">连接过的电脑会显示在这里。</string>
     <string name="host_online">在线</string>
-    <string name="host_offline">无法连接</string>
+    <string name="host_offline">无响应</string>
     <string name="tls_badge">TLS</string>
     <string name="privacy_policy">隐私政策</string>
     <string name="version_label">版本 %1$s</string>
 
-    <string name="invalid_address">请输入有效的主机地址，例如 192.168.0.10:8484</string>
-    <string name="pairing_code_entered">这看起来是配对码。请先输入主机地址，连接后再输入配对码。</string>
-    <string name="qr_prompt">请将摄像头对准 Link Anything 主机显示的二维码</string>
-    <string name="qr_invalid">此二维码不包含 Link Anything 主机地址。</string>
+    <string name="invalid_address">请输入电脑的地址，例如 192.168.0.10:8484</string>
+    <string name="pairing_code_entered">这是配对码。请先输入电脑的地址，然后再输入配对码。</string>
+    <string name="qr_prompt">请将相机对准电脑 Link Anything 窗口中的二维码</string>
+    <string name="qr_invalid">此二维码中没有电脑的地址。</string>
 
-    <string name="recent_remove">从最近的主机中移除</string>
+    <string name="recent_remove">从列表中移除</string>
     <string name="recent_forget_cert">忘记已信任的证书</string>
     <string name="recent_removed">已移除 %1$s</string>
     <string name="cert_forgotten">已取消信任 %1$s 的证书</string>
 
     <string name="viewer_connecting">正在连接 %1$s…</string>
-    <string name="viewer_error_title">无法连接到主机</string>
-    <string name="viewer_error_body">%1$s\n\n请确认主机上正在运行 Link Anything，并且本设备可以访问它（同一 Wi-Fi、Tailscale 或 VPN）。</string>
-    <string name="viewer_cert_rejected">未信任主机的证书。</string>
+    <string name="viewer_error_title">无法连接到电脑</string>
+    <string name="viewer_error_body">电脑是否已开机，Link Anything 是否正在共享？两台设备是否在同一 Wi-Fi 中，或已开启 Tailscale？\n\n电脑响应后会自动连接。\n\n%1$s</string>
+    <string name="viewer_cert_rejected">未信任电脑的证书。</string>
     <string name="retry">重试</string>
-    <string name="back_to_hosts">返回主机列表</string>
+    <string name="back_to_hosts">返回列表</string>
     <string name="leave_title">断开连接？</string>
-    <string name="leave_body">返回主机列表？远程会话将被关闭。</string>
+    <string name="leave_body">将返回电脑列表。</string>
     <string name="leave_confirm">断开连接</string>
     <string name="cancel">取消</string>
 
-    <string name="tls_title">不受信任的证书</string>
-    <string name="tls_body">%1$s 提供了 Android 不信任的证书，通常是启用 TLS 启动的主机的自签名证书。\n\n仅当这是您自己在可信网络中的主机时才继续。\n\nSHA-256 指纹：\n%2$s</string>
-    <string name="tls_trust">信任此主机</string>
+    <string name="tls_title">这是您的电脑吗？</string>
+    <string name="tls_body">%1$s 使用自行生成的证书加密连接，因此 Android 无法确认证书属于谁。对于开启了 TLS 的 Link Anything，这是正常现象。\n\n仅当这是您的电脑时才继续。应用会记住此证书，并在其发生变化时提醒您。\n\nSHA-256 指纹：\n%2$s</string>
+    <string name="tls_trust">是，连接</string>
     <string name="tls_changed_title">证书已变更</string>
-    <string name="tls_changed_body">%1$s 的证书与您之前信任的证书不一致。主机可能重新生成了证书，也可能有人正在拦截连接。\n\n新的 SHA-256 指纹：\n%2$s</string>
+    <string name="tls_changed_body">%1$s 的证书与您之前信任的不同。可能是电脑上重新安装了 Link Anything，也可能有人正在拦截连接。\n\n新的 SHA-256 指纹：\n%2$s</string>
     <string name="tls_trust_new">信任新证书</string>
 
     <string name="file_chooser_title">选择要上传的文件</string>

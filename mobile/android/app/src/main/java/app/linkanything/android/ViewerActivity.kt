@@ -49,9 +49,13 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import app.linkanything.android.data.HostTarget
+import app.linkanything.android.data.RecentHostsStore
+import app.linkanything.android.data.isReachable
 import app.linkanything.android.tls.TrustedCertStore
 import app.linkanything.android.web.DownloadHelper
 import org.json.JSONObject
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.math.max
 
 /**
@@ -64,12 +68,15 @@ import kotlin.math.max
  *  - hardware keyboard pass-through (Tab, Esc, arrows, shortcuts reach the page, not Android)
  *  - trust-on-first-use dialog for self-signed `--tls` hosts (SHA-256 pinned per host:port)
  *  - `<input type=file>` uploads and downloads into the public Downloads collection
- *  - element / video full screen, render-process crash recovery, connection error screen
+ *  - element / video full screen, render-process crash recovery
+ *  - connection error screen that goes on by itself as soon as the PC answers
+ *  - Back closes what is open on the page before it leaves
  */
 class ViewerActivity : ComponentActivity() {
 
     private lateinit var target: HostTarget
     private lateinit var certs: TrustedCertStore
+    private lateinit var recents: RecentHostsStore
     private lateinit var downloads: DownloadHelper
 
     private lateinit var root: FrameLayout
@@ -86,6 +93,10 @@ class ViewerActivity : ComponentActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var firstLoadDone = false
     private var mainFrameFailed = false
+
+    /** Looks whether a PC that did not answer is back. Exists while the screen is visible. */
+    private var probes: ExecutorService? = null
+    private var watch = 0
 
     /** Pending TLS decisions per host:port, so parallel sub-resource errors share one dialog. */
     private val pendingSsl = HashMap<String, MutableList<SslErrorHandler>>()
@@ -106,6 +117,7 @@ class ViewerActivity : ComponentActivity() {
         }
         target = parsed
         certs = TrustedCertStore(this)
+        recents = RecentHostsStore(this)
         downloads = DownloadHelper(this, certs)
 
         enableEdgeToEdge()
@@ -143,6 +155,18 @@ class ViewerActivity : ComponentActivity() {
         if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) {
             webView.loadUrl(target.url)
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        probes = Executors.newSingleThreadExecutor()
+        if (errorOverlay.isVisible) watchForHost(++watch)
+    }
+
+    override fun onStop() {
+        probes?.shutdownNow()
+        probes = null
+        super.onStop()
     }
 
     override fun onResume() {
@@ -273,6 +297,14 @@ class ViewerActivity : ComponentActivity() {
             val uri = request.url
             val url = uri.toString()
             if (target.isSameOrigin(url)) return false
+            val encrypted = if (request.isForMainFrame && request.isRedirect) target.encryptedAt(url) else null
+            if (encrypted != null) {
+                // Start over, so that the certificate, downloads and the list of PCs use this address too.
+                recents.replace(target, encrypted)
+                startActivity(Companion.intent(this@ViewerActivity, encrypted.url, intent.getStringExtra(EXTRA_NAME)))
+                finish()
+                return true
+            }
             when (uri.scheme?.lowercase()) {
                 "http", "https", "mailto" -> openExternal(uri)
                 "linkanything" -> HostTarget.parse(url)?.let {
@@ -344,6 +376,12 @@ class ViewerActivity : ComponentActivity() {
 
         override fun onProgressChanged(view: WebView, newProgress: Int) {
             progress.progress = newProgress
+        }
+
+        override fun onReceivedTitle(view: WebView, title: String?) {
+            // The page has the name of the PC in its title once this device is paired.
+            if (title == null || !title.endsWith(TITLE_END)) return
+            title.removeSuffix(TITLE_END).trim().takeIf { it.isNotEmpty() }?.let { recents.rename(target, it) }
         }
 
         override fun onShowFileChooser(
@@ -461,6 +499,20 @@ class ViewerActivity : ComponentActivity() {
         errorText.text = getString(R.string.viewer_error_body, message)
         errorOverlay.visibility = View.VISIBLE
         findViewById<Button>(R.id.retry_button).requestFocus()
+        watchForHost(++watch)
+    }
+
+    /** Connects by itself when a PC that did not answer does, for example because it was switched on. */
+    private fun watchForHost(id: Int, wasDown: Boolean = false) {
+        val executor = probes ?: return
+        executor.execute {
+            val answers = target.isReachable()
+            root.postDelayed({
+                if (id != watch || probes !== executor || !errorOverlay.isVisible) return@postDelayed
+                // If it answered all the time, something else is wrong, and trying again does not help.
+                if (answers && wasDown) retry() else watchForHost(id, wasDown = !answers)
+            }, WATCH_INTERVAL_MS)
+        }
     }
 
     private fun retry() {
@@ -477,13 +529,35 @@ class ViewerActivity : ComponentActivity() {
                 chromeClient.onHideCustomView()
             }
             errorOverlay.isVisible || !firstLoadDone -> finish()
-            else -> AlertDialog.Builder(this)
-                .setTitle(R.string.leave_title)
-                .setMessage(R.string.leave_body)
-                .setPositiveButton(R.string.leave_confirm) { _, _ -> finish() }
-                .setNegativeButton(R.string.cancel, null)
-                .show()
+            else -> closeOnPageOrLeave()
         }
+    }
+
+    /** The page closes what is open on it. If nothing is, it says whether a PC is connected. */
+    private fun closeOnPageOrLeave() {
+        var waiting = true
+        fun onAnswer(answer: String?) {
+            if (!waiting || isFinishing) return
+            waiting = false
+            when (answer) {
+                "\"closed\"" -> Unit
+                "\"leave\"" -> finish()
+                else -> confirmLeaving()
+            }
+        }
+        // Hosts before 0.7 do not know this function.
+        webView.evaluateJavascript("window.linkAnythingBack ? window.linkAnythingBack() : 'ask'") { onAnswer(it) }
+        // A page that hangs must not keep anyone here.
+        root.postDelayed({ onAnswer(null) }, PAGE_ANSWER_MS)
+    }
+
+    private fun confirmLeaving() {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.leave_title)
+            .setMessage(R.string.leave_body)
+            .setPositiveButton(R.string.leave_confirm) { _, _ -> finish() }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     private fun openExternal(uri: Uri) {
@@ -507,6 +581,11 @@ class ViewerActivity : ComponentActivity() {
         private const val TAG = "LinkAnythingViewer"
         private const val EXTRA_URL = "url"
         private const val EXTRA_NAME = "name"
+        private const val WATCH_INTERVAL_MS = 2_000L
+        private const val PAGE_ANSWER_MS = 700L
+
+        /** What follows the name of the PC in the title of the page (`web/src/main.ts`). */
+        private const val TITLE_END = " – Link Anything"
 
         /** Not covered by KeyEvent.isSystem but must stay with the OS. */
         private val EXTRA_SYSTEM_KEYS = setOf(

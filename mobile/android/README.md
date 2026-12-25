@@ -14,13 +14,17 @@ host's version. On top of the web UI the app adds native discovery, TLS trust an
 
 ## Features
 
-- **Host discovery**
+- **Finding the PC**
+  - The first steps, with a button that sends the download link of the PC version, until this device
+    has connected once.
   - LAN discovery through `NsdManager` for `_link-anything._tcp`. It reads the TXT records
     (`host_id`, `name`, `os`, `tls`, `version`) published by `crates/link-host/src/discovery.rs`.
   - Manual entry of an IP, host name, Tailscale IP or URL. If you leave out the scheme and port, the
-    app uses `http` and port `8484`.
+    app uses `http` and port `8484`. A PC that encrypts (`--tls`) sends the app on to `https`, and the
+    list then remembers that address.
   - QR scanning (ZXing, on-device) of the URL shown by `link-anything host` or the desktop GUI.
-  - A list of recent hosts. Long-press an entry to remove it or to forget its trusted certificate.
+  - A list of recent PCs with their names, and whether they are on. Long-press an entry to remove it or
+    to forget its trusted certificate.
   - A `linkanything://connect?url=<encoded url>` deep link.
 - **Viewer**
   - Immersive full screen. Swipe from the edge to show the system bars for a moment.
@@ -37,14 +41,16 @@ host's version. On top of the web UI the app adds native discovery, TLS trust an
   - **Downloads** are saved to the public *Downloads* folder:
     - `DownloadManager` for http hosts and hosts with CA-trusted certificates;
     - an in-app transfer that accepts only the pinned certificate for self-signed hosts.
-  - Element and video full screen, recovery when the WebView renderer crashes, and an error screen
-    with retry.
+  - Element and video full screen, and recovery when the WebView renderer crashes.
+  - If the PC does not answer, the error screen connects by itself as soon as it does.
+  - **Back** closes what is open on the page first (a dialog, the keyboard, a menu, a folder), and asks
+    before it disconnects. The page decides this in `window.linkAnythingBack` (`web/src/back.ts`).
   - The phone's name is filled in as the default device name in the pairing form.
 - Adaptive launcher icon with a themed monochrome layer, and an AndroidX SplashScreen.
   Both are derived from `web/public/icon.svg`.
 
-Pairing works the same as in a browser. After the host UI loads, enter the 10-digit code shown on the
-host, or approve the device on the host.
+Pairing works the same as in a browser: scan the QR code or enter the 10-digit code shown on the PC,
+then choose **Approve** on the PC. That is needed once per device.
 
 ## Build
 
@@ -81,8 +87,10 @@ Without `LINK_ANYTHING_UPLOAD_KEYSTORE`, release builds are produced unsigned.
 
 [`.github/workflows/android.yml`](../../.github/workflows/android.yml):
 
-- **push / pull request** (paths `mobile/android/**`): runs unit tests, release lint and builds the
-  debug APK. This job uses **no secrets**.
+- **push / pull request** (paths `mobile/android/**`, pull requests also `web/src/**`): runs unit tests, release lint and builds the
+  debug APK. Then [`tools/emulator/check.mjs`](tools/emulator/check.mjs) uses the app on an emulator
+  like a person would, with a real host that shares a small stand-in desktop. Its pictures are in the
+  `emulator` artifact of the run. These jobs use **no secrets**.
 - **workflow_dispatch only**: builds the signed AAB and APK (`versionCode = run_number × 1000`) and
   verifies them with `apksigner` and `jarsigner`. It can also upload to a Play track
   (`internal|alpha|beta|production`, `draft|completed`) with
