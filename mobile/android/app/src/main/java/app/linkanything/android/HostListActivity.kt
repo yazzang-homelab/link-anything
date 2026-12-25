@@ -3,6 +3,7 @@ package app.linkanything.android
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
@@ -28,11 +29,14 @@ import androidx.core.view.updatePadding
 import app.linkanything.android.data.HostTarget
 import app.linkanything.android.data.RecentHost
 import app.linkanything.android.data.RecentHostsStore
+import app.linkanything.android.data.isReachable
 import app.linkanything.android.discovery.DiscoveredHost
 import app.linkanything.android.discovery.HostDiscovery
 import app.linkanything.android.tls.TrustedCertStore
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -55,6 +59,9 @@ class HostListActivity : ComponentActivity() {
     private lateinit var lanProgress: ProgressBar
     private lateinit var recentList: LinearLayout
     private lateinit var recentEmpty: TextView
+
+    /** Looks up which recent hosts answer. Exists while the screen is visible. */
+    private var probes: ExecutorService? = null
 
     private var baseContentPadding = 0
 
@@ -128,6 +135,7 @@ class HostListActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        probes = Executors.newFixedThreadPool(4)
         renderRecents()
         renderLanHosts(emptyList())
         discovery.start()
@@ -135,6 +143,8 @@ class HostListActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        probes?.shutdownNow()
+        probes = null
         discovery.stop()
         super.onStop()
     }
@@ -243,12 +253,31 @@ class HostListActivity : ComponentActivity() {
             detail = target?.origin ?: recent.url,
             tls = target?.secure == true,
         )
+        target?.let { showWhetherReachable(row, recent.name, it) }
         row.setOnClickListener { target?.let { openHost(it, recent.name) } }
         row.setOnLongClickListener {
             if (target != null) showRecentOptions(recent, target)
             true
         }
         return row
+    }
+
+    private fun showWhetherReachable(row: View, name: String, target: HostTarget) {
+        probes?.execute {
+            val reachable = target.isReachable()
+            row.post {
+                if (!row.isAttachedToWindow) return@post
+                val state = getString(if (reachable) R.string.host_online else R.string.host_offline)
+                val detail = "${target.origin} · $state"
+                row.findViewById<TextView>(R.id.host_detail).text = detail
+                row.findViewById<View>(R.id.host_status).apply {
+                    backgroundTintList =
+                        ColorStateList.valueOf(getColor(if (reachable) R.color.la_ok else R.color.la_muted))
+                    visibility = View.VISIBLE
+                }
+                row.contentDescription = "$name, $detail"
+            }
+        }
     }
 
     private fun showRecentOptions(recent: RecentHost, target: HostTarget) {

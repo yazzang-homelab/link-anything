@@ -14,6 +14,8 @@
     <string name="lan_scanning">Searching for Link Anything hosts…</string>
     <string name="lan_empty">No hosts found yet. Start the host on the same Wi-Fi, or enter its address (LAN or Tailscale IP) above.</string>
     <string name="recent_empty">Hosts you connect to will appear here.</string>
+    <string name="host_online">Online</string>
+    <string name="host_offline">Not reachable</string>
     <string name="tls_badge">TLS</string>
     <string name="privacy_policy">Privacy policy</string>
     <string name="version_label">Version %1$s</string>

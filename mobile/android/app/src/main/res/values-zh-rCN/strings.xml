@@ -14,6 +14,8 @@
     <string name="lan_scanning">正在搜索 Link Anything 主机…</string>
     <string name="lan_empty">尚未找到主机。请在同一 Wi-Fi 中启动主机，或在上方输入其地址（局域网或 Tailscale IP）。</string>
     <string name="recent_empty">您连接过的主机会显示在这里。</string>
+    <string name="host_online">在线</string>
+    <string name="host_offline">无法连接</string>
     <string name="tls_badge">TLS</string>
     <string name="privacy_policy">隐私政策</string>
     <string name="version_label">版本 %1$s</string>

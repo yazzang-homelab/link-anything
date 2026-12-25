@@ -36,6 +36,14 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
+            <View
+                android:id="@+id/host_status"
+                android:layout_width="8dp"
+                android:layout_height="8dp"
+                android:layout_marginEnd="8dp"
+                android:background="@drawable/bg_dot"
+                android:visibility="gone" />
+
             <TextView
                 android:id="@+id/host_name"
                 style="@style/LA.Text.Body"

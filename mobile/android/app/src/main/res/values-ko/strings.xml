@@ -14,6 +14,8 @@
     <string name="lan_scanning">Link Anything 호스트를 찾는 중…</string>
     <string name="lan_empty">아직 호스트를 찾지 못했습니다. 같은 Wi-Fi에서 호스트를 실행하거나 위에 주소(LAN 또는 Tailscale IP)를 입력하세요.</string>
     <string name="recent_empty">연결한 호스트가 여기에 표시됩니다.</string>
+    <string name="host_online">켜져 있음</string>
+    <string name="host_offline">응답 없음</string>
     <string name="tls_badge">TLS</string>
     <string name="privacy_policy">개인정보처리방침</string>
     <string name="version_label">버전 %1$s</string>
