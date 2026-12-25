@@ -154,13 +154,11 @@ class DownloadHelper(
     }
 
     private fun fileNameFor(url: String, contentDisposition: String?, mimeType: String?): String {
-        // Prefer the host's Content-Disposition; fall back to the `path` query parameter's basename.
-        val fromHeader = contentDisposition?.let { URLUtil.guessFileName(url, it, mimeType) }
-        if (!fromHeader.isNullOrBlank() && fromHeader != "downloadfile.bin") return sanitize(fromHeader)
-        val pathParam = runCatching { url.toUri().getQueryParameter("path") }.getOrNull()
-        val base = pathParam?.substringAfterLast('/')?.substringAfterLast('\\')
-        if (!base.isNullOrBlank()) return sanitize(base)
-        return sanitize(URLUtil.guessFileName(url, contentDisposition, mimeType))
+        val path = runCatching { url.toUri().getQueryParameter("path") }.getOrNull()
+        val name = contentDisposition?.let(::fileNameIn)
+            ?: path?.substringAfterLast('/')?.substringAfterLast('\\')?.ifBlank { null }
+            ?: URLUtil.guessFileName(url, contentDisposition, mimeType)
+        return sanitize(name)
     }
 
     private fun sanitize(name: String): String =

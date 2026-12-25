@@ -144,6 +144,13 @@ jobs:
             sleep 3
           done
           booted || { cat emulator/emulator.log; exit 1; }
+          # For a while after the first start, the phone is busy with itself, and everything else hangs.
+          for _ in $(seq 40); do
+            load=$(adb shell cat /proc/loadavg | cut -d. -f1)
+            if [ "$load" -lt 3 ]; then break; fi
+            sleep 5
+          done
+          echo "load: $load"
           adb shell 'getprop ro.build.fingerprint; dumpsys webviewupdate | grep "Current WebView package"'
       - name: Use the app
         run: |

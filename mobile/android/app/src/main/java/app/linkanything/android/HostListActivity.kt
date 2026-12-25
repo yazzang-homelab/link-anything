@@ -82,6 +82,12 @@ class HostListActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
+        if (!isTaskRoot && intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            // Opened by a link before, the app looks like another one to the launcher. Its icon would
+            // then put a second list on top of the PC that is being viewed.
+            finish()
+            return
+        }
         // The app is always dark, so the clock and the battery have to be light, whatever the phone uses.
         val dark = SystemBarStyle.dark(Color.TRANSPARENT)
         enableEdgeToEdge(dark, dark)
