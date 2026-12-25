@@ -106,6 +106,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install NASM
+        run: .github/install-nasm.sh
       - name: Build the host
         run: cargo build --release -p link-host --no-default-features
       - uses: actions/download-artifact@v4
@@ -122,6 +124,8 @@ jobs:
       - name: Start the emulator
         env:
           IMAGE: system-images;android-35;google_apis;x86_64
+          # Otherwise avdmanager and the emulator look in different folders.
+          ANDROID_AVD_HOME: ${{ runner.temp }}/avd
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
@@ -129,11 +133,17 @@ jobs:
           PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           yes | sdkmanager --install emulator platform-tools "$IMAGE" > /dev/null
+          mkdir -p "$ANDROID_AVD_HOME" emulator
           echo no | avdmanager create avd --name phone --package "$IMAGE" --device pixel_7
-          mkdir -p emulator
           "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -gpu swiftshader_indirect -no-snapshot \
             -no-audio -no-boot-anim -camera-back emulated -memory 4096 -cores 3 > emulator/emulator.log 2>&1 &
-          timeout 600 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
+          emulator=$!
+          booted() { [ "$(timeout 10 adb shell getprop sys.boot_completed 2> /dev/null)" = 1 ]; }
+          for _ in $(seq 200); do
+            if booted || ! kill -0 "$emulator" 2> /dev/null; then break; fi
+            sleep 3
+          done
+          booted || { cat emulator/emulator.log; exit 1; }
           adb shell 'getprop ro.build.fingerprint; dumpsys webviewupdate | grep "Current WebView package"'
       - name: Use the app
         run: |

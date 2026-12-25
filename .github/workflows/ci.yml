@@ -43,6 +43,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install NASM
+        if: runner.arch == 'X64'
+        shell: bash
+        run: .github/install-nasm.sh
       - name: Check formatting (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check

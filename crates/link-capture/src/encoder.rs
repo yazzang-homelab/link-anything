@@ -13,7 +13,8 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageEncoder};
 use link_protocol::QualityPreset;
 use openh264::encoder::{
-    Encoder, EncoderConfig, FrameType, RateControlMode, SpsPpsStrategy, UsageType,
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, RateControlMode,
+    SpsPpsStrategy, UsageType,
 };
 use openh264::formats::YUVSource;
 use openh264::OpenH264API;
@@ -199,14 +200,18 @@ impl OpenH264Encoder {
             .map(|n| n.get())
             .unwrap_or(2)
             .clamp(2, 4) as u16;
+        // The mode for screens takes three times as long, and leaves out faint changes such as a
+        // light highlight. So does the search for a background, which is meant for cameras.
         let config = EncoderConfig::new()
-            .set_bitrate_bps(bitrate_bps)
-            .max_frame_rate(max_fps)
-            .usage_type(UsageType::ScreenContentRealTime)
+            .bitrate(BitRate::from_bps(bitrate_bps))
+            .max_frame_rate(FrameRate::from_hz(max_fps))
+            .usage_type(UsageType::CameraVideoRealTime)
+            .background_detection(false)
+            .complexity(Complexity::Low)
             .rate_control_mode(RateControlMode::Bitrate)
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
-            .enable_skip_frame(false)
-            .set_multiple_thread_idc(threads)
+            .skip_frames(false)
+            .num_threads(threads)
             .debug(false);
 
         let api = OpenH264API::from_source();
@@ -2935,6 +2940,43 @@ mod tests {
             .expect("decode pkt2")
             .expect("frame 2 decoded");
         assert_eq!(yuv2.dimensions(), (1280, 720));
+    }
+
+    #[test]
+    fn openh264_shows_a_faint_highlight() {
+        let (width, height) = (640u32, 480u32);
+        let mut frame = RawFrame {
+            width,
+            height,
+            stride: width * 4,
+            format: PixelFormat::Bgra,
+            data: vec![255u8; (width * height * 4) as usize],
+            timestamp_ms: 0,
+        };
+        let mut enc = OpenH264Encoder::new(6000, 60, 1920).expect("create encoder");
+        let mut dec = openh264::decoder::Decoder::new().expect("create decoder");
+        for _ in 0..3 {
+            let packet = enc.encode_packet(&frame).expect("encode the page");
+            dec.decode(&packet.data).expect("decode the page");
+        }
+
+        for y in 100..140 {
+            for x in 100..400 {
+                let p = ((y * width + x) * 4) as usize;
+                frame.data[p..p + 3].fill(252);
+            }
+        }
+        let mut shown = 0.0;
+        for _ in 0..3 {
+            let packet = enc.encode_packet(&frame).expect("encode the highlight");
+            let yuv = dec.decode(&packet.data).expect("decode").expect("picture");
+            let (stride, luma) = (yuv.strides().0, yuv.y());
+            let row = |y: usize| &luma[y * stride + 100..y * stride + 400];
+            let sum: u32 = (100..140).flat_map(row).map(|&v| u32::from(v)).sum();
+            shown = f64::from(sum) / (40.0 * 300.0);
+        }
+        // White is 235, and 252 of 255 is between 232 and 233.
+        assert!((231.5..233.5).contains(&shown), "luma {shown}");
     }
 
     #[test]

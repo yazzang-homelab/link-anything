@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - ".github/smoke-test.sh"
+      - ".github/*.sh"
       - ".github/workflows/release.yml"
       - "Cargo.toml"
       - "deploy/linux/**"
@@ -69,6 +69,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      - name: Install NASM
+        if: startsWith(matrix.target, 'x86_64')
+        run: .github/install-nasm.sh
       - name: Build
         run: |
           cargo build --release --locked --target ${{ matrix.target }} -p link-host
@@ -83,6 +86,11 @@ jobs:
           elif [ "$RUNNER_OS" = Windows ]; then
             ! grep -aiq 'vcruntime140' "dist/$EXE"
           fi
+      - name: Check that the software video encoder has its assembly
+        run: |
+          symbols="target/${{ matrix.target }}/release/$EXE"
+          [ "$RUNNER_OS" != Windows ] || symbols="target/${{ matrix.target }}/release/link_anything.pdb"
+          grep -aqE 'WelsSampleSad16x16_(sse2|AArch64_neon)' "$symbols"
       - name: Start it
         run: .github/smoke-test.sh "dist/$EXE"
       - name: Package
