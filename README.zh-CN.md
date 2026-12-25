@@ -108,15 +108,15 @@
 
 ### 更多内置模块
 
-- **影院级视频流媒体**：自动扫描共享目录中的 `.mp4`、`.mov`、`.mkv`、`.webm`、`.avi`、`.m4v`，支持 HTTP `Range`（`206`）拖动播放、`ffmpeg` 实时 fMP4 转封装、**SRT / ASS → WebVTT** 字幕自动转换、画中画与断点续播。
-- **多人协作控制**：单台主机支持多控制端同时接入，支持 **多人共享 / 单人独占锁 / 主机优先** 输入仲裁策略。
+- **影院级视频流媒体**：自动扫描共享目录中的 `.mp4`、`.mov`、`.mkv`、`.webm`、`.avi`、`.m4v`，支持 HTTP `Range`（`206`）拖动播放、`ffmpeg` 实时 fMP4 转封装、**SRT / ASS / SMI → WebVTT** 字幕自动转换（自动识别常见编码）、画中画与断点续播。
+- **多人协作控制**：单台主机支持多控制端同时接入，支持 **多人共享 / 单人独占锁 / 主机优先** 输入仲裁策略。“主机优先”会在有人使用主机本身时暂停远程输入，适用于 Windows、macOS、X11、GNOME 以及支持 `ext-idle-notify` 的 Wayland 桌面（如 KDE、sway）。还可以将单个设备设为 **仅查看**。
 - **移动端优先 PWA**：触控板手势（单指移动、轻点左键、双指右键/滚动、长按拖拽、双指缩放）、直接触控、虚拟键盘、自定义快捷键栏及输入法切换。
 
 ---
 
 ## 05 · 平台支持与快速开始
 
-| 主机 \ 控制端 | Linux | macOS | Windows | iOS / iPadOS (PWA) | Android (PWA) |
+| 主机 \ 控制端 | Linux | macOS | Windows | iOS / iPadOS（应用或浏览器） | Android（应用或浏览器） |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Linux** (Wayland Portal/PipeWire, X11, Headless) | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **macOS** (CoreGraphics + CGEvent + VideoToolbox) | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -124,7 +124,13 @@
 
 ### 方式一 · 下载预编译版本（推荐）
 
-前往 [**GitHub Releases**](https://github.com/yazzang-homelab/link-anything/releases/latest) 直接下载 **Linux（`.tar.gz` / `.deb`）**、**Windows（`.zip`）** 或 **macOS（Apple Silicon / Intel）** 安装包。
+前往 [**GitHub Releases**](https://github.com/yazzang-homelab/link-anything/releases/latest) 下载最新版本：
+
+- **Linux** x86-64 与 ARM64：Debian 12+、Ubuntu 22.04+ 及其衍生版使用 `.deb`，其他发行版使用 `.tar.gz`（glibc 2.35 或更高）
+- **Windows** 10 / 11：`.zip`，无需安装其他组件
+- **macOS** Apple Silicon 与 Intel：`.tar.gz`
+
+在需要访问的电脑上运行并启动主机，然后用手机扫描一次二维码即可连接。手机端可使用浏览器或 [**iPhone / iPad 应用**](https://apps.apple.com/app/id6845082697)。
 
 ### 方式二 · 从源码编译
 
@@ -151,7 +157,12 @@ link-anything gui --start-host
 # 无界面 CLI 主机守护进程（输出 10 位配对码、URL 与二维码）
 link-anything host --bind 0.0.0.0:8484 --tls
 
-# 自建广域网信令中继服务器（可选）
+# 在另一个终端中：查看配对码、允许等待中的设备、移除设备
+link-anything devices --code
+link-anything devices --approve last
+link-anything devices --revoke "我的手机"
+
+# 实验性信令中继：目前还没有查看端通过它连接。外网访问请使用 Tailscale
 link-anything relay --bind 0.0.0.0:9443 --stun stun:stun.l.google.com:19302
 ```
 
@@ -163,13 +174,19 @@ link-anything relay --bind 0.0.0.0:9443 --stun stun:stun.l.google.com:19302
 <summary><b>Linux（Wayland / PipeWire / uinput / systemd）</b></summary>
 
 ```bash
-# 为 Wayland 输入注入授予 /dev/uinput 权限
-sudo usermod -aG input "$USER"
-echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' | sudo tee /etc/udev/rules.d/99-link-anything-uinput.rules
-sudo udevadm control --reload-rules && sudo udevadm trigger
+# .deb：安装应用、图标、用户服务，并授予 Wayland 输入权限
+sudo apt install ./link-anything-*.deb
 
-# 注册桌面应用图标
+# 非 .deb 安装：允许在 Wayland 下输入键盘和鼠标
+echo 'KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"' \
+  | sudo tee /etc/udev/rules.d/60-link-anything.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=uinput
+
+# 从源码编译时：注册应用图标
 ./deploy/linux/install-desktop.sh
+
+# 在后台运行主机，不显示窗口（需使用 .deb 安装）
+systemctl --user enable --now link-anything
 ```
 
 - **Wayland 屏幕采集**：运行时需要 `xdg-desktop-portal` 与 `libpipewire-0.3.so.0`。
@@ -181,15 +198,15 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 <details>
 <summary><b>macOS 与 Windows 配置</b></summary>
 
-- **macOS**：在 *系统设置 → 隐私与安全性* 中授予 **录屏** 与 **辅助功能** 权限。
-- **Windows**：允许 `link-anything.exe` 通过 Windows Defender 专用网络防火墙；若 `PATH` 中存在 `ffmpeg`，将自动启用 `AMF`/`NVENC`/`QSV` 硬件编码。
+- **macOS**：在 *系统设置 → 隐私与安全性* 中授予 **录屏** 与 **辅助功能** 权限。下载文件未经 Apple 公证，如果 macOS 拒绝打开，请执行一次 `xattr -d com.apple.quarantine link-anything`。
+- **Windows**：允许 `link-anything.exe` 通过 Windows Defender 专用网络防火墙；下载文件未签名，如出现 SmartScreen 提示，请选择 *更多信息 → 仍要运行*；若 `PATH` 中存在 `ffmpeg`，将自动启用 `AMF`/`NVENC`/`QSV` 硬件编码。
 
 </details>
 
 <details>
-<summary><b>Cloudflare Worker 广域网中继</b></summary>
+<summary><b>从外网访问</b></summary>
 
-可使用 [`deploy/cloudflare-worker/`](deploy/cloudflare-worker/README.md) 免费部署自托管 WebSocket 信令中继。
+在两台设备上安装 [Tailscale](https://tailscale.com)，Link Anything 会自动找到您 tailnet 中的电脑。信令中继（`link-anything relay` 或 [`deploy/cloudflare-worker/`](deploy/cloudflare-worker/README.md)）仍处于实验阶段：主机可以注册，但目前还没有查看端通过它连接。
 
 </details>
 

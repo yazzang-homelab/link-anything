@@ -108,15 +108,15 @@
 
 ### 추가 내장 기능
 
-- **시네마 영상 스트리밍**: 공유 폴더의 `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v` 자동 탐색, HTTP `Range`(`206`) 탐색 재생, 실시간 `ffmpeg` fMP4 변환, **SRT / ASS → WebVTT** 자막 자동 변환, PiP 및 이어보기 지원.
-- **다중 제어자 협업**: 호스트 1대에 여러 제어자가 동시 접속하며 **공유 제어 / 단일 제어 잠금 / 호스트 우선** 정책을 실시간 전환.
+- **시네마 영상 스트리밍**: 공유 폴더의 `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v` 자동 탐색, HTTP `Range`(`206`) 탐색 재생, 실시간 `ffmpeg` fMP4 변환, **SRT / ASS / SMI → WebVTT** 자막 자동 변환(CP949 등 인코딩 자동 인식), PiP 및 이어보기 지원.
+- **다중 제어자 협업**: 호스트 1대에 여러 제어자가 동시 접속하며 **공유 제어 / 단일 제어 잠금 / 호스트 우선** 정책을 실시간 전환. 호스트 우선은 컴퓨터 앞에서 누군가 쓰는 동안 원격 입력을 멈추며 Windows, macOS, X11, GNOME, 그리고 KDE·sway처럼 `ext-idle-notify`를 지원하는 Wayland 데스크톱에서 동작합니다. 기기별로 **보기 전용**을 지정할 수도 있습니다.
 - **모바일 최적화 PWA**: 터치 트랙패드(한 손가락 이동 · 탭 클릭 · 두 손가락 우클릭/스크롤 · 길게 눌러 드래그 · 핀치 확대), 직접 터치, 가상 키보드, 사용자 정의 단축키 바, **한/영 전환** 버튼.
 
 ---
 
 ## 05 · 플랫폼 지원 및 빠른 시작
 
-| 호스트 \ 뷰어 | Linux | macOS | Windows | iOS / iPadOS (PWA) | Android (PWA) |
+| 호스트 \ 뷰어 | Linux | macOS | Windows | iOS / iPadOS (앱·브라우저) | Android (앱·브라우저) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Linux** (Wayland Portal/PipeWire, X11, Headless) | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **macOS** (CoreGraphics + CGEvent + VideoToolbox) | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -124,7 +124,13 @@
 
 ### 방법 1 · 미리 빌드된 바이너리 다운로드 (추천)
 
-[**GitHub Releases**](https://github.com/yazzang-homelab/link-anything/releases/latest)에서 **Linux (`.tar.gz` / `.deb`)**, **Windows (`.zip`)**, **macOS (Apple Silicon / Intel)** 버전을 바로 내려받아 실행하세요.
+[**GitHub Releases**](https://github.com/yazzang-homelab/link-anything/releases/latest)에서 최신 버전을 받으세요.
+
+- **Linux** x86-64·ARM64: Debian 12+, Ubuntu 22.04+ 계열은 `.deb`, 그 밖에는 `.tar.gz`(glibc 2.35 이상)
+- **Windows** 10 / 11: `.zip`, 따로 설치할 것 없음
+- **macOS** Apple Silicon·Intel: `.tar.gz`
+
+접속할 컴퓨터에서 실행해 호스트를 시작한 뒤 휴대폰으로 QR 코드를 한 번 찍으면 연결됩니다. 휴대폰에서는 브라우저나 [**iPhone / iPad 앱**](https://apps.apple.com/app/id6845082697)을 쓰면 됩니다.
 
 ### 방법 2 · 소스에서 직접 빌드
 
@@ -151,7 +157,12 @@ link-anything gui --start-host
 # CLI 헤드리스 호스트 데몬 (10자리 코드 · 접속 URL · QR 출력)
 link-anything host --bind 0.0.0.0:8484 --tls
 
-# 자체 호스팅 WAN 시그널링 릴레이 (선택)
+# 다른 터미널에서: 페어링 코드 보기, 기다리는 기기 허용, 기기 등록 해제
+link-anything devices --code
+link-anything devices --approve last
+link-anything devices --revoke "내 휴대폰"
+
+# 시험용 시그널링 릴레이: 아직 이 릴레이로 접속하는 뷰어가 없습니다. 외부에서는 Tailscale을 쓰세요
 link-anything relay --bind 0.0.0.0:9443 --stun stun:stun.l.google.com:19302
 ```
 
@@ -163,13 +174,19 @@ link-anything relay --bind 0.0.0.0:9443 --stun stun:stun.l.google.com:19302
 <summary><b>Linux (Wayland / PipeWire / uinput / systemd)</b></summary>
 
 ```bash
-# Wayland 입력 제어를 위한 /dev/uinput 권한 설정
-sudo usermod -aG input "$USER"
-echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' | sudo tee /etc/udev/rules.d/99-link-anything-uinput.rules
-sudo udevadm control --reload-rules && sudo udevadm trigger
+# .deb: 앱, 아이콘, 사용자 서비스, Wayland 입력 권한까지 한 번에 설치
+sudo apt install ./link-anything-*.deb
 
-# 데스크톱 앱 런처 등록
+# .deb가 아닐 때: Wayland에서 키보드·마우스 입력 허용
+echo 'KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"' \
+  | sudo tee /etc/udev/rules.d/60-link-anything.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=uinput
+
+# 소스에서 빌드했을 때: 앱 아이콘 등록
 ./deploy/linux/install-desktop.sh
+
+# 창 없이 백그라운드에서 호스트 실행 (.deb 설치 시)
+systemctl --user enable --now link-anything
 ```
 
 - **Wayland 화면 캡처**: 런타임에 `xdg-desktop-portal` 및 `libpipewire-0.3.so.0` 필요.
@@ -181,15 +198,15 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 <details>
 <summary><b>macOS 및 Windows 설정</b></summary>
 
-- **macOS**: *시스템 설정 → 개인정보 보호 및 보안*에서 **화면 기록** 및 **손쉬운 사용** 권한 허용.
-- **Windows**: Windows Defender 방화벽에서 `link-anything.exe` 개인 네트워크 허용. `PATH`에 `ffmpeg`가 있으면 `AMF`/`NVENC`/`QSV` 하드웨어 인코딩을 자동 활성화합니다.
+- **macOS**: *시스템 설정 → 개인정보 보호 및 보안*에서 **화면 기록** 및 **손쉬운 사용** 권한 허용. Apple 공증을 받지 않은 파일이라 macOS가 열기를 막으면 `xattr -d com.apple.quarantine link-anything`을 한 번 실행하세요.
+- **Windows**: Windows Defender 방화벽에서 `link-anything.exe` 개인 네트워크 허용. 서명되지 않은 파일이라 SmartScreen 창이 뜨면 *추가 정보 → 실행*을 누르세요. `PATH`에 `ffmpeg`가 있으면 `AMF`/`NVENC`/`QSV` 하드웨어 인코딩을 자동 활성화합니다.
 
 </details>
 
 <details>
-<summary><b>Cloudflare Worker WAN 릴레이</b></summary>
+<summary><b>집 밖에서 접속하기</b></summary>
 
-[`deploy/cloudflare-worker/`](deploy/cloudflare-worker/README.md) 템플릿으로 무료 자체 호스팅 시그널링 릴레이를 배포할 수 있습니다.
+두 기기에 [Tailscale](https://tailscale.com)을 설치하면 Link Anything이 테일넷의 컴퓨터를 알아서 찾습니다. 시그널링 릴레이(`link-anything relay` 또는 [`deploy/cloudflare-worker/`](deploy/cloudflare-worker/README.md))는 시험용입니다. 호스트 등록까지는 되지만 릴레이로 접속하는 뷰어는 아직 없습니다.
 
 </details>
 

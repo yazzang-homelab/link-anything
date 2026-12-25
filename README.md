@@ -108,15 +108,15 @@ Transfer files and entire folder trees bidirectionally between your **Local Host
 
 ### Additional Built-In Modules
 
-- **Cinema Video Streaming**: Auto-discovers `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v` across shared roots with HTTP `Range` (`206 Partial Content`), live `ffmpeg` fMP4 transmuxing, automatic **SRT / ASS → WebVTT** subtitle conversion, PiP, and playback resume.
-- **Multi-Controller Collaboration**: Connect multiple viewers to one host with **Shared Control**, **Single Lock**, or **Host Priority** input arbitration.
+- **Cinema Video Streaming**: Auto-discovers `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v` across shared roots with HTTP `Range` (`206 Partial Content`), live `ffmpeg` fMP4 transmuxing, automatic **SRT / ASS / SMI → WebVTT** subtitle conversion in any common encoding, PiP, and playback resume.
+- **Multi-Controller Collaboration**: Connect multiple viewers to one host with **Shared Control**, **Single Lock**, or **Host Priority**: viewers wait while someone uses the computer itself (Windows, macOS, X11, GNOME, and Wayland desktops with `ext-idle-notify` such as KDE and sway). Individual devices can be limited to **view only**.
 - **Mobile-First PWA**: Touch trackpad (1-finger move, tap click, 2-finger right-click/scroll, long-press drag, pinch zoom), direct touch, virtual keyboard, custom shortcut bar, and **Han/Yeong (IME)** toggle.
 
 ---
 
 ## 05 · Platform Matrix & Quickstart
 
-| Host \ Viewer | Linux | macOS | Windows | iOS / iPadOS (PWA) | Android (PWA) |
+| Host \ Viewer | Linux | macOS | Windows | iOS / iPadOS (app or browser) | Android (app or browser) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Linux** (Wayland Portal/PipeWire, X11, Headless) | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **macOS** (CoreGraphics + CGEvent + VideoToolbox) | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -124,7 +124,13 @@ Transfer files and entire folder trees bidirectionally between your **Local Host
 
 ### Option A · Download Prebuilt Binaries (Recommended)
 
-Grab the latest release for **Linux (`.tar.gz` / `.deb`)**, **Windows (`.zip`)**, or **macOS (Apple Silicon & Intel)** from [**GitHub Releases**](https://github.com/yazzang-homelab/link-anything/releases/latest).
+Get the latest version from [**GitHub Releases**](https://github.com/yazzang-homelab/link-anything/releases/latest):
+
+- **Linux** x86-64 and ARM64: `.deb` for Debian 12+, Ubuntu 22.04+ and relatives, `.tar.gz` for others (glibc 2.35 or newer)
+- **Windows** 10 / 11: `.zip`, nothing else to install
+- **macOS** Apple Silicon and Intel: `.tar.gz`
+
+Then open it on the computer you want to reach, press start, and scan the QR code with your phone: one scan connects. On the phone, use the browser or the [**iPhone / iPad app**](https://apps.apple.com/app/id6845082697).
 
 ### Option B · Build from Source
 
@@ -151,7 +157,12 @@ link-anything gui --start-host
 # Headless CLI host daemon (prints 10-digit code, URLs & ASCII QR)
 link-anything host --bind 0.0.0.0:8484 --tls
 
-# Self-hosted WAN signaling relay (optional)
+# From another terminal: show the pairing code, let a waiting device in, remove one
+link-anything devices --code
+link-anything devices --approve last
+link-anything devices --revoke "My phone"
+
+# Experimental: signaling relay. No viewer connects through it yet; from outside, use Tailscale
 link-anything relay --bind 0.0.0.0:9443 --stun stun:stun.l.google.com:19302
 ```
 
@@ -163,13 +174,19 @@ link-anything relay --bind 0.0.0.0:9443 --stun stun:stun.l.google.com:19302
 <summary><b>Linux (Wayland / PipeWire / uinput / systemd)</b></summary>
 
 ```bash
-# Grant /dev/uinput access for Wayland input injection
-sudo usermod -aG input "$USER"
-echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' | sudo tee /etc/udev/rules.d/99-link-anything-uinput.rules
-sudo udevadm control --reload-rules && sudo udevadm trigger
+# .deb: installs the app, its icon, a user service, and access to input under Wayland
+sudo apt install ./link-anything-*.deb
 
-# Install desktop launcher icon
+# Other packages: allow keyboard and mouse input under Wayland
+echo 'KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"' \
+  | sudo tee /etc/udev/rules.d/60-link-anything.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=uinput
+
+# Installed from source: add the app icon
 ./deploy/linux/install-desktop.sh
+
+# Run the host in the background, without its window (needs the .deb)
+systemctl --user enable --now link-anything
 ```
 
 - **Wayland ScreenCast**: Requires `xdg-desktop-portal` and `libpipewire-0.3.so.0` at runtime.
@@ -181,15 +198,15 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 <details>
 <summary><b>macOS &amp; Windows Setup</b></summary>
 
-- **macOS**: Grant **Screen Recording** and **Accessibility** permissions in *System Settings → Privacy & Security*.
-- **Windows**: Allow `link-anything.exe` through Windows Defender Firewall for Private networks. Hardware H.264 (`AMF`, `NVENC`, `QSV`) is auto-detected when `ffmpeg` is available on `PATH`.
+- **macOS**: Grant **Screen Recording** and **Accessibility** permissions in *System Settings → Privacy & Security*. The download is not notarized by Apple; if macOS refuses to open it, run `xattr -d com.apple.quarantine link-anything` once.
+- **Windows**: Allow `link-anything.exe` through Windows Defender Firewall for Private networks. The download is not signed; if SmartScreen appears, choose *More info → Run anyway*. Hardware H.264 (`AMF`, `NVENC`, `QSV`) is auto-detected when `ffmpeg` is available on `PATH`.
 
 </details>
 
 <details>
-<summary><b>Cloudflare Worker WAN Relay</b></summary>
+<summary><b>Access from outside your network</b></summary>
 
-Deploy a free self-hosted WebSocket signaling relay using [`deploy/cloudflare-worker/`](deploy/cloudflare-worker/README.md).
+Install [Tailscale](https://tailscale.com) on both devices; Link Anything finds the computers in your tailnet by itself. The signaling relay (`link-anything relay` or [`deploy/cloudflare-worker/`](deploy/cloudflare-worker/README.md)) is experimental: hosts can register with it, but no viewer connects through it yet.
 
 </details>
 

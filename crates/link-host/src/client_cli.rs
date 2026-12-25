@@ -281,20 +281,33 @@ pub struct DevicesOptions {
     pub config_dir: Option<PathBuf>,
 }
 
-/// Finds the one waiting request the user meant: `last`, or the start of its id or device name.
+/// Finds the one entry the user meant by its id or device name, or by the start of either.
+fn pick<'a, T>(entries: &'a [T], wanted: &str, names: fn(&T) -> [&str; 2]) -> Result<&'a T> {
+    let wanted_lower = wanted.to_lowercase();
+    let matching = |test: fn(&str, &str) -> bool| -> Vec<&'a T> {
+        let is_match = |e: &&T| {
+            names(e)
+                .iter()
+                .any(|n| test(&n.to_lowercase(), &wanted_lower))
+        };
+        entries.iter().filter(is_match).collect()
+    };
+    let mut found = matching(|name, wanted| name == wanted);
+    if found.is_empty() {
+        found = matching(|name, wanted| name.starts_with(wanted));
+    }
+    match found[..] {
+        [only] => Ok(only),
+        [] => bail!("No device matches {wanted:?}"),
+        _ => bail!("{wanted:?} matches several devices; use the id"),
+    }
+}
+
 fn pick_request<'a>(pending: &'a [PendingApproval], wanted: &str) -> Result<&'a PendingApproval> {
     if wanted == "last" {
         return pending.last().context("No device is waiting for approval");
     }
-    let wanted = wanted.to_lowercase();
-    let mut matches = pending.iter().filter(|p| {
-        p.request_id.starts_with(&wanted) || p.device_name.to_lowercase().starts_with(&wanted)
-    });
-    match (matches.next(), matches.next()) {
-        (Some(only), None) => Ok(only),
-        (None, _) => bail!("No waiting device matches {wanted:?}"),
-        _ => bail!("{wanted:?} matches several waiting devices; use the id"),
-    }
+    pick(pending, wanted, |p| [&p.request_id, &p.device_name])
 }
 
 pub async fn run_devices(opts: DevicesOptions) -> Result<()> {
@@ -323,13 +336,15 @@ pub async fn run_devices(opts: DevicesOptions) -> Result<()> {
         return Ok(());
     }
 
-    if let Some(id) = opts.revoke {
+    if let Some(wanted) = opts.revoke {
+        let trusted = store.trusted_devices.read().expect("trusted lock").clone();
+        let device = pick(&trusted, &wanted, |d| [&d.device_id, &d.name])?;
         if let Some(host) = &running {
-            host.revoke(&id).await?;
-        } else if !AuthManager::new(Arc::clone(&store)).revoke_device(&id) {
-            bail!("Device not found: {id}");
+            host.revoke(&device.device_id).await?;
+        } else {
+            AuthManager::new(Arc::clone(&store)).revoke_device(&device.device_id);
         }
-        println!("Revoked trusted device: {id}");
+        println!("Removed {} ({})", device.name, device.device_id);
         return Ok(());
     }
 
@@ -453,5 +468,26 @@ pub fn run_doctor() {
         for h in rep.hints {
             println!("  * {h}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_is_found_by_id_name_or_the_start_of_either() {
+        let devices = [
+            ["a1f0", "iPhone"],
+            ["b2e0", "iPhone 15"],
+            ["b3d0", "거실 태블릿"],
+        ];
+        let pick = |wanted| pick(&devices, wanted, |d| *d).ok().map(|d| d[0]);
+        assert_eq!(pick("b2e0"), Some("b2e0"));
+        assert_eq!(pick("iphone"), Some("a1f0"));
+        assert_eq!(pick("iphone 1"), Some("b2e0"));
+        assert_eq!(pick("거실"), Some("b3d0"));
+        assert_eq!(pick("b"), None, "matches two");
+        assert_eq!(pick("ipad"), None);
     }
 }

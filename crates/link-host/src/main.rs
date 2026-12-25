@@ -122,7 +122,7 @@ enum Commands {
         /// Turn a waiting device away
         #[arg(long, value_name = "ID")]
         deny: Option<String>,
-        /// Remove a trusted device and close its sessions
+        /// Remove a trusted device and close its sessions: its id or its name
         #[arg(long, value_name = "ID")]
         revoke: Option<String>,
         #[arg(long)]
