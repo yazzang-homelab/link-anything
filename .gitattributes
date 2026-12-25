@@ -1,5 +1,5 @@
 # The same files on every system. They are built into the program, and tests read them.
 * text=auto eol=lf
-*.bat text eol=crlf
+*.bat -text
 *.png binary
 *.jar binary
