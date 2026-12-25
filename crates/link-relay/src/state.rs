@@ -115,6 +115,17 @@ impl RelayState {
                 message: "relay state poisoned".into(),
             })?;
 
+        // Someone else's room must not be taken over by registering the same code.
+        if rooms
+            .get(&code)
+            .is_some_and(|room| room.host_id != host_id && !room.host_tx.is_closed())
+        {
+            return Err(SignalingMessage::RelayError {
+                code: "code_in_use".into(),
+                message: "Another host already uses that pairing code".into(),
+            });
+        }
+
         rooms.insert(
             code.clone(),
             RoomEntry {
@@ -202,6 +213,15 @@ impl RelayState {
             let _ = room.host_tx.send(json);
         }
         Ok(code)
+    }
+
+    /// Keeps the room of a connected but idle host from expiring.
+    pub fn touch(&self, code: &str) {
+        if let Ok(mut rooms) = self.rooms.lock() {
+            if let Some(room) = rooms.get_mut(code) {
+                room.last_activity = Instant::now();
+            }
+        }
     }
 
     pub fn remove_viewer(&self, code: &str, viewer_id: &str) {

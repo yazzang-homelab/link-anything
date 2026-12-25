@@ -85,6 +85,9 @@ pub struct HostInfo {
     pub displays: Vec<DisplayInfo>,
     pub capabilities: HostCapabilities,
     pub permissions: HostPermissions,
+    /// The device asking may watch and read, but not control the computer or change anything.
+    #[serde(default)]
+    pub view_only: bool,
 }
 
 /// Stream quality preset selectable from any viewer.
@@ -188,6 +191,12 @@ pub enum SignalingMessage {
         room_code: String,
         target_id: Option<String>,
         sdp: String,
+        /// Trusted device making the offer. Hosts refuse relayed offers that are not signed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
+        /// Ed25519 signature over [`crate::auth::relay_offer_challenge`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature_b64: Option<String>,
     },
     Answer {
         room_code: String,
@@ -284,10 +293,48 @@ pub struct StreamStats {
     pub encode_ms: Option<f32>,
 }
 
+/// Whether the host can show its screen right now, and if not, why.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureState {
+    #[default]
+    Live,
+    /// The computer is locked. Its screen can be captured only after someone unlocks it.
+    Locked,
+    /// Someone at the computer has to answer its screen-sharing question.
+    AwaitingPermission,
+    /// Screen sharing was refused at the computer.
+    Denied,
+    /// Capturing failed for another reason; the host keeps trying.
+    Unavailable,
+}
+
+/// Why the host closed a viewer's session. The viewer must not reconnect on its own after these.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEndReason {
+    /// The owner disconnected this viewer.
+    Kicked,
+    /// The device was removed from the trusted list and has to pair again.
+    Revoked,
+    /// Remote control was turned off on the host.
+    RemoteDisabled,
+}
+
 /// Control messages sent over WebRTC DataChannel (`control`) or WebSocket text frames.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMessage {
+    /// Host -> viewer, right before the host closes the connection on purpose.
+    SessionEnded {
+        reason: SessionEndReason,
+    },
+    /// Host -> viewer: sent after `Hello` and whenever it changes.
+    CaptureState {
+        state: CaptureState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
     Hello {
         #[serde(default)]
         viewer_id: Option<String>,
@@ -432,6 +479,9 @@ pub struct TrustedDevice {
     pub fingerprint: String,
     pub created_at: i64,
     pub last_seen: i64,
+    /// Set by the host: this device may watch, but not control, copy, change files or administer.
+    #[serde(default)]
+    pub view_only: bool,
 }
 
 /// Pending manual pairing approval request waiting on the host owner.
@@ -713,6 +763,8 @@ mod tests {
             room_code: "1234567890".into(),
             target_id: Some("viewer-1".into()),
             sdp: "v=0\r\n".into(),
+            device_id: None,
+            signature_b64: None,
         };
         let json = serde_json::to_string(&msg).expect("serialize");
         let back: SignalingMessage = serde_json::from_str(&json).expect("deserialize");

@@ -9,7 +9,7 @@ bindings = [
 
 [[migrations]]
 tag = "v1"
-new_classes = ["LinkRelayRoom"]
+new_sqlite_classes = ["LinkRelayRoom"]
 
 [vars]
 STUN_URLS = "stun:stun.l.google.com:19302"

@@ -60,19 +60,30 @@ async fn ws_relay_handler(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> impl IntoResponse {
     let client_ip = extract_client_ip(&headers, connect_info.map(|c| c.0 .0));
-    ws.on_upgrade(move |socket| handle_relay_socket(socket, state, client_ip))
+    ws.max_message_size(MAX_SIGNALING_MESSAGE)
+        .on_upgrade(move |socket| handle_relay_socket(socket, state, client_ip))
 }
 
+/// Session descriptions are a few kilobytes; the default limit is 64 MiB.
+const MAX_SIGNALING_MESSAGE: usize = 256 * 1024;
+
+/// `X-Forwarded-For` is believed only from a reverse proxy on this computer, and only the entry that
+/// proxy added itself (the last one). Clients can send any value.
 fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> IpAddr {
-    if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = forwarded.split(',').next() {
-            if let Ok(ip) = first.trim().parse::<IpAddr>() {
-                return ip;
-            }
-        }
+    let peer_ip = peer
+        .map(|s| s.ip().to_canonical())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    if !peer_ip.is_loopback() {
+        return peer_ip;
     }
-    peer.map(|s| s.ip())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|last| last.trim().parse::<IpAddr>().ok())
+        .unwrap_or(peer_ip)
 }
 
 #[derive(Clone)]
@@ -114,6 +125,9 @@ async fn handle_relay_socket(socket: WebSocket, state: Arc<RelayState>, client_i
 
         match msg {
             SignalingMessage::Ping { ts } => {
+                if let Role::Host { code, .. } = &role {
+                    state.touch(code);
+                }
                 let pong = SignalingMessage::Pong { ts };
                 let _ = out_tx.send(serde_json::to_string(&pong).unwrap_or_default());
             }
@@ -175,6 +189,8 @@ async fn handle_relay_socket(socket: WebSocket, state: Arc<RelayState>, client_i
                 room_code,
                 target_id,
                 sdp,
+                device_id,
+                signature_b64,
             } => {
                 let norm = link_protocol::normalize_pairing_code(&room_code).unwrap_or(room_code);
                 match &role {
@@ -183,6 +199,8 @@ async fn handle_relay_socket(socket: WebSocket, state: Arc<RelayState>, client_i
                             room_code: norm.clone(),
                             target_id: target_id.clone(),
                             sdp,
+                            device_id,
+                            signature_b64,
                         })
                         .unwrap_or_default();
                         state.forward_from_host(&norm, target_id.as_deref(), &fwd);
@@ -192,6 +210,8 @@ async fn handle_relay_socket(socket: WebSocket, state: Arc<RelayState>, client_i
                             room_code: norm.clone(),
                             target_id: Some(viewer_id.clone()),
                             sdp,
+                            device_id,
+                            signature_b64,
                         })
                         .unwrap_or_default();
                         state.forward_from_viewer(&norm, &fwd);
@@ -332,6 +352,8 @@ mod tests {
             room_code: "1234567890".into(),
             target_id: Some("viewer-1".into()),
             sdp: "v=0-offer".into(),
+            device_id: None,
+            signature_b64: None,
         };
         host_ws
             .send(TMsg::Text(serde_json::to_string(&offer).unwrap()))
@@ -399,5 +421,51 @@ mod tests {
                 other => panic!("expected RelayError, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn forwarded_address_counts_only_behind_a_local_proxy() {
+        let ip = |headers: &[&str], peer: &str| {
+            let mut map = HeaderMap::new();
+            for h in headers {
+                map.append("x-forwarded-for", h.parse().unwrap());
+            }
+            extract_client_ip(&map, Some(peer.parse().unwrap())).to_string()
+        };
+        assert_eq!(ip(&["1.2.3.4"], "203.0.113.9:1000"), "203.0.113.9");
+        assert_eq!(
+            ip(&["1.2.3.4, 198.51.100.7"], "127.0.0.1:1000"),
+            "198.51.100.7"
+        );
+        assert_eq!(
+            ip(&["1.2.3.4", "198.51.100.8"], "[::1]:1000"),
+            "198.51.100.8"
+        );
+        assert_eq!(ip(&["nonsense"], "127.0.0.1:1000"), "127.0.0.1");
+    }
+
+    #[test]
+    fn a_room_cannot_be_taken_over_and_stays_while_its_host_pings() {
+        let state = RelayState::new(RelayConfig {
+            room_ttl: std::time::Duration::from_millis(80),
+            ..RelayConfig::default()
+        });
+        let register = |host: &str| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let res = state.register_host("1234567890", host.into(), "n".into(), "k".into(), tx);
+            (res.is_ok(), rx)
+        };
+        let (ok, first_rx) = register("host-1");
+        assert!(ok);
+        assert!(!register("host-2").0);
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        state.touch("1234567890");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        state.cleanup_expired();
+        assert_eq!(state.room_count(), 1);
+
+        drop(first_rx);
+        assert!(register("host-2").0, "a dead host frees its code");
     }
 }
