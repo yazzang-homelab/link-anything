@@ -17,7 +17,7 @@ use super::widgets::{
     secondary_button, section_header, segmented_control, soft_danger_button, soft_success_button,
     text_field, toggle_setting_row, two_lines, ToastKind,
 };
-use super::{network_of, time_since, LinkAnythingApp, Network};
+use super::{network_of, time_since, ActiveTab, LinkAnythingApp, Network};
 
 /// How the screen can be captured here.
 #[cfg(target_os = "linux")]
@@ -43,6 +43,7 @@ impl LinkAnythingApp {
             }
 
             self.render_pending_approvals(ui, pal);
+            self.render_what_does_not_work(ui, pal);
 
             if ui.available_width() >= 840.0 {
                 ui.columns(2, |cols| {
@@ -117,6 +118,31 @@ impl LinkAnythingApp {
                 });
             });
         });
+    }
+
+    /// Without the screen or the input, a connection is not of much use.
+    fn render_what_does_not_work(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+        let Some(report) = &self.doctor else { return };
+        let problem = if report.failed(link_capture::SCREEN) {
+            t("지금은 다른 기기에서 이 PC의 화면을 볼 수 없습니다.")
+        } else if report.failed(link_capture::MOUSE_AND_KEYBOARD) {
+            t("지금은 다른 기기에서 이 PC의 마우스와 키보드를 쓸 수 없습니다.")
+        } else {
+            return;
+        };
+        theme::warn_frame(pal).show(ui, |ui| {
+            row_from_right(ui, 32.0, |ui| {
+                if secondary_button(ui, pal, None, t("해결 방법 보기")).clicked() {
+                    self.tab = ActiveTab::Doctor;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    draw_icon(ui, Icon::AlertTriangle, 16.0, pal.warn_fg);
+                    let problem = RichText::new(problem).color(pal.warn_fg);
+                    ui.add(egui::Label::new(problem).wrap());
+                });
+            });
+        });
+        ui.add_space(12.0);
     }
 
     fn render_pending_approvals(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {

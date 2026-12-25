@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{Cursor, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -377,9 +378,34 @@ impl VideoEncoder for OpenH264Encoder {
     }
 }
 
+/// A hardware encoder of the installed ffmpeg and what it needs to work on this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HwEncoder {
+    name: String,
+    /// Options that depend on the ffmpeg release and on the graphics chip.
+    options: Vec<String>,
+    /// Render node, for VA-API.
+    device: String,
+    /// How many frames it holds back before the first one comes out.
+    lag: u32,
+}
+
+impl HwEncoder {
+    fn new(name: &str, options: &[&str]) -> Self {
+        Self {
+            name: name.into(),
+            options: options.iter().map(|o| o.to_string()).collect(),
+            device: "/dev/dri/renderD128".into(),
+            lag: 0,
+        }
+    }
+}
+
 /// Streaming hardware-accelerated H.264 encoder backed by a persistent `ffmpeg` pipe.
 pub struct FfmpegHwEncoder {
-    encoder_name: String,
+    encoder: HwEncoder,
+    /// Trying it out: find out quickly whether it fails, and log what it uses.
+    probing: bool,
     bitrate_kbps: u32,
     max_fps: u32,
     max_edge: u32,
@@ -387,8 +413,7 @@ pub struct FfmpegHwEncoder {
     cached_sps: Option<Vec<u8>>,
     cached_pps: Option<Vec<u8>>,
     force_next_idr: bool,
-    frames_since_idr: u64,
-    last_idr_at: Instant,
+    frames_since_idr: u32,
 }
 
 struct FfmpegPipeProcess {
@@ -396,37 +421,202 @@ struct FfmpegPipeProcess {
     src_h: u32,
     out_w: u32,
     out_h: u32,
-    child: Child,
-    stdin: Option<ChildStdin>,
-    au_rx: Receiver<(Vec<u8>, bool)>,
-    stderr_ring: Arc<Mutex<VecDeque<String>>>,
-    reader_thread: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<()>>,
+    log: Arc<EncoderLog>,
+    // Dropped in this order: `ffmpeg` may be a wrapper, such as the shims of Chocolatey. Then ending
+    // it does not end the real one, but closing its input does.
+    pipe: FramePipe<ChildStdin>,
+    _process: RunningProcess,
 }
 
-impl Drop for FfmpegPipeProcess {
+struct RunningProcess {
+    child: Child,
+    /// They end when the process closes its output.
+    readers: Vec<JoinHandle<()>>,
+}
+
+impl Drop for RunningProcess {
     fn drop(&mut self) {
-        drop(self.stdin.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(h) = self.reader_thread.take() {
-            let _ = h.join();
-        }
-        if let Some(h) = self.stderr_thread.take() {
-            let _ = h.join();
+        // Completes the log, but must not block forever.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && !self.readers.iter().all(JoinHandle::is_finished) {
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 }
 
-impl FfmpegHwEncoder {
-    pub fn new(
-        encoder_name: impl Into<String>,
-        bitrate_kbps: u32,
-        max_fps: u32,
-        max_edge: u32,
-    ) -> Self {
+impl FfmpegPipeProcess {
+    fn start(
+        mut cmd: Command,
+        (src_w, src_h): (u32, u32),
+        (out_w, out_h): (u32, u32),
+        patience: Duration,
+    ) -> Result<Self, CaptureError> {
+        let error = |e: std::io::Error| CaptureError::Encoder(format!("ffmpeg start failed: {e}"));
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(error)?;
+        let (stdin, stdout, stderr) =
+            match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
+                (Some(stdin), Some(stdout), Some(stderr)) => (stdin, stdout, stderr),
+                _ => return Err(CaptureError::Encoder("ffmpeg has no pipes".into())),
+            };
+
+        let log = Arc::new(EncoderLog::default());
+        let log_writer = Arc::clone(&log);
+        let read_log = move || {
+            let mut reader = std::io::BufReader::new(stderr);
+            let mut line = String::new();
+            while std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    log_writer.add(trimmed);
+                }
+                line.clear();
+            }
+        };
+        let (au_tx, au_rx) = mpsc::channel();
+        let read_output = move || annex_b_pipe_reader_loop(stdout, au_tx);
+
+        let mut process = RunningProcess {
+            child,
+            readers: Vec::new(),
+        };
+        let thread = |name: &str| std::thread::Builder::new().name(name.into());
+        let reader = thread("link-ffmpeg-stderr")
+            .spawn(read_log)
+            .map_err(error)?;
+        process.readers.push(reader);
+        let reader = thread("link-ffmpeg-stdout")
+            .spawn(read_output)
+            .map_err(error)?;
+        process.readers.push(reader);
+        Ok(Self {
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            log,
+            pipe: FramePipe::new(stdin, au_rx, patience),
+            _process: process,
+        })
+    }
+}
+
+/// What ffmpeg wrote to stderr.
+#[derive(Default)]
+struct EncoderLog {
+    last_lines: Mutex<VecDeque<String>>,
+    /// Builds with the old Media SDK fall back to Intel's software encoder.
+    runs_in_software: AtomicBool,
+}
+
+impl EncoderLog {
+    fn add(&self, line: &str) {
+        if line.contains("using software implementation") {
+            self.runs_in_software.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut lines) = self.last_lines.lock() {
+            if lines.len() >= 32 {
+                lines.pop_front();
+            }
+            lines.push_back(line.to_string());
+        }
+    }
+
+    fn summary(&self) -> String {
+        self.last_lines
+            .lock()
+            .map(|l| l.iter().cloned().collect::<Vec<_>>().join(" | "))
+            .unwrap_or_default()
+    }
+}
+
+/// How long to wait for a picture before the encoder gets the same frame once more. Starting the
+/// graphics driver takes about 300 ms.
+const ENCODER_PATIENCE: Duration = Duration::from_millis(450);
+const PROBE_PATIENCE: Duration = Duration::from_millis(100);
+
+/// Frames on their way through an encoder, and the access units that come out of it.
+struct FramePipe<W> {
+    input: W,
+    access_units: Receiver<(Vec<u8>, bool)>,
+    patience: Duration,
+    /// Frames written minus access units received.
+    in_flight: u32,
+    /// The latest frame has not been written, because an older one was ready.
+    frame_waiting: bool,
+}
+
+impl<W: Write> FramePipe<W> {
+    fn new(input: W, access_units: Receiver<(Vec<u8>, bool)>, patience: Duration) -> Self {
         Self {
-            encoder_name: encoder_name.into(),
+            input,
+            access_units,
+            patience,
+            in_flight: 0,
+            frame_waiting: false,
+        }
+    }
+
+    /// Writes `frame` as often as given and returns the next access unit. If none comes, the encoder
+    /// holds frames back and gets the frame again.
+    fn encode(
+        &mut self,
+        frame: &RawFrame,
+        copies: u32,
+        limit: Duration,
+    ) -> Result<Vec<u8>, String> {
+        // An access unit that is ready before the frame is written is left over from a frame that was
+        // repeated only because the encoder was slow. Not adding another frame makes up for that.
+        if let Some(au) = self.finished(Duration::ZERO) {
+            self.frame_waiting = true;
+            return Ok(au);
+        }
+        self.frame_waiting = false;
+        let deadline = Instant::now() + limit;
+        let mut copies = copies.max(1);
+        loop {
+            for _ in 0..copies {
+                write_raw_frame_to_writer(&mut self.input, frame)
+                    .map_err(|e| format!("does not take frames: {e}"))?;
+                self.in_flight += 1;
+            }
+            copies = 1;
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.access_units.recv_timeout(self.patience.min(left)) {
+                Ok((au, _)) => {
+                    self.in_flight = self.in_flight.saturating_sub(1);
+                    return Ok(au);
+                }
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(RecvTimeoutError::Timeout) => return Err("returned nothing in time".into()),
+                Err(RecvTimeoutError::Disconnected) => return Err("has ended".into()),
+            }
+        }
+    }
+
+    /// The next access unit, if it comes without writing another frame.
+    fn finished(&mut self, wait: Duration) -> Option<Vec<u8>> {
+        let (au, _) = self.access_units.recv_timeout(wait).ok()?;
+        self.in_flight = self.in_flight.saturating_sub(1);
+        Some(au)
+    }
+
+    fn frames_behind(&self) -> u32 {
+        self.in_flight + u32::from(self.frame_waiting)
+    }
+}
+
+impl FfmpegHwEncoder {
+    fn new(encoder: HwEncoder, bitrate_kbps: u32, max_fps: u32, max_edge: u32) -> Self {
+        Self {
+            encoder,
+            probing: false,
             bitrate_kbps: bitrate_kbps.clamp(250, 25_000),
             max_fps: max_fps.clamp(5, 60),
             max_edge: max_edge.clamp(64, 3840),
@@ -435,7 +625,6 @@ impl FfmpegHwEncoder {
             cached_pps: None,
             force_next_idr: true,
             frames_since_idr: 0,
-            last_idr_at: Instant::now(),
         }
     }
 
@@ -446,7 +635,8 @@ impl FfmpegHwEncoder {
 
         let (out_w, out_h) = scaled_even_dimensions(src_w, src_h, self.max_edge);
         let args = build_ffmpeg_hw_args(
-            &self.encoder_name,
+            &self.encoder,
+            if self.probing { "verbose" } else { "error" },
             src_w,
             src_h,
             out_w,
@@ -459,86 +649,38 @@ impl FfmpegHwEncoder {
         let mut cmd = Command::new("ffmpeg");
         configure_bg_command(&mut cmd);
         cmd.args(args);
-
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| CaptureError::Encoder(format!("ffmpeg spawn failed: {e}")))?;
-
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| CaptureError::Encoder("ffmpeg missing stdin pipe".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| CaptureError::Encoder("ffmpeg missing stdout pipe".into()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| CaptureError::Encoder("ffmpeg missing stderr pipe".into()))?;
-
-        let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
-        let stderr_ring_clone = Arc::clone(&stderr_ring);
-        let stderr_thread = std::thread::Builder::new()
-            .name("link-ffmpeg-stderr".into())
-            .spawn(move || {
-                let mut reader = std::io::BufReader::new(stderr);
-                let mut line = String::new();
-                while std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) > 0 {
-                    let trimmed = line.trim().to_string();
-                    if !trimmed.is_empty() {
-                        if let Ok(mut ring) = stderr_ring_clone.lock() {
-                            if ring.len() >= 32 {
-                                ring.pop_front();
-                            }
-                            ring.push_back(trimmed);
-                        }
-                    }
-                    line.clear();
-                }
-            })
-            .ok();
-
-        let (au_tx, au_rx) = mpsc::channel();
-        let reader_thread = std::thread::Builder::new()
-            .name("link-ffmpeg-stdout".into())
-            .spawn(move || {
-                annex_b_pipe_reader_loop(stdout, au_tx);
-            })
-            .map_err(|e| CaptureError::Encoder(format!("ffmpeg stdout thread failed: {e}")))?;
-
-        self.process = Some(FfmpegPipeProcess {
-            src_w,
-            src_h,
-            out_w,
-            out_h,
-            child,
-            stdin: Some(stdin),
-            au_rx,
-            stderr_ring,
-            reader_thread: Some(reader_thread),
-            stderr_thread,
-        });
+        let patience = if self.probing {
+            PROBE_PATIENCE
+        } else {
+            ENCODER_PATIENCE
+        };
+        self.process = Some(FfmpegPipeProcess::start(
+            cmd,
+            (src_w, src_h),
+            (out_w, out_h),
+            patience,
+        )?);
         self.frames_since_idr = 0;
-        self.last_idr_at = Instant::now();
         self.force_next_idr = false;
         Ok(())
     }
 
-    fn stderr_summary(ring: &Arc<Mutex<VecDeque<String>>>) -> String {
-        ring.lock()
-            .map(|r| r.iter().cloned().collect::<Vec<_>>().join(" | "))
-            .unwrap_or_default()
+    /// Every GOP starts with a keyframe, so a forced one normally just takes a few frames. Only an
+    /// encoder that ignores the GOP length has to be restarted.
+    fn keyframe_overdue(&self) -> bool {
+        self.force_next_idr && self.frames_since_idr >= 2 * gop_length(self.max_fps)
     }
+}
+
+/// Short low-latency GOP (~0.5s) provides organic IDR recovery without killing ffmpeg.
+fn gop_length(max_fps: u32) -> u32 {
+    (max_fps / 2).clamp(15, 30)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_ffmpeg_hw_args(
-    encoder_name: &str,
+    encoder: &HwEncoder,
+    log_level: &str,
     src_w: u32,
     src_h: u32,
     out_w: u32,
@@ -547,16 +689,20 @@ fn build_ffmpeg_hw_args(
     max_fps: u32,
     include_aud_bsf: bool,
 ) -> Vec<String> {
-    // Short low-latency GOP (~0.5s) provides organic IDR recovery without killing ffmpeg.
-    let gop = (max_fps / 2).clamp(15, 30);
+    let encoder_name = encoder.name.as_str();
     let buf_kbps = (bitrate_kbps * 2).max(1000);
     let kbps_str = format!("{bitrate_kbps}k");
     let buf_str = format!("{buf_kbps}k");
 
-    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-loglevel".into(),
+        log_level.into(),
+    ];
 
     if encoder_name == "h264_vaapi" {
-        args.extend(["-vaapi_device".into(), "/dev/dri/renderD128".into()]);
+        args.extend(["-vaapi_device".into(), encoder.device.clone()]);
     }
 
     args.extend([
@@ -594,7 +740,7 @@ fn build_ffmpeg_hw_args(
         "-bf".into(),
         "0".into(),
         "-g".into(),
-        gop.to_string(),
+        gop_length(max_fps).to_string(),
     ]);
 
     match encoder_name {
@@ -608,6 +754,9 @@ fn build_ffmpeg_hw_args(
                 "ull".into(),
                 "-zerolatency".into(),
                 "1".into(),
+                // By default NVENC holds back as many frames as it has buffers.
+                "-delay".into(),
+                "0".into(),
                 "-rc".into(),
                 "cbr".into(),
                 "-b:v".into(),
@@ -656,6 +805,9 @@ fn build_ffmpeg_hw_args(
         }
         "h264_mf" => {
             args.extend([
+                // Without this, Media Foundation uses Microsoft's software encoder.
+                "-hw_encoding".into(),
+                "1".into(),
                 "-rate_control".into(),
                 "cbr".into(),
                 "-scenario".into(),
@@ -668,8 +820,9 @@ fn build_ffmpeg_hw_args(
         }
         "h264_vaapi" => {
             args.extend([
+                // ffmpeg rejects "baseline" here.
                 "-profile:v".into(),
-                "baseline".into(),
+                "constrained_baseline".into(),
                 "-b:v".into(),
                 kbps_str,
             ]);
@@ -697,6 +850,8 @@ fn build_ffmpeg_hw_args(
             ]);
         }
     }
+
+    args.extend(encoder.options.iter().cloned());
 
     if include_aud_bsf {
         args.extend(["-bsf:v".into(), "h264_metadata=aud=insert".into()]);
@@ -763,107 +918,58 @@ impl VideoEncoder for FfmpegHwEncoder {
             return Err(CaptureError::Encoder("frame too small".into()));
         }
         let (target_w, target_h) = scaled_even_dimensions(frame.width, frame.height, self.max_edge);
-        let need_spawn = match &self.process {
+        let fresh = match &self.process {
             None => true,
             Some(p) => {
                 p.src_w != frame.width
                     || p.src_h != frame.height
                     || p.out_w != target_w
                     || p.out_h != target_h
-                    || (self.force_next_idr
-                        && self.frames_since_idr > 0
-                        && self.last_idr_at.elapsed() >= Duration::from_millis(2500))
+                    || self.keyframe_overdue()
             }
         };
-
-        if need_spawn {
+        if fresh {
             self.spawn_process(frame.width, frame.height)?;
         }
 
-        let frames_since_idr = self.frames_since_idr;
-
-        let proc_ref = self.process.as_mut().expect("ffmpeg process spawned");
-        let Some(stdin) = proc_ref.stdin.as_mut() else {
-            return Err(CaptureError::Encoder("ffmpeg stdin closed".into()));
-        };
-
-        let recv_res = if need_spawn {
-            // Stepped startup prime: wait 450ms after frame 1 so cold D3D11/AMF/QSV init (~300ms)
-            // completes cleanly without racing FFmpeg's async filter/encoder queues, then write up
-            // to 2 prime frames if the hardware pipeline buffers initial frames before flushing AU #1.
-            let prime_waits_ms = [450u64, 450u64, 1500u64];
-            let mut last_res = Err(RecvTimeoutError::Timeout);
-            for (idx, wait_ms) in prime_waits_ms.iter().enumerate() {
-                if let Err(e) = write_raw_frame_to_writer(stdin, frame) {
-                    let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
-                    self.process = None;
-                    return Err(CaptureError::Encoder(format!(
-                        "ffmpeg stdin write failed on prime {} ({}): {e} [{err_msg}]",
-                        idx + 1,
-                        self.encoder_name
-                    )));
-                }
-                match proc_ref.au_rx.recv_timeout(Duration::from_millis(*wait_ms)) {
-                    Err(RecvTimeoutError::Timeout) if idx + 1 < prime_waits_ms.len() => continue,
-                    other => {
-                        last_res = other;
-                        break;
-                    }
-                }
-            }
-            last_res
+        let pipe = &mut self.process.as_mut().expect("ffmpeg process spawned").pipe;
+        let result = if fresh {
+            pipe.encode(frame, self.encoder.lag + 1, Duration::from_millis(2400))
         } else {
-            if let Err(e) = write_raw_frame_to_writer(stdin, frame) {
-                let err_msg = Self::stderr_summary(&proc_ref.stderr_ring);
-                self.process = None;
+            pipe.encode(frame, 1, Duration::from_millis(1200))
+        };
+        let au_bytes = match result {
+            Ok(au) => au,
+            Err(e) => {
+                // Ending the process first completes its log.
+                let log = self.process.take().map(|p| Arc::clone(&p.log));
                 return Err(CaptureError::Encoder(format!(
-                    "ffmpeg stdin write failed ({}): {e} [{err_msg}]",
-                    self.encoder_name
+                    "ffmpeg {} {e} [{}]",
+                    self.encoder.name,
+                    log.map(|l| l.summary()).unwrap_or_default()
                 )));
             }
-            let timeout = if frames_since_idr == 0 {
-                Duration::from_millis(2000)
-            } else {
-                Duration::from_millis(1200)
-            };
-            proc_ref.au_rx.recv_timeout(timeout)
         };
-
-        match recv_res {
-            Ok((au_bytes, _has_idr)) => {
-                let (normalized, is_idr) = ensure_sps_pps_before_idr(
-                    &au_bytes,
-                    &mut self.cached_sps,
-                    &mut self.cached_pps,
-                );
-                if is_idr {
-                    self.frames_since_idr = 0;
-                    self.last_idr_at = Instant::now();
-                } else {
-                    self.frames_since_idr += 1;
-                }
-                Ok(EncodedH264Frame {
-                    data: normalized,
-                    width: target_w,
-                    height: target_h,
-                    is_keyframe: is_idr,
-                    hw_encoded: true,
-                    backend: self.encoder_name.clone(),
-                })
-            }
-            Err(e) => {
-                let err_msg = self
-                    .process
-                    .as_ref()
-                    .map(|p| Self::stderr_summary(&p.stderr_ring))
-                    .unwrap_or_default();
-                self.process = None;
-                Err(CaptureError::Encoder(format!(
-                    "ffmpeg stdout timeout/closed ({}): {e} [{err_msg}]",
-                    self.encoder_name
-                )))
-            }
+        if !fresh && !pipe.frame_waiting {
+            self.encoder.lag = pipe.in_flight;
         }
+
+        let (normalized, is_idr) =
+            ensure_sps_pps_before_idr(&au_bytes, &mut self.cached_sps, &mut self.cached_pps);
+        if is_idr {
+            self.frames_since_idr = 0;
+            self.force_next_idr = false;
+        } else {
+            self.frames_since_idr = self.frames_since_idr.saturating_add(1);
+        }
+        Ok(EncodedH264Frame {
+            data: normalized,
+            width: target_w,
+            height: target_h,
+            is_keyframe: is_idr,
+            hw_encoded: true,
+            backend: self.encoder.name.clone(),
+        })
     }
 
     fn reconfigure(
@@ -890,11 +996,15 @@ impl VideoEncoder for FfmpegHwEncoder {
     }
 
     fn backend_name(&self) -> &str {
-        &self.encoder_name
+        &self.encoder.name
     }
 
     fn is_hardware(&self) -> bool {
         true
+    }
+
+    fn frames_behind(&self) -> u32 {
+        self.process.as_ref().map_or(0, |p| p.pipe.frames_behind())
     }
 }
 
@@ -936,7 +1046,7 @@ impl HwRecoveryState {
 /// Automatically uses a verified hardware H.264 encoder when available, with instant transparent
 /// fallback to `OpenH264Encoder` on runtime errors AND exponential-backoff HW self-healing.
 pub struct AdaptiveH264Encoder {
-    hw_encoder_name: Option<String>,
+    hw_encoder: Option<HwEncoder>,
     hw: Option<FfmpegHwEncoder>,
     hw_recovery: HwRecoveryState,
     sw: OpenH264Encoder,
@@ -948,12 +1058,12 @@ pub struct AdaptiveH264Encoder {
 impl AdaptiveH264Encoder {
     pub fn new(bitrate_kbps: u32, max_fps: u32, max_edge: u32) -> Result<Self, CaptureError> {
         let sw = OpenH264Encoder::new(bitrate_kbps, max_fps, max_edge)?;
-        let hw_encoder_name = probe_working_hw_encoder();
-        let hw = hw_encoder_name
-            .as_ref()
-            .map(|name| FfmpegHwEncoder::new(name.clone(), bitrate_kbps, max_fps, max_edge));
+        let hw_encoder = working_hw_encoder().cloned();
+        let hw = hw_encoder
+            .clone()
+            .map(|e| FfmpegHwEncoder::new(e, bitrate_kbps, max_fps, max_edge));
         Ok(Self {
-            hw_encoder_name,
+            hw_encoder,
             hw,
             hw_recovery: HwRecoveryState::new(),
             sw,
@@ -970,7 +1080,7 @@ impl AdaptiveH264Encoder {
     ) -> Result<Self, CaptureError> {
         let sw = OpenH264Encoder::new(bitrate_kbps, max_fps, max_edge)?;
         Ok(Self {
-            hw_encoder_name: None,
+            hw_encoder: None,
             hw: None,
             hw_recovery: HwRecoveryState::new(),
             sw,
@@ -989,10 +1099,11 @@ impl AdaptiveH264Encoder {
     ) -> Result<EncodedH264Frame, CaptureError> {
         // Attempt HW self-healing after cooldown backoff expires.
         if self.hw.is_none() {
-            if let Some(name) = &self.hw_encoder_name {
+            if let Some(encoder) = &self.hw_encoder {
                 if self.hw_recovery.should_retry(Instant::now()) {
+                    let name = &encoder.name;
                     let mut candidate = FfmpegHwEncoder::new(
-                        name.clone(),
+                        encoder.clone(),
                         self.bitrate_kbps,
                         self.max_fps,
                         self.max_edge,
@@ -1027,7 +1138,7 @@ impl AdaptiveH264Encoder {
                     let name = hw.backend_name().to_string();
                     // Try 1 immediate clean respawn before falling back to software.
                     let mut respawned = FfmpegHwEncoder::new(
-                        name.clone(),
+                        hw.encoder.clone(),
                         self.bitrate_kbps,
                         self.max_fps,
                         self.max_edge,
@@ -1104,6 +1215,10 @@ impl VideoEncoder for AdaptiveH264Encoder {
 
     fn is_hardware(&self) -> bool {
         self.hw.is_some()
+    }
+
+    fn frames_behind(&self) -> u32 {
+        self.hw.as_ref().map_or(0, |h| h.frames_behind())
     }
 }
 
@@ -1283,7 +1398,14 @@ fn parse_annex_b_stream_from_chunks(
                     &mut in_nalu,
                 ),
                 Err(_) if current_has_vcl => {
-                    match chunk_rx.recv_timeout(Duration::from_millis(2)) {
+                    // ffmpeg writes in blocks of 32 KiB, and pipes pass on whole pages. After a whole
+                    // number of pages the rest is still to come, which takes longer on a busy computer.
+                    let quiet_ms = if (current_au.len() + pending.len()).is_multiple_of(4096) {
+                        100
+                    } else {
+                        2
+                    };
+                    match chunk_rx.recv_timeout(Duration::from_millis(quiet_ms)) {
                         Ok(c) => process_chunk(
                             c,
                             &mut pending,
@@ -2661,112 +2783,140 @@ fn ffmpeg_supports_h264_metadata_aud() -> bool {
 
 /// Probes `ffmpeg` availability and hardware video encoders supported on this host.
 pub fn probe_ffmpeg_and_hw_encoders() -> (bool, Vec<String>) {
-    let mut ver_cmd = Command::new("ffmpeg");
-    configure_bg_command(&mut ver_cmd);
-    let ok = ver_cmd
-        .arg("-version")
+    let mut cmd = Command::new("ffmpeg");
+    configure_bg_command(&mut cmd);
+    let Some(out) = cmd
+        .args(["-hide_banner", "-encoders"])
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
+        .ok()
+        .filter(|o| o.status.success())
+    else {
         return (false, Vec::new());
-    }
+    };
 
-    let mut hw = Vec::new();
-    let mut enc_cmd = Command::new("ffmpeg");
-    configure_bg_command(&mut enc_cmd);
-    if let Ok(out) = enc_cmd.args(["-hide_banner", "-encoders"]).output() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for candidate in [
-            "h264_nvenc",
-            "h264_amf",
-            "h264_qsv",
-            "h264_mf",
-            "h264_vaapi",
-            "h264_videotoolbox",
-            "hevc_vaapi",
-            "hevc_nvenc",
-            "hevc_videotoolbox",
-        ] {
-            if text.contains(candidate) {
-                hw.push(candidate.to_string());
-            }
-        }
-    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let hw = [
+        "h264_nvenc",
+        "h264_amf",
+        "h264_qsv",
+        "h264_mf",
+        "h264_vaapi",
+        "h264_videotoolbox",
+        "hevc_vaapi",
+        "hevc_nvenc",
+        "hevc_videotoolbox",
+    ]
+    .into_iter()
+    .filter(|name| text.contains(name))
+    .map(str::to_string)
+    .collect();
     (true, hw)
 }
 
-static WORKING_HW_ENCODER: OnceLock<Option<String>> = OnceLock::new();
+static WORKING_HW_ENCODER: OnceLock<Option<HwEncoder>> = OnceLock::new();
 
-/// Probes hardware H.264 encoders in priority order, verifying each candidate with a 256x256 encode
-/// AND decoding the emitted Annex-B output in `openh264::decoder::Decoder`.
+/// Name of the hardware H.264 encoder that works on this computer. The first call tries them out.
 pub fn probe_working_hw_encoder() -> Option<String> {
+    working_hw_encoder().map(|e| e.name.clone())
+}
+
+fn working_hw_encoder() -> Option<&'static HwEncoder> {
     WORKING_HW_ENCODER
         .get_or_init(|| {
-            let (ffmpeg_ok, listed) = probe_ffmpeg_and_hw_encoders();
-            if !ffmpeg_ok {
-                return None;
-            }
-            let priority = [
-                "h264_nvenc",
-                "h264_amf",
-                "h264_qsv",
-                "h264_mf",
-                "h264_vaapi",
-                "h264_videotoolbox",
-            ];
-            // Probe at 256x256: AMD AMF (h264_amf) and NVENC reject <128x128 frames.
-            let test_frame = RawFrame {
-                width: 256,
-                height: 256,
-                stride: 256 * 4,
-                format: PixelFormat::Bgra,
-                data: vec![0x80u8; 256 * 256 * 4],
-                timestamp_ms: 1,
-            };
-
-            for candidate in priority {
-                if !listed.iter().any(|e| e == candidate) {
-                    continue;
-                }
-                let mut enc = FfmpegHwEncoder::new(candidate, 1500, 30, 256);
-                let pkt = match enc.encode_h264(&test_frame) {
-                    Ok(pkt) => pkt,
+            let (_, listed) = probe_ffmpeg_and_hw_encoders();
+            let candidates = hw_encoder_candidates(&listed, &render_nodes());
+            candidates.into_iter().find_map(|encoder| {
+                let label = format!("{} {}", encoder.name, encoder.options.join(" "));
+                match check_hw_encoder(encoder) {
+                    Ok(encoder) => {
+                        tracing::info!(encoder = %label, lag = encoder.lag, "Hardware H.264 encoder active");
+                        Some(encoder)
+                    }
                     Err(e) => {
-                        tracing::debug!(encoder = %candidate, error = %e, "HW H.264 probe candidate failed");
-                        continue;
-                    }
-                };
-                if pkt.data.is_empty() {
-                    tracing::debug!(encoder = %candidate, "HW H.264 probe produced empty bitstream");
-                    continue;
-                }
-                if let Ok(mut dec) = openh264::decoder::Decoder::new() {
-                    match dec.decode(&pkt.data) {
-                        Ok(Some(yuv)) if yuv.dimensions() == (256, 256) => {
-                            tracing::info!(encoder = %candidate, "Hardware H.264 encoder active");
-                            return Some(candidate.to_string());
-                        }
-                        Ok(other) => {
-                            tracing::debug!(
-                                encoder = %candidate,
-                                decoded = ?other.map(|y| y.dimensions()),
-                                "HW H.264 probe output did not yield 256x256 frame"
-                            );
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                encoder = %candidate,
-                                error = %e,
-                                "HW H.264 probe output failed OpenH264 decode check"
-                            );
-                        }
+                        tracing::debug!(encoder = %label, "Hardware H.264 encoder does not work: {e}");
+                        None
                     }
                 }
-            }
-            None
+            })
         })
-        .clone()
+        .as_ref()
+}
+
+/// The GPUs of a Linux computer that can encode without a display.
+fn render_nodes() -> Vec<String> {
+    let mut nodes: Vec<String> = std::fs::read_dir("/dev/dri")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.path().to_str().map(str::to_string))
+        .filter(|path| path.starts_with("/dev/dri/renderD"))
+        .collect();
+    nodes.sort();
+    nodes
+}
+
+/// The hardware encoders among those `listed` by ffmpeg, in the order in which to try them.
+fn hw_encoder_candidates(listed: &[String], render_nodes: &[String]) -> Vec<HwEncoder> {
+    let mut candidates = Vec::new();
+    for name in [
+        "h264_nvenc",
+        "h264_amf",
+        "h264_qsv",
+        "h264_mf",
+        "h264_vaapi",
+        "h264_videotoolbox",
+    ] {
+        if !listed.iter().any(|e| e == name) {
+            continue;
+        }
+        match name {
+            // Recent Intel chips have only the low power encoder, old ones only the other one.
+            "h264_qsv" => candidates.extend([
+                HwEncoder::new(name, &["-async_depth", "1"]),
+                HwEncoder::new(name, &["-async_depth", "1", "-low_power", "1"]),
+            ]),
+            // FFmpeg before 5.1 does not know the option. It always finishes one frame at a time.
+            "h264_vaapi" => candidates.extend(render_nodes.iter().flat_map(|node| {
+                [&["-async_depth", "1"][..], &[]].map(|options| HwEncoder {
+                    device: node.clone(),
+                    ..HwEncoder::new(name, options)
+                })
+            })),
+            _ => candidates.push(HwEncoder::new(name, &[])),
+        }
+    }
+    candidates
+}
+
+/// Encodes a test picture and decodes it again. Returns the encoder with its measured lag.
+fn check_hw_encoder(encoder: HwEncoder) -> Result<HwEncoder, String> {
+    // AMD AMF (h264_amf) and NVENC reject less than 128x128.
+    let test_frame = RawFrame {
+        width: 256,
+        height: 256,
+        stride: 256 * 4,
+        format: PixelFormat::Bgra,
+        data: vec![0x80u8; 256 * 256 * 4],
+        timestamp_ms: 1,
+    };
+    let mut enc = FfmpegHwEncoder::new(encoder, 1500, 30, 256);
+    enc.probing = true;
+    let pkt = enc.encode_h264(&test_frame).map_err(|e| e.to_string())?;
+    let mut decoder = openh264::decoder::Decoder::new().map_err(|e| e.to_string())?;
+    match decoder.decode(&pkt.data) {
+        Ok(Some(yuv)) if yuv.dimensions() == (256, 256) => {}
+        Ok(_) => return Err("its output does not show the test picture".into()),
+        Err(e) => return Err(format!("its output cannot be decoded: {e}")),
+    }
+
+    let process = enc.process.as_mut().ok_or("has ended")?;
+    if process.log.runs_in_software.load(Ordering::Relaxed) {
+        return Err("runs in software".into());
+    }
+    // Whatever does not come out by itself is held back until the next frame.
+    while process.pipe.finished(PROBE_PATIENCE).is_some() {}
+    enc.encoder.lag = process.pipe.in_flight;
+    Ok(enc.encoder.clone())
 }
 
 #[cfg(test)]
@@ -3096,8 +3246,51 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_in_the_middle_of_an_access_unit_does_not_split_it() {
+        // The way ffmpeg writes a large picture: whole blocks, then the rest.
+        let mut picture = vec![0u8, 0, 0, 1, 0x65, 0x88];
+        picture.resize(32768 + 777, 0x55);
+        let next = [0u8, 0, 0, 1, 0x41, 0x9A, 0x11];
+
+        let (chunk_tx, chunk_rx) = mpsc::channel();
+        let (au_tx, au_rx) = mpsc::channel();
+        let parser = std::thread::spawn(move || parse_annex_b_stream_from_chunks(chunk_rx, au_tx));
+        chunk_tx.send(picture[..32768].to_vec()).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        chunk_tx.send(picture[32768..].to_vec()).unwrap();
+        // The end of a picture is recognized without waiting for the next one.
+        let (first, _) = au_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(first == picture, "{} of {}", first.len(), picture.len());
+        chunk_tx.send(next.to_vec()).unwrap();
+        assert_eq!(
+            au_rx.recv_timeout(Duration::from_secs(5)).unwrap().0,
+            next.to_vec()
+        );
+        drop(chunk_tx);
+        parser.join().unwrap();
+    }
+
+    fn hw_args(encoder: &HwEncoder, include_aud_bsf: bool) -> Vec<String> {
+        build_ffmpeg_hw_args(
+            encoder,
+            "error",
+            1920,
+            1080,
+            1920,
+            1080,
+            6000,
+            60,
+            include_aud_bsf,
+        )
+    }
+
+    fn has(args: &[String], option: &str, value: &str) -> bool {
+        args.windows(2).any(|w| w == [option, value])
+    }
+
+    #[test]
     fn ffmpeg_hw_args_include_low_probe_and_amf_constrained_baseline() {
-        let amf = build_ffmpeg_hw_args("h264_amf", 256, 256, 256, 256, 1500, 30, true);
+        let amf = hw_args(&HwEncoder::new("h264_amf", &[]), true);
         let probe_pos = amf
             .iter()
             .position(|a| a == "-probesize")
@@ -3105,16 +3298,207 @@ mod tests {
         let raw_pos = amf.iter().position(|a| a == "rawvideo").expect("rawvideo");
         assert!(probe_pos < raw_pos, "probesize must precede rawvideo");
         assert_eq!(amf[probe_pos + 1], "32");
-        assert!(amf.windows(2).any(|w| w == ["-analyzeduration", "0"]));
-        assert!(amf
-            .windows(2)
-            .any(|w| w == ["-profile:v", "constrained_baseline"]));
-        assert!(!amf.windows(2).any(|w| w == ["-profile:v", "baseline"]));
+        assert!(has(&amf, "-analyzeduration", "0"));
+        assert!(has(&amf, "-profile:v", "constrained_baseline"));
+        assert!(!has(&amf, "-profile:v", "baseline"));
 
-        let mf = build_ffmpeg_hw_args("h264_mf", 1920, 1080, 1920, 1080, 6000, 60, false);
+        let mf = hw_args(&HwEncoder::new("h264_mf", &[]), false);
         assert!(!mf.iter().any(|a| a == "-profile:v"));
-        assert!(mf.windows(2).any(|w| w == ["-scenario", "live_streaming"]));
+        assert!(has(&mf, "-scenario", "live_streaming"));
+        assert!(has(&mf, "-hw_encoding", "1"));
         assert!(!mf.iter().any(|a| a == "-bsf:v"));
+    }
+
+    #[test]
+    fn ffmpeg_hw_args_ask_for_the_picture_without_delay() {
+        let nvenc = hw_args(&HwEncoder::new("h264_nvenc", &[]), true);
+        assert!(has(&nvenc, "-delay", "0"));
+
+        let nodes = [
+            "/dev/dri/renderD128".to_string(),
+            "/dev/dri/renderD129".into(),
+        ];
+        let listed = [
+            "h264_vaapi".to_string(),
+            "h264_qsv".into(),
+            "hevc_vaapi".into(),
+        ];
+        let found = hw_encoder_candidates(&listed, &nodes);
+        let names: Vec<_> = found.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names[..2], ["h264_qsv"; 2]);
+        assert_eq!(names[2..], ["h264_vaapi"; 4]);
+        let args: Vec<_> = found.iter().map(|e| hw_args(e, true)).collect();
+        let one_frame: Vec<_> = args.iter().map(|a| has(a, "-async_depth", "1")).collect();
+        assert_eq!(one_frame, [true, true, true, false, true, false]);
+        let low_power: Vec<_> = args.iter().map(|a| has(a, "-low_power", "1")).collect();
+        assert_eq!(low_power, [false, true, false, false, false, false]);
+        for (args, node) in args[2..].chunks(2).zip(&nodes) {
+            assert!(args.iter().all(|a| has(a, "-vaapi_device", node)));
+            assert!(args
+                .iter()
+                .all(|a| has(a, "-profile:v", "constrained_baseline")));
+        }
+        // Options of the encoder have to come before the output file.
+        assert!(args.iter().all(|a| a.last().unwrap() == "pipe:1"));
+        assert!(hw_encoder_candidates(&listed[..1], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_software_encoder_is_recognized_by_its_log() {
+        let log = EncoderLog::default();
+        log.add(
+            "[h264_qsv @ 0x1] Initialized an internal MFX session using hardware accelerated implementation",
+        );
+        assert!(!log.runs_in_software.load(Ordering::Relaxed));
+        log.add(
+            "[h264_qsv @ 0x1] Initialized an internal MFX session using software implementation",
+        );
+        assert!(log.runs_in_software.load(Ordering::Relaxed));
+        for i in 0..40 {
+            log.add(&format!("line {i}"));
+        }
+        assert!(log.summary().starts_with("line 8 | line 9 |"));
+    }
+
+    /// Stands in for ffmpeg. Returns the number of the frame, `lag` frames late.
+    struct FakeEncoder {
+        frames: u8,
+        lag: u8,
+        /// Returns nothing before this many frames, like an encoder that is still starting.
+        ready_after: u8,
+        returned: u8,
+        out: Option<mpsc::Sender<(Vec<u8>, bool)>>,
+    }
+
+    impl Write for FakeEncoder {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.frames += 1;
+            while self.frames >= self.ready_after && self.returned + self.lag < self.frames {
+                self.returned += 1;
+                if let Some(out) = &self.out {
+                    let _ = out.send((vec![self.returned], false));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn fake_pipe(lag: u8, ready_after: u8) -> FramePipe<FakeEncoder> {
+        let (tx, rx) = mpsc::channel();
+        let encoder = FakeEncoder {
+            frames: 0,
+            lag,
+            ready_after,
+            returned: 0,
+            out: Some(tx),
+        };
+        FramePipe::new(encoder, rx, Duration::from_millis(50))
+    }
+
+    fn any_frame() -> RawFrame {
+        RawFrame {
+            width: 2,
+            height: 2,
+            stride: 8,
+            format: PixelFormat::Bgra,
+            data: vec![0; 16],
+            timestamp_ms: 0,
+        }
+    }
+
+    #[test]
+    fn frame_pipe_reports_how_far_the_encoder_is_behind() {
+        let (frame, limit) = (any_frame(), Duration::from_secs(5));
+        let mut prompt = fake_pipe(0, 0);
+        for i in 1..5u8 {
+            assert_eq!(prompt.encode(&frame, 1, limit), Ok(vec![i]));
+            assert_eq!(prompt.frames_behind(), 0);
+        }
+
+        // With a known lag, the first picture comes at once.
+        let mut late = fake_pipe(2, 0);
+        let start = Instant::now();
+        for i in 1..5u8 {
+            let copies = if i == 1 { 3 } else { 1 };
+            assert_eq!(late.encode(&frame, copies, limit), Ok(vec![i]));
+            assert_eq!(late.frames_behind(), 2);
+        }
+        assert!(start.elapsed() < late.patience);
+
+        // With an unknown one, the frame is repeated until something comes out.
+        let mut unknown = fake_pipe(1, 0);
+        assert_eq!(unknown.encode(&frame, 1, limit), Ok(vec![1]));
+        assert_eq!((unknown.input.frames, unknown.frames_behind()), (2, 1));
+
+        unknown.input.out = None;
+        let ended = unknown.encode(&frame, 1, limit).unwrap_err();
+        assert_eq!(ended, "has ended");
+        let mut stuck = fake_pipe(100, 0);
+        let e = stuck
+            .encode(&frame, 1, Duration::from_millis(5))
+            .unwrap_err();
+        assert_eq!(e, "returned nothing in time");
+    }
+
+    #[test]
+    fn frame_pipe_catches_up_after_a_slow_start() {
+        let (frame, limit) = (any_frame(), Duration::from_secs(5));
+        // Three frames went in before the encoder was ready, then it returned all of them.
+        let mut pipe = fake_pipe(0, 3);
+        assert_eq!(pipe.encode(&frame, 3, limit), Ok(vec![1]));
+        assert_eq!(pipe.frames_behind(), 2);
+        // The next two frames are not written, but count as not visible yet.
+        assert_eq!(pipe.encode(&frame, 1, limit), Ok(vec![2]));
+        assert_eq!((pipe.input.frames, pipe.frames_behind()), (3, 2));
+        assert_eq!(pipe.encode(&frame, 1, limit), Ok(vec![3]));
+        assert_eq!((pipe.input.frames, pipe.frames_behind()), (3, 1));
+        assert_eq!(pipe.encode(&frame, 1, limit), Ok(vec![4]));
+        assert_eq!((pipe.input.frames, pipe.frames_behind()), (4, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_encoder_also_ends_an_ffmpeg_behind_a_wrapper() {
+        // The shell stands for the wrapper, `cat` for the real ffmpeg.
+        let start = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            FfmpegPipeProcess::start(cmd, (2, 2), (2, 2), Duration::from_secs(5)).unwrap()
+        };
+        let mut wrapped = start("echo ready >&2; cat; :");
+        // `cat` returns the frame. It is no H.264, so nothing comes out of the parser.
+        write_raw_frame_to_writer(&mut wrapped.pipe.input, &any_frame()).unwrap();
+        while wrapped.log.summary() != "ready" {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let begin = Instant::now();
+        drop(wrapped);
+        assert!(begin.elapsed() < Duration::from_millis(400));
+
+        // One that goes on regardless must not block the caller.
+        let deaf = start("sleep 3; :");
+        std::thread::sleep(Duration::from_millis(20));
+        let begin = Instant::now();
+        drop(deaf);
+        assert!(begin.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_forced_keyframe_restarts_only_an_encoder_that_ignores_the_gop_length() {
+        let mut enc = FfmpegHwEncoder::new(HwEncoder::new("h264_mf", &[]), 6000, 60, 1920);
+        assert_eq!(gop_length(60), 30);
+        enc.frames_since_idr = 59;
+        enc.force_keyframe();
+        assert!(!enc.keyframe_overdue());
+        enc.frames_since_idr = 60;
+        assert!(enc.keyframe_overdue());
+        enc.force_next_idr = false;
+        assert!(!enc.keyframe_overdue());
+        assert_eq!(enc.frames_behind(), 0);
     }
 
     #[test]

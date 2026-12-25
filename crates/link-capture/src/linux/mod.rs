@@ -3,51 +3,60 @@ pub mod clipboard;
 mod ime;
 pub mod input;
 pub mod pipewire_dl;
+mod session_lock;
 pub mod wayland_portal;
 pub mod x11;
+mod x11_keymap;
 
 use std::fs::OpenOptions;
 use std::sync::Arc;
 
 use link_protocol::OsKind;
 
-use crate::encoder::{probe_ffmpeg_and_hw_encoders, probe_working_hw_encoder};
+use crate::encoder::probe_ffmpeg_and_hw_encoders;
 use crate::headless::HeadlessCapturer;
 use crate::{
     command_exists, AudioCapturer, CaptureBackend, CaptureError, ClipboardProvider, DoctorReport,
-    InputInjector, ScreenCapturer,
+    InputInjector, ScreenCapturer, SetupProgress, CLIPBOARD, MOUSE_AND_KEYBOARD, SCREEN, SOUND,
 };
+use wayland_portal::{SetupError, WaylandPortalCapturer};
 
-pub fn create_capturer(backend: CaptureBackend) -> Result<Box<dyn ScreenCapturer>, CaptureError> {
+/// Whether this is a Wayland session. A service may have been started without `WAYLAND_DISPLAY`.
+fn is_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland")
+}
+
+pub fn create_capturer(
+    backend: CaptureBackend,
+    progress: &SetupProgress,
+) -> Result<Box<dyn ScreenCapturer>, CaptureError> {
     match backend {
-        CaptureBackend::Headless => Ok(Box::new(HeadlessCapturer::default())),
-        CaptureBackend::Portal => Ok(Box::new(wayland_portal::WaylandPortalCapturer::connect()?)),
-        CaptureBackend::X11 => Ok(Box::new(x11::X11Capturer::connect()?)),
-        CaptureBackend::Auto => {
-            if std::env::var("WAYLAND_DISPLAY").is_ok() {
-                match wayland_portal::WaylandPortalCapturer::connect() {
-                    Ok(cap) => return Ok(Box::new(cap)),
-                    Err(e) => {
-                        tracing::warn!(
-                            "Wayland Portal capture unavailable ({e}); trying X11 fallback"
-                        );
-                    }
-                }
+        CaptureBackend::Headless => return Ok(Box::new(HeadlessCapturer::default())),
+        CaptureBackend::Portal => return Ok(Box::new(WaylandPortalCapturer::connect(progress)?)),
+        CaptureBackend::X11 => return Ok(Box::new(x11::X11Capturer::connect()?)),
+        CaptureBackend::Auto => {}
+    }
+    if is_wayland_session() {
+        match WaylandPortalCapturer::connect(progress) {
+            Ok(capturer) => return Ok(Box::new(capturer)),
+            // It may work the next time, while X11 shows only a black screen here.
+            Err(SetupError::Failed(e)) => return Err(e),
+            Err(SetupError::NoPortal(e)) => {
+                tracing::warn!("Wayland Portal capture unavailable ({e}); trying X11 fallback");
             }
-            if std::env::var("DISPLAY").is_ok() {
-                match x11::X11Capturer::connect() {
-                    Ok(cap) => return Ok(Box::new(cap)),
-                    Err(e) => {
-                        tracing::warn!("X11 capture unavailable ({e}); falling back to headless");
-                    }
-                }
-            }
-            tracing::warn!(
-                "No active Wayland Portal or X11 display; using headless synthetic display"
-            );
-            Ok(Box::new(HeadlessCapturer::default()))
         }
     }
+    if std::env::var("DISPLAY").is_ok() {
+        match x11::X11Capturer::connect() {
+            Ok(capturer) => return Ok(Box::new(capturer)),
+            Err(e) => {
+                tracing::warn!("X11 capture unavailable ({e}); falling back to headless");
+            }
+        }
+    }
+    tracing::warn!("No active Wayland Portal or X11 display; using headless synthetic display");
+    Ok(Box::new(HeadlessCapturer::default()))
 }
 
 pub fn create_input_injector() -> Box<dyn InputInjector> {
@@ -74,8 +83,6 @@ pub fn diagnose_system() -> DoctorReport {
         .write(true)
         .open("/dev/uinput")
         .is_ok();
-    let (ffmpeg_available, _) = probe_ffmpeg_and_hw_encoders();
-    let hw_encoder = probe_working_hw_encoder();
 
     let capture_backend = match (portal_ok, x11_ok) {
         (true, _) => "wayland-portal-pipewire",
@@ -102,16 +109,20 @@ pub fn diagnose_system() -> DoctorReport {
         .backend_name()
         .to_string();
 
-    let mut checks = Vec::new();
-    let mut hints = Vec::new();
-    let mut check = |label: &str, ok: bool, detail: &str, hint: &str| {
-        checks.push((label.to_string(), ok, detail.to_string()));
-        if !ok {
-            hints.push(hint.to_string());
-        }
+    let mut report = DoctorReport {
+        os: OsKind::Linux,
+        session_type: std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into()),
+        capture_backend: capture_backend.into(),
+        input_backend: input_backend.into(),
+        audio_backend: audio_backend.into(),
+        clipboard_backend: clipboard_backend.clone(),
+        ffmpeg_available: probe_ffmpeg_and_hw_encoders().0,
+        hw_encoders: Vec::new(),
+        checks: Vec::new(),
+        hints: Vec::new(),
     };
-    check(
-        "Screen capture",
+    report.check(
+        SCREEN,
         if wayland { portal_ok } else { x11_ok },
         capture_backend,
         if wayland {
@@ -120,14 +131,14 @@ pub fn diagnose_system() -> DoctorReport {
             "Start Link Anything in a desktop session."
         },
     );
-    check(
-        "Mouse and keyboard",
+    report.check(
+        MOUSE_AND_KEYBOARD,
         uinput_ok || (x11_ok && !wayland),
         input_backend,
         "Install the .deb package, or the rule for /dev/uinput from the README, and log in again.",
     );
-    check(
-        "Clipboard",
+    report.check(
+        CLIPBOARD,
         clipboard_backend != "memory",
         &clipboard_backend,
         if wayland {
@@ -136,35 +147,12 @@ pub fn diagnose_system() -> DoctorReport {
             "Install xclip to share the clipboard."
         },
     );
-    check(
-        "Sound",
+    report.check(
+        SOUND,
         audio_backend != "none",
         audio_backend,
         "Install pipewire-bin or pulseaudio-utils to send the sound.",
     );
-    check(
-        "Video files of all kinds",
-        ffmpeg_available,
-        "ffmpeg",
-        "Install ffmpeg to play MKV and AVI files on other devices.",
-    );
-    check(
-        "Video encoding on the graphics card",
-        hw_encoder.is_some(),
-        hw_encoder.as_deref().unwrap_or("CPU (OpenH264)"),
-        "It works without, but uses more of the processor. It needs ffmpeg and a graphics driver with video support.",
-    );
-
-    DoctorReport {
-        os: OsKind::Linux,
-        session_type: std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into()),
-        capture_backend: capture_backend.into(),
-        input_backend: input_backend.into(),
-        audio_backend: audio_backend.into(),
-        clipboard_backend,
-        ffmpeg_available,
-        hw_encoders: hw_encoder.into_iter().collect(),
-        checks,
-        hints,
-    }
+    report.check_video();
+    report
 }

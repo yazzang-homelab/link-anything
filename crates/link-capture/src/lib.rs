@@ -6,6 +6,11 @@ pub mod displays;
 pub mod encoder;
 pub mod headless;
 pub mod keep_awake;
+#[cfg(any(target_os = "macos", test))]
+mod mac_input;
+mod motion;
+#[cfg(any(target_os = "windows", test))]
+mod rotation;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -17,6 +22,7 @@ pub mod windows;
 #[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use link_protocol::{CaptureState, DisplayInfo, HostCapabilities, InputEvent, OsKind};
 use tokio::sync::broadcast;
@@ -303,47 +309,96 @@ pub struct DoctorReport {
     pub hints: Vec<String>,
 }
 
-/// Automatically creates the best `ScreenCapturer` for the current platform and preference.
+impl DoctorReport {
+    /// Adds the result of a check, and what to do about it if it failed.
+    pub(crate) fn check(&mut self, label: &str, ok: bool, detail: &str, hint: &str) {
+        self.checks.push((label.into(), ok, detail.into()));
+        if !ok && !self.hints.iter().any(|h| h == hint) {
+            self.hints.push(hint.into());
+        }
+    }
+
+    /// The checks of video that are the same on every system. They try out the encoders.
+    pub(crate) fn check_video(&mut self) {
+        let hw_encoder = encoder::probe_working_hw_encoder();
+        self.check(
+            VIDEO_FILES,
+            self.ffmpeg_available,
+            "ffmpeg",
+            "Install ffmpeg to play MKV and AVI files on other devices.",
+        );
+        self.check(
+            "Video encoding on the graphics card",
+            hw_encoder.is_some(),
+            hw_encoder.as_deref().unwrap_or("CPU (OpenH264)"),
+            "It works without, but uses more of the processor. It needs ffmpeg and a graphics driver with video support.",
+        );
+        self.hw_encoders = hw_encoder.into_iter().collect();
+    }
+
+    /// Whether `label`, one of the constants below, was checked and does not work.
+    pub fn failed(&self, label: &str) -> bool {
+        self.checks.iter().any(|(l, ok, _)| l == label && !ok)
+    }
+}
+
+/// Labels of the checks in a [`DoctorReport`].
+pub const SCREEN: &str = "Screen capture";
+pub const MOUSE_AND_KEYBOARD: &str = "Mouse and keyboard";
+pub const CLIPBOARD: &str = "Clipboard";
+pub const SOUND: &str = "Sound";
+pub const VIDEO_FILES: &str = "Video files of all kinds";
+
+/// Called while a capturer is being set up and cannot deliver frames yet, with the reason: the
+/// computer is locked, or someone has to allow screen sharing. Returning `false` stops the wait.
+pub type SetupProgress = Arc<dyn Fn(CaptureState) -> bool + Send + Sync>;
+
+/// How long [`create_capturer`] waits for an unlock or for an answer to the sharing dialog.
+const CREATE_CAPTURER_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Automatically creates the best `ScreenCapturer` for the current platform and preference. Gives
+/// up after half a minute if someone at the computer would have to do something first.
 pub fn create_capturer(backend: CaptureBackend) -> Result<Box<dyn ScreenCapturer>, CaptureError> {
+    let started = Instant::now();
+    let progress = move |_| started.elapsed() < CREATE_CAPTURER_PATIENCE;
+    create_capturer_with_progress(backend, Arc::new(progress))
+}
+
+/// Like [`create_capturer`], but waits as long as it takes for the computer to be unlocked and for
+/// screen sharing to be allowed. Call it without holding locks that other tasks need.
+///
+/// `progress` runs on the calling thread, at least once per second and whenever the reason changes.
+/// `CaptureState::Unavailable` means that the desktop is just slow to answer.
+pub fn create_capturer_with_progress(
+    backend: CaptureBackend,
+    progress: SetupProgress,
+) -> Result<Box<dyn ScreenCapturer>, CaptureError> {
     if backend == CaptureBackend::Headless {
         return Ok(Box::new(headless::HeadlessCapturer::default()));
     }
 
     #[cfg(target_os = "linux")]
     {
-        linux::create_capturer(backend)
+        linux::create_capturer(backend, &progress)
     }
 
     #[cfg(target_os = "macos")]
     {
         let _ = backend;
-        macos::create_capturer()
+        macos::create_capturer(&progress)
     }
 
     #[cfg(target_os = "windows")]
     {
         let _ = backend;
-        windows::create_capturer()
+        windows::create_capturer(&progress)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
+        let _ = progress;
         Ok(Box::new(headless::HeadlessCapturer::default()))
     }
-}
-
-/// Called while a capturer is being set up and cannot deliver frames yet, with the reason: the
-/// computer is locked, or someone has to allow screen sharing. Returning `false` stops the wait.
-pub type SetupProgress = Arc<dyn Fn(CaptureState) -> bool + Send + Sync>;
-
-/// Like [`create_capturer`], but waits as long as it takes for the computer to be unlocked and for
-/// screen sharing to be allowed. Call it without holding locks that other tasks need.
-pub fn create_capturer_with_progress(
-    backend: CaptureBackend,
-    progress: SetupProgress,
-) -> Result<Box<dyn ScreenCapturer>, CaptureError> {
-    let _ = progress;
-    create_capturer(backend)
 }
 
 /// Creates the best `InputInjector` for the current platform and capture backend.

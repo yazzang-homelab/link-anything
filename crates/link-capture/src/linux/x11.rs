@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::ptr::copy_nonoverlapping;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use link_protocol::DisplayInfo;
 use x11rb::connection::Connection;
@@ -10,9 +10,13 @@ use x11rb::protocol::randr;
 use x11rb::protocol::shm;
 use x11rb::protocol::xproto::{self, ConnectionExt as _, ImageFormat};
 use x11rb::protocol::xtest;
+use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
+use super::input::Scroll;
+use super::x11_keymap::{symbol_of, Keymap, Press};
 use crate::displays::{map_normalized_to_desktop_px, select_display};
+use crate::motion::Rest;
 use crate::{
     fast_frame_hash, CaptureError, CaptureStatus, DirtyRect, PixelFormat, RawFrame, ScreenCapturer,
 };
@@ -435,6 +439,9 @@ pub fn enumerate_randr_displays(
     finalize_randr_displays(entries, primary_out, fallback_w, fallback_h)
 }
 
+/// How long programs take to notice a change of the keymap.
+const KEYMAP_SETTLES: Duration = Duration::from_millis(30);
+
 /// Pure-Rust XTest input injector via `x11rb`.
 pub struct X11InputInjector {
     conn: RustConnection,
@@ -442,9 +449,33 @@ pub struct X11InputInjector {
     fallback_w: u32,
     fallback_h: u32,
     displays: Vec<DisplayInfo>,
-    min_keycode: u8,
-    keysyms_per_keycode: u8,
-    keysyms: Vec<u32>,
+    keymap: Keymap,
+    motion: (Rest, Rest),
+    pub(super) scroll: Scroll,
+}
+
+impl Drop for X11InputInjector {
+    fn drop(&mut self) {
+        for key in self.keymap.borrowed_keys() {
+            let _ = self.conn.change_keyboard_mapping(1, key, 1, &[0]);
+        }
+        // The server ignores what a client sent just before it left. Without waiting for this reply,
+        // the last key could stay down.
+        let _ = self.conn.get_input_focus().map(|cookie| cookie.reply());
+    }
+}
+
+fn x11_error(e: impl std::fmt::Display) -> CaptureError {
+    CaptureError::Unavailable(format!("X11: {e}"))
+}
+
+fn read_keymap(conn: &RustConnection) -> Result<xproto::GetKeyboardMappingReply, CaptureError> {
+    let (first, last) = (conn.setup().min_keycode, conn.setup().max_keycode);
+    let count = last.saturating_sub(first).saturating_add(1);
+    conn.get_keyboard_mapping(first, count)
+        .map_err(x11_error)?
+        .reply()
+        .map_err(x11_error)
 }
 
 impl X11InputInjector {
@@ -461,14 +492,12 @@ impl X11InputInjector {
         let fallback_h = screen.height_in_pixels as u32;
         let displays = enumerate_randr_displays(&conn, root, fallback_w, fallback_h);
 
-        let min_kc = conn.setup().min_keycode;
-        let max_kc = conn.setup().max_keycode;
-        let count = max_kc.saturating_sub(min_kc).saturating_add(1);
-        let mapping = conn
-            .get_keyboard_mapping(min_kc, count)
-            .map_err(|e| CaptureError::Unavailable(e.to_string()))?
-            .reply()
-            .map_err(|e| CaptureError::Unavailable(e.to_string()))?;
+        let mapping = read_keymap(&conn)?;
+        let keymap = Keymap::new(
+            conn.setup().min_keycode,
+            mapping.keysyms_per_keycode,
+            mapping.keysyms,
+        );
 
         // Verify XTest extension exists
         xtest::get_version(&conn, 2, 1)
@@ -482,9 +511,9 @@ impl X11InputInjector {
             fallback_w,
             fallback_h,
             displays,
-            min_keycode: min_kc,
-            keysyms_per_keycode: mapping.keysyms_per_keycode,
-            keysyms: mapping.keysyms,
+            keymap,
+            motion: Default::default(),
+            scroll: Scroll::default(),
         })
     }
 
@@ -525,15 +554,16 @@ impl X11InputInjector {
         Ok(())
     }
 
-    pub fn move_rel(&self, dx: f64, dy: f64) -> Result<(), CaptureError> {
+    pub fn move_rel(&mut self, dx: f64, dy: f64) -> Result<(), CaptureError> {
+        let (dx, dy) = (self.motion.0.add(dx), self.motion.1.add(dy));
         let _ = xtest::fake_input(
             &self.conn,
             xproto::MOTION_NOTIFY_EVENT,
             1, // detail = True -> relative
             x11rb::CURRENT_TIME,
             0,
-            dx.round() as i16,
-            dy.round() as i16,
+            dx as i16,
+            dy as i16,
             0,
         );
         let _ = self.conn.flush();
@@ -552,29 +582,110 @@ impl X11InputInjector {
     }
 
     pub fn key_by_keysym(&self, keysym: u32, down: bool) -> Result<(), CaptureError> {
-        if let Some(kc) = self.lookup_keycode(keysym) {
-            let ev = if down {
-                xproto::KEY_PRESS_EVENT
-            } else {
-                xproto::KEY_RELEASE_EVENT
-            };
-            let _ = xtest::fake_input(&self.conn, ev, kc, x11rb::CURRENT_TIME, 0, 0, 0, 0);
+        if let Some(key) = self.keymap.key_with(keysym) {
+            self.key(key, down);
             let _ = self.conn.flush();
         }
         Ok(())
     }
 
-    fn lookup_keycode(&self, target_keysym: u32) -> Option<u8> {
-        let per = self.keysyms_per_keycode as usize;
-        if per == 0 {
-            return None;
+    /// Presses or releases the key that the kernel calls `code`. Returns false if this server uses
+    /// other numbers.
+    pub(super) fn key_by_position(&self, code: u16, down: bool) -> bool {
+        let key = self.keymap.key_at(code);
+        if let Some(key) = key {
+            self.key(key, down);
+            let _ = self.conn.flush();
         }
-        for (i, chunk) in self.keysyms.chunks(per).enumerate() {
-            if chunk.iter().take(2).any(|&ks| ks == target_keysym) {
-                return Some(self.min_keycode.saturating_add(i as u8));
+        key.is_some()
+    }
+
+    fn key(&self, key: u8, down: bool) {
+        let ev = if down {
+            xproto::KEY_PRESS_EVENT
+        } else {
+            xproto::KEY_RELEASE_EVENT
+        };
+        let _ = xtest::fake_input(&self.conn, ev, key, x11rb::CURRENT_TIME, 0, 0, 0, 0);
+    }
+
+    pub(super) fn right_alt_is_altgr(&mut self) -> bool {
+        self.follow_keymap().is_ok() && self.keymap.right_alt_is_altgr()
+    }
+
+    /// Reads the keymap again if it has changed. The server tells every client.
+    fn follow_keymap(&mut self) -> Result<(), CaptureError> {
+        let mut changed = false;
+        while let Some(event) = self.conn.poll_for_event().map_err(x11_error)? {
+            changed |= matches!(event, Event::MappingNotify(_));
+        }
+        if changed {
+            let mapping = read_keymap(&self.conn)?;
+            self.keymap
+                .update(mapping.keysyms_per_keycode, mapping.keysyms);
+        }
+        Ok(())
+    }
+
+    /// Types any text. Unused keys stand in for characters that are not on the keyboard.
+    pub(super) fn type_text(&mut self, text: &str) -> Result<(), CaptureError> {
+        self.follow_keymap()?;
+        // Bit 1 is Caps Lock, bits 13 and 14 are the active layout.
+        let pointer = self.conn.query_pointer(self.root).map_err(x11_error)?;
+        let state = u16::from(pointer.reply().map_err(x11_error)?.mask);
+        let caps_lock = state & 2 != 0;
+        let layout = usize::from(state >> 13 & 3);
+
+        let mut presses: Vec<Press> = Vec::new();
+        let mut new_keys = false;
+        for symbol in text.replace("\r\n", "\n").chars().filter_map(symbol_of) {
+            if let Some(press) = self.keymap.press_for(symbol, layout, caps_lock) {
+                self.keymap.just_used(press.0);
+                presses.push(press);
+                continue;
+            }
+            let mut key = self.keymap.borrow_key(symbol, &presses);
+            if key.is_none() {
+                // All unused keys are taken. Programs have to see what is typed before they change.
+                self.press_all(&presses, new_keys)?;
+                std::thread::sleep(KEYMAP_SETTLES);
+                presses.clear();
+                key = self.keymap.borrow_key(symbol, &[]);
+            }
+            let Some(key) = key else {
+                return Err(CaptureError::Unavailable("X11: no unused key".into()));
+            };
+            // The same symbol on both levels, so that neither Shift nor Caps Lock matters.
+            self.conn
+                .change_keyboard_mapping(1, key, 2, &[symbol, symbol])
+                .map_err(x11_error)?;
+            presses.push((key, false));
+            new_keys = true;
+        }
+        self.press_all(&presses, new_keys)
+    }
+
+    fn press_all(&self, presses: &[Press], new_keys: bool) -> Result<(), CaptureError> {
+        const SHIFT_L: u32 = 0xffe1;
+        if new_keys {
+            // The reply shows that the server has the new keymap. Programs get it a bit later.
+            let cookie = self.conn.get_input_focus().map_err(x11_error)?;
+            cookie.reply().map_err(x11_error)?;
+            std::thread::sleep(KEYMAP_SETTLES);
+        }
+        let shift = self.keymap.key_with(SHIFT_L);
+        for &(key, shifted) in presses {
+            let shift = shift.filter(|_| shifted);
+            if let Some(shift) = shift {
+                self.key(shift, true);
+            }
+            self.key(key, true);
+            self.key(key, false);
+            if let Some(shift) = shift {
+                self.key(shift, false);
             }
         }
-        None
+        self.conn.flush().map_err(x11_error)
     }
 }
 

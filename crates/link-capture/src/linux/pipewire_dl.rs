@@ -5,7 +5,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libloading::{Library, Symbol};
@@ -19,7 +19,13 @@ use crate::{
 const PW_DIRECTION_INPUT: u32 = 0;
 const PW_STREAM_FLAG_AUTOCONNECT: u32 = 1 << 0;
 const PW_STREAM_FLAG_MAP_BUFFERS: u32 = 1 << 2;
+const PW_STREAM_FLAG_DONT_RECONNECT: u32 = 1 << 7;
 const PW_VERSION_STREAM_EVENTS: u32 = 2;
+const PW_STREAM_STATE_ERROR: c_int = -1;
+const PW_STREAM_STATE_UNCONNECTED: c_int = 0;
+const PW_TYPE_INTERFACE_CORE: &CStr = c"PipeWire:Interface:Core";
+const PW_VERSION_REGISTRY: u32 = 3;
+const PW_VERSION_REGISTRY_EVENTS: u32 = 0;
 
 const SPA_TYPE_ID: u32 = 3;
 const SPA_TYPE_INT: u32 = 4;
@@ -69,6 +75,7 @@ const SPA_VIDEO_FORMAT_BGRA: u32 = 12;
 const SPA_DATA_MEM_PTR: u32 = 1;
 const SPA_DATA_MEM_FD: u32 = 2;
 const SPA_DATA_DMA_BUF: u32 = 3;
+const SPA_CHUNK_FLAG_CORRUPTED: i32 = 1 << 0;
 
 // `enum spa_meta_type` (spa/buffer/meta.h): Invalid=0, Header=1, VideoCrop=2, VideoDamage=3.
 const SPA_META_VIDEO_DAMAGE: u32 = 3;
@@ -96,11 +103,12 @@ struct SpaPodHeader {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Debug)]
 struct SpaChunk {
     offset: u32,
     size: u32,
     stride: i32,
-    _flags: i32,
+    flags: i32,
 }
 
 #[repr(C)]
@@ -175,6 +183,37 @@ struct PwStreamEvents {
     trigger_done: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
+/// `struct spa_interface`, the first member of every PipeWire proxy.
+#[repr(C)]
+struct SpaInterface {
+    kind: *const c_char,
+    version: u32,
+    _pad: u32,
+    funcs: *const c_void,
+    data: *mut c_void,
+}
+
+/// `struct pw_core_methods` up to the one method used here.
+#[repr(C)]
+struct PwCoreMethods {
+    version: u32,
+    _pad: u32,
+    _add_listener: *const c_void,
+    _hello: *const c_void,
+    _sync: *const c_void,
+    _pong: *const c_void,
+    _error: *const c_void,
+    get_registry: Option<unsafe extern "C" fn(*mut c_void, u32, usize) -> *mut c_void>,
+}
+
+#[repr(C)]
+struct PwRegistryEvents {
+    version: u32,
+    _pad: u32,
+    global: *const c_void,
+    global_remove: Option<unsafe extern "C" fn(*mut c_void, u32)>,
+}
+
 type PwInitFn = unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char);
 type PwThreadLoopNewFn = unsafe extern "C" fn(*const c_char, *const c_void) -> *mut c_void;
 type PwThreadLoopStartFn = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -189,6 +228,9 @@ type PwContextDestroyFn = unsafe extern "C" fn(*mut c_void);
 type PwContextConnectFdFn =
     unsafe extern "C" fn(*mut c_void, c_int, *mut c_void, usize) -> *mut c_void;
 type PwCoreDisconnectFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type PwProxyAddObjectListenerFn =
+    unsafe extern "C" fn(*mut c_void, *mut SpaHook, *const c_void, *mut c_void);
+type PwProxyDestroyFn = unsafe extern "C" fn(*mut c_void);
 
 type PwPropertiesNewFn = unsafe extern "C" fn(*const c_char, ...) -> *mut c_void;
 type PwPropertiesSetFn = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
@@ -218,6 +260,8 @@ struct PipeWireApi {
     pw_context_destroy: PwContextDestroyFn,
     pw_context_connect_fd: PwContextConnectFdFn,
     pw_core_disconnect: PwCoreDisconnectFn,
+    pw_proxy_add_object_listener: PwProxyAddObjectListenerFn,
+    pw_proxy_destroy: PwProxyDestroyFn,
     pw_properties_new: PwPropertiesNewFn,
     pw_properties_set: PwPropertiesSetFn,
     pw_stream_new: PwStreamNewFn,
@@ -260,6 +304,11 @@ impl PipeWireApi {
             pw_context_destroy: sym!(b"pw_context_destroy\0", PwContextDestroyFn),
             pw_context_connect_fd: sym!(b"pw_context_connect_fd\0", PwContextConnectFdFn),
             pw_core_disconnect: sym!(b"pw_core_disconnect\0", PwCoreDisconnectFn),
+            pw_proxy_add_object_listener: sym!(
+                b"pw_proxy_add_object_listener\0",
+                PwProxyAddObjectListenerFn
+            ),
+            pw_proxy_destroy: sym!(b"pw_proxy_destroy\0", PwProxyDestroyFn),
             pw_properties_new: sym!(b"pw_properties_new\0", PwPropertiesNewFn),
             pw_properties_set: sym!(b"pw_properties_set\0", PwPropertiesSetFn),
             pw_stream_new: sym!(b"pw_stream_new\0", PwStreamNewFn),
@@ -271,6 +320,27 @@ impl PipeWireApi {
             pw_stream_queue_buffer: sym!(b"pw_stream_queue_buffer\0", PwStreamQueueBufferFn),
             _lib: lib,
         })
+    }
+}
+
+/// Checks that the PipeWire client library can be loaded.
+pub(crate) fn check_library() -> Result<(), CaptureError> {
+    // SAFETY: loading `libpipewire` only runs its library constructors.
+    unsafe { PipeWireApi::load() }.map(drop)
+}
+
+/// `pw_core_get_registry()`, which the C headers define inline.
+unsafe fn core_registry(core: *mut c_void) -> *mut c_void {
+    let interface = &*core.cast::<SpaInterface>();
+    if interface.kind.is_null()
+        || CStr::from_ptr(interface.kind) != PW_TYPE_INTERFACE_CORE
+        || interface.funcs.is_null()
+    {
+        return null_mut();
+    }
+    match (*interface.funcs.cast::<PwCoreMethods>()).get_registry {
+        Some(get_registry) => get_registry(interface.data, PW_VERSION_REGISTRY, 0),
+        None => null_mut(),
     }
 }
 
@@ -292,6 +362,8 @@ struct LatestFrameState {
     frame: Option<Arc<RawFrame>>,
     damage: DamageAccum,
     last_dims: Option<(u32, u32, PixelFormat)>,
+    /// Set once when no more frames will come.
+    ended: Option<String>,
 }
 
 impl LatestFrameState {
@@ -301,6 +373,7 @@ impl LatestFrameState {
             frame: None,
             damage: DamageAccum::Full,
             last_dims: None,
+            ended: None,
         }
     }
 
@@ -325,12 +398,37 @@ struct StreamState {
     queue_fn: PwStreamQueueBufferFn,
     update_params_fn: PwStreamUpdateParamsFn,
     stream: *mut c_void,
+    node_id: u32,
     format: Mutex<Option<NegotiatedVideoFormat>>,
     latest_frame: LatestFrameSlot,
     recycle_pool: Mutex<Vec<Vec<u8>>>,
     wakeup: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     closed: AtomicBool,
     logged_first_frame: AtomicBool,
+}
+
+impl StreamState {
+    fn notify(&self) {
+        let wakeup = self.wakeup.lock().ok().and_then(|g| g.clone());
+        if let Some(wakeup) = wakeup {
+            wakeup();
+        }
+    }
+
+    /// Records that no more frames will come and wakes whoever waits for one.
+    fn end(&self, reason: &str) {
+        // Also set by our own teardown, which is not worth reporting.
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        tracing::warn!(node_id = self.node_id, "pipewire stream ended: {reason}");
+        let (lock, cvar) = &*self.latest_frame;
+        if let Ok(mut slot) = lock.lock() {
+            slot.ended = Some(reason.to_string());
+            cvar.notify_all();
+        }
+        self.notify();
+    }
 }
 
 /// Receives video frames from a PipeWire ScreenCast node over a portal remote FD.
@@ -340,8 +438,12 @@ pub struct PipeWireVideoReceiver {
     context: *mut c_void,
     core: *mut c_void,
     stream: *mut c_void,
+    /// Null if the server's registry could not be watched.
+    registry: *mut c_void,
     _hook: Box<SpaHook>,
     _events: Box<PwStreamEvents>,
+    _registry_hook: Box<SpaHook>,
+    _registry_events: Box<PwRegistryEvents>,
     state_ptr: *mut StreamState,
     latest_frame: LatestFrameSlot,
     _owned_fd: OwnedFd,
@@ -396,6 +498,8 @@ impl PipeWireVideoReceiver {
                     ("media.type", "Video"),
                     ("media.category", "Capture"),
                     ("media.role", "Screen"),
+                    // Never show another video source, such as a webcam, instead of the screen.
+                    ("node.dont-fallback", "true"),
                 ];
                 for (k, v) in pairs {
                     let kc = CString::new(k).expect("cstr");
@@ -419,6 +523,7 @@ impl PipeWireVideoReceiver {
                 queue_fn: api.pw_stream_queue_buffer,
                 update_params_fn: api.pw_stream_update_params,
                 stream,
+                node_id,
                 format: Mutex::new(None),
                 latest_frame: Arc::clone(&latest_frame),
                 recycle_pool: Mutex::new(Vec::with_capacity(MAX_RECYCLE_POOL)),
@@ -447,13 +552,35 @@ impl PipeWireVideoReceiver {
 
             (api.pw_stream_add_listener)(stream, &mut *hook, &*events, state_ptr.cast());
 
+            // The session manager does not tell every stream that its source is gone.
+            let mut registry_hook = Box::new(SpaHook::default());
+            let registry_events = Box::new(PwRegistryEvents {
+                version: PW_VERSION_REGISTRY_EVENTS,
+                _pad: 0,
+                global: null(),
+                global_remove: Some(on_global_remove),
+            });
+            let registry = core_registry(core);
+            if registry.is_null() {
+                tracing::debug!("pipewire registry unavailable");
+            } else {
+                (api.pw_proxy_add_object_listener)(
+                    registry,
+                    &mut *registry_hook,
+                    (&raw const *registry_events).cast(),
+                    state_ptr.cast(),
+                );
+            }
+
             let pod = build_enum_format_pod();
             let mut param_ptr = pod.as_ptr().cast::<SpaPodHeader>();
             let rc = (api.pw_stream_connect)(
                 stream,
                 PW_DIRECTION_INPUT,
                 node_id,
-                PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
+                PW_STREAM_FLAG_AUTOCONNECT
+                    | PW_STREAM_FLAG_MAP_BUFFERS
+                    | PW_STREAM_FLAG_DONT_RECONNECT,
                 &mut param_ptr,
                 1,
             );
@@ -485,8 +612,11 @@ impl PipeWireVideoReceiver {
                 context,
                 core,
                 stream,
+                registry,
                 _hook: hook,
                 _events: events,
+                _registry_hook: registry_hook,
+                _registry_events: registry_events,
                 state_ptr,
                 latest_frame,
                 _owned_fd: fd,
@@ -507,21 +637,7 @@ impl PipeWireVideoReceiver {
 
     /// Waits briefly for a fresh frame or returns the latest captured frame.
     pub fn next_frame(&self, timeout: Duration) -> Result<RawFrame, CaptureError> {
-        let (lock, cvar) = &*self.latest_frame;
-        let guard = lock
-            .lock()
-            .map_err(|_| CaptureError::Other("pipewire frame lock poisoned".into()))?;
-        if let Some(frame) = guard.frame.as_ref() {
-            return Ok((**frame).clone());
-        }
-        let (guard, _) = cvar
-            .wait_timeout(guard, timeout)
-            .map_err(|_| CaptureError::Other("pipewire frame condvar poisoned".into()))?;
-        guard
-            .frame
-            .as_ref()
-            .map(|f| (**f).clone())
-            .ok_or_else(|| CaptureError::Unavailable("timed out waiting for PipeWire frame".into()))
+        wait_for_frame(&self.latest_frame, timeout).map(|(_, frame)| (*frame).clone())
     }
 
     /// Returns a shared `Arc<RawFrame>` + drained accumulated damage only if a newer `frame_seq` arrived.
@@ -540,23 +656,7 @@ impl PipeWireVideoReceiver {
         out: &mut RawFrame,
         initial_timeout: Duration,
     ) -> Result<CaptureStatus, CaptureError> {
-        let (lock, cvar) = &*self.latest_frame;
-        let mut guard = lock
-            .lock()
-            .map_err(|_| CaptureError::Other("pipewire frame lock poisoned".into()))?;
-
-        if guard.frame.is_none() {
-            let (waited, _) = cvar
-                .wait_timeout(guard, initial_timeout)
-                .map_err(|_| CaptureError::Other("pipewire frame condvar poisoned".into()))?;
-            guard = waited;
-        }
-
-        let Some(frame) = guard.frame.as_ref().map(Arc::clone) else {
-            return Err(CaptureError::Unavailable(
-                "timed out waiting for PipeWire frame".into(),
-            ));
-        };
+        let (mut guard, frame) = wait_for_frame(&self.latest_frame, initial_timeout)?;
         let seq = guard.seq;
 
         let same_frame = *last_seen_seq != 0
@@ -601,6 +701,9 @@ impl Drop for PipeWireVideoReceiver {
             if !self.stream.is_null() {
                 (self.api.pw_stream_destroy)(self.stream);
             }
+            if !self.registry.is_null() {
+                (self.api.pw_proxy_destroy)(self.registry);
+            }
             (self.api.pw_thread_loop_unlock)(self.thread_loop);
             if !self.core.is_null() {
                 (self.api.pw_core_disconnect)(self.core);
@@ -617,7 +720,7 @@ impl Drop for PipeWireVideoReceiver {
 }
 
 unsafe extern "C" fn on_state_changed(
-    _data: *mut c_void,
+    data: *mut c_void,
     old_state: c_int,
     new_state: c_int,
     error: *const c_char,
@@ -633,6 +736,25 @@ unsafe extern "C" fn on_state_changed(
         err_str,
         "pipewire stream state changed"
     );
+    if data.is_null() {
+        return;
+    }
+    let state = &*(data as *const StreamState);
+    match new_state {
+        PW_STREAM_STATE_ERROR => state.end(&format!("PipeWire error: {err_str}")),
+        PW_STREAM_STATE_UNCONNECTED => state.end("PipeWire disconnected the shared screen"),
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn on_global_remove(data: *mut c_void, id: u32) {
+    if data.is_null() {
+        return;
+    }
+    let state = &*(data as *const StreamState);
+    if id == state.node_id {
+        state.end("the shared screen is gone");
+    }
 }
 
 unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const SpaPodHeader) {
@@ -673,28 +795,35 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     }
 }
 
+/// Returns the newest frame, waiting up to `timeout` for the first one.
+fn wait_for_frame(
+    slot: &LatestFrameSlot,
+    timeout: Duration,
+) -> Result<(MutexGuard<'_, LatestFrameState>, Arc<RawFrame>), CaptureError> {
+    let (lock, cvar) = &**slot;
+    let guard = lock
+        .lock()
+        .map_err(|_| CaptureError::Other("pipewire frame lock poisoned".into()))?;
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, timeout, |s| s.frame.is_none() && s.ended.is_none())
+        .map_err(|_| CaptureError::Other("pipewire frame condvar poisoned".into()))?;
+    if let Some(reason) = &guard.ended {
+        return Err(CaptureError::Lost(reason.clone()));
+    }
+    match guard.frame.as_ref().map(Arc::clone) {
+        Some(frame) => Ok((guard, frame)),
+        None => Err(CaptureError::Unavailable(
+            "timed out waiting for PipeWire frame".into(),
+        )),
+    }
+}
+
 fn capture_arc_from_slot(
     slot: &LatestFrameSlot,
     last_seen_seq: &mut u64,
     initial_timeout: Duration,
 ) -> Result<CaptureArcStatus, CaptureError> {
-    let (lock, cvar) = &**slot;
-    let mut guard = lock
-        .lock()
-        .map_err(|_| CaptureError::Other("pipewire frame lock poisoned".into()))?;
-
-    if guard.frame.is_none() {
-        let (waited, _) = cvar
-            .wait_timeout(guard, initial_timeout)
-            .map_err(|_| CaptureError::Other("pipewire frame condvar poisoned".into()))?;
-        guard = waited;
-    }
-
-    let Some(frame) = guard.frame.as_ref().map(Arc::clone) else {
-        return Err(CaptureError::Unavailable(
-            "timed out waiting for PipeWire frame".into(),
-        ));
-    };
+    let (mut guard, frame) = wait_for_frame(slot, initial_timeout)?;
     let seq = guard.seq;
 
     if *last_seen_seq != 0 && seq == *last_seen_seq {
@@ -889,10 +1018,82 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     (state.queue_fn)(state.stream, buf);
 
     if published {
-        let wakeup_cb = state.wakeup.lock().ok().and_then(|g| g.clone());
-        if let Some(cb) = wakeup_cb {
-            cb();
-        }
+        state.notify();
+    }
+}
+
+/// Where the picture lies inside a mapped buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PictureLayout {
+    offset: usize,
+    /// Distance between rows, at least one row of pixels.
+    stride: usize,
+    /// Bytes that can be read; the last row may come without its padding.
+    readable: usize,
+}
+
+/// Locates a `fmt`-sized picture in a buffer of `maxsize` bytes. Returns `None` if it does not fit
+/// or the producer marked it as unusable.
+fn picture_layout(
+    chunk: Option<&SpaChunk>,
+    maxsize: usize,
+    fmt: NegotiatedVideoFormat,
+) -> Option<PictureLayout> {
+    let row = (fmt.width as usize).checked_mul(4)?;
+    let rows = fmt.height as usize;
+    if row == 0 || rows == 0 || maxsize == 0 {
+        return None;
+    }
+    let (offset, stride) = match chunk {
+        Some(c) if c.flags & SPA_CHUNK_FLAG_CORRUPTED != 0 => return None,
+        Some(c) if c.size == 0 && c.stride <= 0 => return None,
+        Some(c) => (c.offset as usize % maxsize, c.stride),
+        None => (0, 0),
+    };
+    let stride = match usize::try_from(stride) {
+        Ok(s) if s >= row => s,
+        // Not given: rows without padding.
+        Ok(0) | Err(_) => row,
+        // Rows of another, narrower picture.
+        Ok(_) => return None,
+    };
+    let available = maxsize - offset;
+    let needed = stride.checked_mul(rows - 1)?.checked_add(row)?;
+    if available < needed {
+        return None;
+    }
+    Some(PictureLayout {
+        offset,
+        stride,
+        readable: stride.checked_mul(rows)?.min(available),
+    })
+}
+
+/// Copies the picture out of the mapped buffer `base`, reusing `scratch`.
+///
+/// # Safety
+/// `base` must be readable for the `maxsize` bytes that `layout` was made for.
+unsafe fn copy_picture(
+    base: *const u8,
+    layout: PictureLayout,
+    fmt: NegotiatedVideoFormat,
+    scratch: &mut Vec<u8>,
+) -> RawFrame {
+    let len = layout.stride * fmt.height as usize;
+    let mut data = std::mem::take(scratch);
+    data.resize(len, 0);
+    std::ptr::copy_nonoverlapping(base.add(layout.offset), data.as_mut_ptr(), layout.readable);
+    data[layout.readable..].fill(0);
+    RawFrame {
+        width: fmt.width,
+        height: fmt.height,
+        stride: layout.stride as u32,
+        format: fmt.format,
+        data,
+        timestamp_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
     }
 }
 
@@ -901,89 +1102,31 @@ unsafe fn extract_frame_from_spa_data(
     fmt: NegotiatedVideoFormat,
     scratch: &mut Vec<u8>,
 ) -> Option<RawFrame> {
-    let chunk = if spa_data.chunk.is_null() {
-        None
-    } else {
-        Some(&*spa_data.chunk)
-    };
-    if chunk.map(|c| c.size == 0 && c.stride <= 0).unwrap_or(false) {
+    let maxsize = spa_data.maxsize as usize;
+    let layout = picture_layout(spa_data.chunk.as_ref(), maxsize, fmt)?;
+
+    if !spa_data.data.is_null() {
+        return Some(copy_picture(spa_data.data.cast(), layout, fmt, scratch));
+    }
+    if !matches!(spa_data.kind, SPA_DATA_MEM_FD | SPA_DATA_DMA_BUF) || spa_data.fd < 0 {
         return None;
     }
-    let offset = chunk.map(|c| c.offset as usize).unwrap_or(0);
-    let stride = chunk
-        .and_then(|c| (c.stride > 0).then_some(c.stride as u32))
-        .unwrap_or(fmt.width * 4);
-    let expected_len = (stride * fmt.height) as usize;
 
-    let timestamp_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-
-    if !spa_data.data.is_null() && spa_data.maxsize as usize >= offset + expected_len {
-        let ptr = spa_data.data.cast::<u8>().add(offset);
-        let slice = std::slice::from_raw_parts(ptr, expected_len);
-        scratch.resize(expected_len, 0);
-        scratch.copy_from_slice(slice);
-        return Some(RawFrame {
-            width: fmt.width,
-            height: fmt.height,
-            stride,
-            format: fmt.format,
-            data: std::mem::take(scratch),
-            timestamp_ms,
-        });
+    // Not mapped by PipeWire. `mapoffset` is documented to be page aligned.
+    let mapped = libc::mmap(
+        null_mut(),
+        maxsize,
+        libc::PROT_READ,
+        libc::MAP_SHARED,
+        spa_data.fd as c_int,
+        spa_data.mapoffset as libc::off_t,
+    );
+    if mapped == libc::MAP_FAILED {
+        return None;
     }
-
-    if (spa_data.kind == SPA_DATA_MEM_FD || spa_data.kind == SPA_DATA_DMA_BUF)
-        && spa_data.fd >= 0
-        && spa_data.maxsize > 0
-    {
-        let map_len = spa_data.maxsize as usize;
-        let mapped = libc::mmap(
-            null_mut(),
-            map_len,
-            libc::PROT_READ,
-            libc::MAP_SHARED,
-            spa_data.fd as c_int,
-            spa_data.mapoffset as libc::off_t,
-        );
-        if mapped != libc::MAP_FAILED {
-            let out = if map_len >= offset + expected_len {
-                let slice =
-                    std::slice::from_raw_parts(mapped.cast::<u8>().add(offset), expected_len);
-                scratch.resize(expected_len, 0);
-                scratch.copy_from_slice(slice);
-                Some(RawFrame {
-                    width: fmt.width,
-                    height: fmt.height,
-                    stride,
-                    format: fmt.format,
-                    data: std::mem::take(scratch),
-                    timestamp_ms,
-                })
-            } else {
-                None
-            };
-            libc::munmap(mapped, map_len);
-            return out;
-        }
-    } else if spa_data.kind == SPA_DATA_MEM_PTR && !spa_data.data.is_null() {
-        let len = (fmt.width * fmt.height * 4) as usize;
-        let slice = std::slice::from_raw_parts(spa_data.data.cast::<u8>(), len);
-        scratch.resize(len, 0);
-        scratch.copy_from_slice(slice);
-        return Some(RawFrame {
-            width: fmt.width,
-            height: fmt.height,
-            stride: fmt.width * 4,
-            format: fmt.format,
-            data: std::mem::take(scratch),
-            timestamp_ms,
-        });
-    }
-
-    None
+    let frame = copy_picture(mapped.cast(), layout, fmt, scratch);
+    libc::munmap(mapped, maxsize);
+    Some(frame)
 }
 
 /// Builds a valid 8-byte-aligned `SPA_PARAM_EnumFormat` pod accepting BGRx/BGRA/RGBx/RGBA.
@@ -1314,6 +1457,139 @@ mod tests {
         assert_eq!(align_of::<SpaHook>(), 8);
         assert_eq!(size_of::<SpaData>(), 40);
         assert_eq!(size_of::<SpaBuffer>(), 24);
+        assert_eq!(size_of::<SpaInterface>(), 32);
+        assert_eq!(std::mem::offset_of!(PwCoreMethods, get_registry), 48);
+    }
+
+    const TINY: NegotiatedVideoFormat = NegotiatedVideoFormat {
+        width: 4,
+        height: 3,
+        format: PixelFormat::Bgra,
+    };
+
+    fn chunk(offset: u32, size: u32, stride: i32) -> SpaChunk {
+        SpaChunk {
+            offset,
+            size,
+            stride,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn picture_layout_accepts_only_what_fits_in_the_buffer() {
+        let layout = |c: SpaChunk, max: usize| picture_layout(Some(&c), max, TINY);
+        let found = |offset, stride, readable| {
+            Some(PictureLayout {
+                offset,
+                stride,
+                readable,
+            })
+        };
+
+        // Packed rows, padded rows, and a last row without padding.
+        assert_eq!(layout(chunk(0, 48, 16), 48), found(0, 16, 48));
+        assert_eq!(layout(chunk(0, 60, 20), 60), found(0, 20, 60));
+        assert_eq!(layout(chunk(0, 56, 20), 56), found(0, 20, 56));
+        assert_eq!(layout(chunk(8, 48, 16), 56), found(8, 16, 48));
+        // The offset counts modulo the buffer size.
+        assert_eq!(layout(chunk(48, 48, 16), 48), found(0, 16, 48));
+        // No usable stride: rows without padding.
+        assert_eq!(layout(chunk(0, 48, 0), 48), found(0, 16, 48));
+        assert_eq!(layout(chunk(0, 48, -16), 48), found(0, 16, 48));
+        assert_eq!(picture_layout(None, 48, TINY), found(0, 16, 48));
+
+        // Too short, also because of the offset or a huge stride.
+        assert_eq!(layout(chunk(0, 48, 16), 47), None);
+        assert_eq!(layout(chunk(1, 48, 16), 48), None);
+        assert_eq!(layout(chunk(0, 48, i32::MAX), 48), None);
+        assert_eq!(picture_layout(None, 0, TINY), None);
+        // Rows of another picture, no data, or marked as corrupted.
+        assert_eq!(layout(chunk(0, 48, 12), 48), None);
+        assert_eq!(layout(chunk(0, 0, 0), 48), None);
+        let corrupted = SpaChunk {
+            flags: SPA_CHUNK_FLAG_CORRUPTED,
+            ..chunk(0, 48, 16)
+        };
+        assert_eq!(layout(corrupted, 48), None);
+        let empty = NegotiatedVideoFormat { height: 0, ..TINY };
+        assert_eq!(picture_layout(None, 48, empty), None);
+    }
+
+    #[test]
+    fn extracts_pictures_from_pointer_and_fd_buffers_without_reading_past_them() {
+        let extract = |kind, fd, bytes: Option<&mut Vec<u8>>, maxsize, mut c: SpaChunk| {
+            let data = SpaData {
+                kind,
+                flags: 0,
+                fd,
+                mapoffset: 0,
+                maxsize,
+                data: bytes.map_or(null_mut(), |b| b.as_mut_ptr().cast()),
+                chunk: &mut c,
+            };
+            // A recycled buffer holds old pixels that must not show up again.
+            let mut scratch = vec![0xEE; 100];
+            unsafe { extract_frame_from_spa_data(&data, TINY, &mut scratch) }
+        };
+        let mut pixels: Vec<u8> = (0..56).collect();
+
+        let frame = extract(
+            SPA_DATA_MEM_PTR,
+            -1,
+            Some(&mut pixels),
+            56,
+            chunk(0, 56, 20),
+        )
+        .expect("last row without padding");
+        assert_eq!((frame.width, frame.height, frame.stride), (4, 3, 20));
+        assert_eq!(frame.data.len(), 60);
+        assert_eq!(frame.data[..56], pixels[..]);
+        assert_eq!(frame.data[56..], [0; 4]);
+
+        let short = extract(
+            SPA_DATA_MEM_PTR,
+            -1,
+            Some(&mut pixels),
+            40,
+            chunk(0, 40, 16),
+        );
+        assert!(short.is_none());
+
+        let fd = unsafe { libc::memfd_create(c"link-test".as_ptr(), 0) };
+        assert!(fd >= 0);
+        let written = unsafe { libc::write(fd, pixels.as_ptr().cast(), pixels.len()) };
+        assert_eq!(written, 56);
+        let frame = extract(SPA_DATA_MEM_FD, i64::from(fd), None, 56, chunk(8, 48, 16))
+            .expect("unmapped memfd buffer");
+        assert_eq!(frame.data[..], pixels[8..56]);
+        unsafe { libc::close(fd) };
+
+        assert!(extract(SPA_DATA_MEM_PTR, -1, None, 56, chunk(0, 56, 16)).is_none());
+    }
+
+    #[test]
+    fn ended_stream_reports_lost_and_wakes_waiters() {
+        let slot: LatestFrameSlot = Arc::new((Mutex::new(LatestFrameState::new()), Condvar::new()));
+        let mut seq = 0;
+        let err = capture_arc_from_slot(&slot, &mut seq, Duration::ZERO).unwrap_err();
+        assert!(matches!(err, CaptureError::Unavailable(_)), "{err}");
+
+        let waiter = {
+            let slot = Arc::clone(&slot);
+            std::thread::spawn(move || {
+                capture_arc_from_slot(&slot, &mut 0, Duration::from_secs(20)).unwrap_err()
+            })
+        };
+        let (lock, cvar) = &*slot;
+        lock.lock().unwrap().ended = Some("gone".into());
+        cvar.notify_all();
+        assert!(matches!(waiter.join().unwrap(), CaptureError::Lost(r) if r == "gone"));
+
+        // A frame that arrived earlier is not shown as if the screen were still live.
+        lock.lock().unwrap().frame = Some(Arc::new(RawFrame::default()));
+        let err = capture_arc_from_slot(&slot, &mut seq, Duration::ZERO).unwrap_err();
+        assert!(matches!(err, CaptureError::Lost(_)), "{err}");
     }
 
     #[test]

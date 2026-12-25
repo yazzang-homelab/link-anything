@@ -66,6 +66,19 @@ pub static TEXTS: &[[&str; 3]] = &[
         "无法准备加密连接：{e}",
     ],
 
+    // This PC: what does not work
+    [
+        "지금은 다른 기기에서 이 PC의 화면을 볼 수 없습니다.",
+        "Other devices cannot see the screen of this PC at the moment.",
+        "目前其他设备无法查看这台电脑的屏幕。",
+    ],
+    [
+        "지금은 다른 기기에서 이 PC의 마우스와 키보드를 쓸 수 없습니다.",
+        "Other devices cannot use the mouse and keyboard of this PC at the moment.",
+        "目前其他设备无法使用这台电脑的鼠标和键盘。",
+    ],
+    ["해결 방법 보기", "How to fix it", "查看解决方法"],
+
     // This PC: approval and pairing
     ["이 기기의 접속을 허용할까요?", "Let this device connect?", "允许此设备连接吗？"],
     ["승인", "Approve", "批准"],
@@ -474,6 +487,26 @@ pub static TEXTS: &[[&str; 3]] = &[
         "바탕 화면이 있는 세션에서 Link Anything을 실행하세요.",
         "Start Link Anything in a desktop session.",
         "请在桌面会话中启动 Link Anything。",
+    ],
+    [
+        "시스템 설정 > 개인정보 보호 및 보안 > 화면 기록에서 Link Anything을 허용한 뒤 다시 실행하세요.",
+        "Allow Link Anything under System Settings > Privacy & Security > Screen Recording, then start it again.",
+        "请在“系统设置”>“隐私与安全性”>“屏幕录制”中允许 Link Anything，然后重新启动它。",
+    ],
+    [
+        "시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 Link Anything을 허용하세요.",
+        "Allow Link Anything under System Settings > Privacy & Security > Accessibility.",
+        "请在“系统设置”>“隐私与安全性”>“辅助功能”中允许 Link Anything。",
+    ],
+    [
+        "이 컴퓨터의 소리는 아직 보낼 수 없습니다. 지금은 Linux에서만 됩니다.",
+        "The sound of this computer cannot be sent yet. That works only on Linux so far.",
+        "目前还无法传输这台电脑的声音，此功能暂时仅支持 Linux。",
+    ],
+    [
+        "다른 기기가 접속하지 못하면 Windows 방화벽에서 개인 네트워크의 Link Anything을 허용하세요.",
+        "If other devices cannot connect, allow Link Anything in the Windows firewall for private networks.",
+        "如果其他设备无法连接，请在 Windows 防火墙中允许 Link Anything 访问专用网络。",
     ],
     [
         ".deb 패키지를 설치하거나 README에 있는 /dev/uinput 규칙을 추가한 뒤 다시 로그인하세요.",

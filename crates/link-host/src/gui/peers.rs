@@ -389,7 +389,10 @@ mod tests {
         };
         // Nothing listens on the first one, as with the bridge of a container.
         let addresses = vec!["127.0.0.9".to_string(), "127.0.0.1".into()];
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
         let found = find_host(&client, peer, addresses).await.unwrap();
         assert!(found.host_running);
         assert_eq!(found.url(), format!("http://127.0.0.1:{port}"));

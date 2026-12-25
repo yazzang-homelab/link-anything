@@ -218,7 +218,8 @@ mod tests {
             if name == "texts.rs" || name == "i18n.rs" {
                 continue;
             }
-            for (before, text) in literals(&std::fs::read_to_string(&path).unwrap()) {
+            let source = std::fs::read_to_string(&path).unwrap();
+            for (before, text) in literals(&source.replace("\r\n", "\n")) {
                 // The whole name counts: `hint_text(` is not `t(`.
                 let is_key = ["t(", "tf!(", "key("].iter().any(|k| {
                     before
@@ -239,12 +240,9 @@ mod tests {
         let missing: Vec<_> = used.difference(&known).collect();
         assert!(missing.is_empty(), "no translation of {missing:#?}");
         // Those of the system check are found by their English text.
-        let system_check: String = ["linux", "macos", "windows"]
+        let system_check: String = ["linux/mod.rs", "macos/mod.rs", "windows/mod.rs", "lib.rs"]
             .iter()
-            .map(|os| {
-                let path = format!("../link-capture/src/{os}/mod.rs");
-                std::fs::read_to_string(path).unwrap()
-            })
+            .map(|file| std::fs::read_to_string(format!("../link-capture/src/{file}")).unwrap())
             .collect();
         let unused: Vec<_> = TEXTS
             .iter()

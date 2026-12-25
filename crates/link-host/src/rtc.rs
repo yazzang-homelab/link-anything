@@ -19,10 +19,10 @@ use link_capture::encoder::{
     TileDeltaEncoder, VideoEncoder,
 };
 use link_capture::{
-    create_audio_capturer, create_capturer, create_capturer_with_progress, create_clipboard,
-    create_input_injector, detect_capabilities, merge_dirty_rects, AudioCapturer, CaptureArcStatus,
-    CaptureBackend, CaptureError, ClipboardProvider, DirtyRect, InputInjector, RawFrame,
-    ScreenCapturer, SetupProgress,
+    create_audio_capturer, create_capturer_with_progress, create_clipboard, create_input_injector,
+    detect_capabilities, merge_dirty_rects, AudioCapturer, CaptureArcStatus, CaptureBackend,
+    CaptureError, ClipboardProvider, DirtyRect, InputInjector, RawFrame, ScreenCapturer,
+    SetupProgress,
 };
 use link_protocol::{
     auth::{relay_offer_challenge, verify_challenge},
@@ -1407,12 +1407,13 @@ impl RemoteHub {
 
         // Eagerly initialize non-interactive backends (headless, x11, macos, windows);
         // keep Wayland Portal lazy so opening Files/Video doesn't trigger a premature OS prompt.
-        let initial_cap = if backend == CaptureBackend::Headless || cfg!(not(target_os = "linux")) {
-            create_capturer(backend).ok()
-        } else if backend == CaptureBackend::X11 {
-            create_capturer(CaptureBackend::X11).ok()
-        } else {
+        let interactive = cfg!(target_os = "linux")
+            && !matches!(backend, CaptureBackend::Headless | CaptureBackend::X11);
+        let initial_cap = if interactive {
             None
+        } else {
+            // While the computer is locked or a permission is missing, the first viewer waits for it.
+            create_capturer_with_progress(backend, Arc::new(|_| false)).ok()
         };
 
         if backend != CaptureBackend::Headless {
