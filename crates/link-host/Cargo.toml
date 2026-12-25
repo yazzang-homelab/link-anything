@@ -57,6 +57,9 @@ uuid.workspace = true
 webrtc.workspace = true
 winit = { workspace = true, optional = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [dev-dependencies]
 http-body-util.workspace = true
 tempfile = "3"

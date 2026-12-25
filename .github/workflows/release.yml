@@ -2,39 +2,63 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
+  # These build and check all files without publishing them.
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/smoke-test.sh"
+      - ".github/workflows/release.yml"
+      - "Cargo.toml"
+      - "deploy/linux/**"
+      - "deploy/systemd/**"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   build:
     name: Build (${{ matrix.target }})
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # A Linux binary needs at least the glibc it was built with, so this is the oldest image
+          # there is. `ubuntu-latest` made v0.6.1 unusable on Debian 13 and Ubuntu 24.04.
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            bin: link-anything
-            ext: tar.gz
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
-            bin: link-anything
-            ext: tar.gz
           - os: macos-latest
             target: x86_64-apple-darwin
-            bin: link-anything
-            ext: tar.gz
+          # Without crt-static it asks for VCRUNTIME140.dll, which a fresh Windows does not have.
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            bin: link-anything.exe
-            ext: zip
+            rustflags: -C target-feature=+crt-static
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXE: ${{ matrix.os == 'windows-latest' && 'link-anything.exe' || 'link-anything' }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v4
+      - name: Check that the tag matches the version
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - uses: oven-sh/setup-bun@v2
-      - name: Build embedded PWA
+      - name: Build the embedded web app
         working-directory: web
         run: |
           bun install --frozen-lockfile
@@ -43,55 +67,70 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} -p link-host
-      - name: Package artifact (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
-          tar -czf link-anything-${{ matrix.target }}.tar.gz -C dist ${{ matrix.bin }}
-      - name: Package .deb (Linux x86_64)
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: |
-          RAW_VER="${GITHUB_REF_NAME#v}"
-          if ! printf '%s' "$RAW_VER" | grep -Eq '^[0-9][0-9A-Za-z.+~-]*$'; then
-            RAW_VER="0.1.2"
-          fi
-          rm -rf deb-pkg
-          mkdir -p deb-pkg/DEBIAN \
-            deb-pkg/usr/bin \
-            deb-pkg/usr/share/applications \
-            deb-pkg/usr/share/icons/hicolor/scalable/apps
-          install -m 0755 "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
-            deb-pkg/usr/bin/link-anything
-          install -m 0644 deploy/linux/link-anything.desktop \
-            deb-pkg/usr/share/applications/link-anything.desktop
-          install -m 0644 deploy/linux/link-anything.svg \
-            deb-pkg/usr/share/icons/hicolor/scalable/apps/link-anything.svg
-          cat > deb-pkg/DEBIAN/control <<EOF
-          Package: link-anything
-          Version: ${RAW_VER}
-          Section: net
-          Priority: optional
-          Architecture: amd64
-          Maintainer: link-anything contributors <noreply@github.com>
-          Description: Cross-platform remote desktop, file explorer, and media streaming
-           All-to-all cross-platform remote desktop viewer and host with hardware-accelerated
-           H.264 / dirty-tile streaming, file explorer, and WebRTC/WebSocket support.
-          EOF
-          chmod 0755 deb-pkg/DEBIAN
-          chmod 0644 deb-pkg/DEBIAN/control
-          dpkg-deb --build --root-owner-group deb-pkg "link-anything-${{ matrix.target }}.deb"
-      - name: Package artifact (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
-          Compress-Archive -Path dist/${{ matrix.bin }} -DestinationPath link-anything-${{ matrix.target }}.zip
-      - name: Upload Release Assets
-        uses: softprops/action-gh-release@v2
         with:
-          files: |
-            link-anything-${{ matrix.target }}.*
+          key: ${{ matrix.target }}
+      - name: Build
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p link-host
+          mkdir dist
+          cp "target/${{ matrix.target }}/release/$EXE" dist/
+      - name: Check what the file needs to run
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            newest=$(objdump -T "dist/$EXE" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 1)
+            echo "newest symbol: $newest"
+            [ "$(printf '%s\nGLIBC_2.35\n' "$newest" | sort -V | tail -n 1)" = GLIBC_2.35 ]
+          elif [ "$RUNNER_OS" = Windows ]; then
+            ! grep -aiq 'vcruntime140' "dist/$EXE"
+          fi
+      - name: Start it
+        run: .github/smoke-test.sh "dist/$EXE"
+      - name: Package
+        run: |
+          name="link-anything-${{ matrix.target }}"
+          mkdir out
+          case "$RUNNER_OS" in
+            Windows) (cd dist && 7z a "../out/$name.zip" "$EXE") ;;
+            *) tar -czf "out/$name.tar.gz" -C dist "$EXE" ;;
+          esac
+          if [ "$RUNNER_OS" = Linux ]; then
+            version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+            deploy/linux/build-deb.sh "dist/$EXE" "$version" "out/$name.deb"
+          fi
+      - name: Install the package on Debian 12 and Ubuntu 24.04
+        if: runner.os == 'Linux'
+        run: |
+          for image in debian:12 ubuntu:24.04; do
+            docker run --rm -v "$PWD/out:/out:ro" "$image" sh -ec '
+              apt-get update -qq
+              apt-get install -qq --no-install-recommends /out/*.deb >/dev/null
+              link-anything --version
+              test -f /usr/lib/udev/rules.d/60-link-anything.rules'
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+
+  # Publishes only when every file is there, so nobody sees half a release.
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish
+        run: |
+          (cd out && sha256sum link-anything-* > SHA256SUMS && cat SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" out/* --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-file "docs/releases/$GITHUB_REF_NAME.md"

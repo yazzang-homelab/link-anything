@@ -142,6 +142,27 @@ async fn stop_requested() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Started by a double click, the app gets a console window of its own that shows nothing but the log.
+/// Started from a terminal, it shares that terminal and stays attached.
+#[cfg(all(windows, feature = "gui"))]
+fn close_own_console() {
+    use windows_sys::Win32::System::Console::{
+        FreeConsole, GetConsoleProcessList, SetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE,
+    };
+    let mut processes = [0u32; 2];
+    // SAFETY: the buffer is as long as stated, and the handles are not used after being cleared.
+    unsafe {
+        if GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) == 1
+            && FreeConsole() != 0
+        {
+            for handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                SetStdHandle(handle, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
     link_capture::enable_per_monitor_dpi_awareness();
     tls::install_default_crypto_provider();
@@ -154,6 +175,10 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    #[cfg(all(windows, feature = "gui"))]
+    if matches!(cli.command, None | Some(Commands::Gui { .. })) {
+        close_own_console();
+    }
 
     let cmd = match cli.command {
         Some(c) => c,

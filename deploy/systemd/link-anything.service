@@ -1,14 +1,20 @@
+# Runs the host for the logged-in user, without its window.
+#
+#   systemctl --user enable --now link-anything
+#   link-anything devices --code           show the pairing code
+#   link-anything devices --approve last   let a waiting device in
+#
+# On a computer without a desktop, start it at boot instead:
+#   systemctl --user add-wants default.target link-anything
+#   sudo loginctl enable-linger "$USER"
 [Unit]
-Description=Link Anything Remote Desktop, Files & Video Host
-After=graphical-session.target network-online.target pipewire.service
-Wants=graphical-session.target network-online.target
+Description=Link Anything remote desktop, files and video host
+After=graphical-session.target pipewire.service
 
 [Service]
-Type=simple
-ExecStart=/usr/local/bin/link-anything host --bind 0.0.0.0:8484
+ExecStart=/usr/bin/link-anything host
 Restart=on-failure
 RestartSec=3
-Environment=RUST_LOG=info
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

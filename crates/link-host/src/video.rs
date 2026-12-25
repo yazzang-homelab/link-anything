@@ -206,7 +206,13 @@ pub async fn stream_video(
 }
 
 async fn stream_ffmpeg_transmux(path: &Path) -> Result<Response, ApiErr> {
-    let mut child = Command::new("ffmpeg")
+    let mut ffmpeg = Command::new("ffmpeg");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        ffmpeg.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = ffmpeg
         // Without -nostdin it would take key presses from the terminal the host runs in.
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)
